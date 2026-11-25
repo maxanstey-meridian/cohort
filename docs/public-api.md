@@ -97,7 +97,7 @@ All 11 marker attributes are `public sealed class` types with `Inherited = false
 | `AnonymiseValueContext` | `public sealed record AnonymiseValueContext(Type EntityType, string MemberName, object? OriginalValue, DateTimeOffset Now, Guid? TenantId)` | `sweep-strategies` |
 | `RetirementStepContext` | `public sealed record RetirementStepContext(Guid SweepId, string Category, RetentionStrategy Strategy, Guid? TenantId, DateTimeOffset At)` | `sweep-strategies` |
 | `ColumnAssignmentContext` | `public sealed record ColumnAssignmentContext(Type EntityType, string Category, Guid? TenantId, DateTimeOffset Now)` | `sweep-strategies` |
-| `ColumnAssignment` | Closed `public abstract record ColumnAssignment` (private constructor, `string PropertyName`) with nested sealed records `Set(string PropertyName, object? Value)` and `Increment(string PropertyName, int Delta = 1)` | `sweep-strategies` |
+| `ColumnAssignment` | Closed `public abstract record ColumnAssignment` (private constructor, get-only `string PropertyName`) with nested sealed records `Set(string propertyName, object? value)` (get-only `object? Value`) and `Increment(string propertyName, int delta = 1)` (get-only `int Delta`) | `sweep-strategies` |
 | `ErasureScope` | `public sealed record ErasureScope` (private constructor): `string Kind`, `object Subject`; `public static ErasureScope For(string kind, object subject)` | `erasure` |
 | `ErasureResult` | `public sealed record ErasureResult(Guid SweepId, DateTimeOffset StartedAt, DateTimeOffset CompletedAt, ErasureScope Scope, IReadOnlyList<EntitySweepCount> Counts, IReadOnlyList<string> EntityFailures, bool Complete)` | `erasure` |
 

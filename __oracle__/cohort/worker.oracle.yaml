@@ -1,0 +1,33 @@
+kind: cli
+slice: worker
+rows:
+  - id: api_ext_service_collection_extensions_add_cohort_worker
+    where: Cohort/Hosting/ServiceCollectionExtensions.cs
+    status: shortfall
+    when: "A host calls AddCohortWorker on its service collection to register the scheduled background retention worker."
+    expect: "AddCohortWorker(this IServiceCollection services) returns the same IServiceCollection and registers the background worker, which schedules sweeps using Cronos with CohortOptions.Schedule and CohortOptions.TimeZone over tenants from IRetentionTenantSource, relying on row locks and idempotency rather than distributed run locks or abandoned-run recovery."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-worker-thin
+    shortfall: "AddCohortWorker throws NotImplementedException ('Not implemented: slice worker') without registering any service, so no background worker can be registered."
+    reason: null
+    question: null
+  - id: api_port_retention_tenant_source_get_tenants_async
+    where: Cohort/Abstractions/IRetentionTenantSource.cs
+    status: shortfall
+    when: "A host implements IRetentionTenantSource and registers it on the same container as AddCohortWorker, and a scheduled worker run fires."
+    expect: "IRetentionTenantSource.GetTenantsAsync(CancellationToken cancellationToken = default) returns a Task<IReadOnlyList<TenantContext>> enumerating the active tenants to sweep on that run, and the scheduled background worker resolves IRetentionTenantSource from the container and sweeps over the tenants it returns."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-worker-thin
+    shortfall: "Nothing in Cohort resolves or calls IRetentionTenantSource: AddCohortWorker throws NotImplementedException ('Not implemented: slice worker'), so GetTenantsAsync has no consumer and no scheduled run ever enumerates tenants."
+    reason: null
+    question: null
+  - id: ruling_worker_thin
+    where: docs/rulings.json#ruling-worker-thin
+    status: shortfall
+    when: "A host registers AddCohortWorker on a configured Cohort container with CohortOptions.Schedule and CohortOptions.TimeZone set, and the worker runs on schedule with concurrent or previously abandoned runs possible."
+    expect: "AddCohortWorker schedules sweeps using Cronos with CohortOptions.Schedule and CohortOptions.TimeZone over tenants from IRetentionTenantSource, relying on row locks and idempotency rather than distributed run locks or abandoned-run recovery."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-worker-thin
+    shortfall: "No Cronos scheduling exists today: AddCohortWorker throws NotImplementedException ('Not implemented: slice worker'), so no sweep is ever scheduled and no row-lock-reliant, idempotent scheduling behaviour is delivered."
+    reason: null
+    question: null

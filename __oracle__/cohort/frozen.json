@@ -1,0 +1,13 @@
+{
+  "date": "2026-11-25T11:20:04.116Z",
+  "words": "Cohort public API, rulings, and capability matrix",
+  "command": [
+    "dotnet",
+    "run",
+    "rows.cs"
+  ],
+  "script": {
+    "file": "rows.cs",
+    "sha256": "592383f791d45370b8c2ebe83d6c43f867a7ba7d79299f0f80b6477129e143b9"
+  }
+}

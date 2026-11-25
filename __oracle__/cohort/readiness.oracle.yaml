@@ -1,0 +1,384 @@
+kind: cli
+slice: readiness
+rows:
+  - id: api_attr_exempt_from_retention
+    where: Cohort/Abstractions/ExemptFromRetentionAttribute.cs
+    status: active
+    when: "A host annotates an entity class with [ExemptFromRetention(\"regulatory audit log\")] and reads the attribute back."
+    expect: "ExemptFromRetentionAttribute stores Reason as a get-only property; it is a sealed class attribute (AttributeTargets.Class) with Inherited=false and AllowMultiple=false."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_attr_retain
+    where: Cohort/Abstractions/RetainAttribute.cs
+    status: active
+    when: "A host annotates an entity class with [Retain(\"invoices\", \"CreatedAt\")] and reads the attribute back."
+    expect: "RetainAttribute stores Category as \"invoices\" and AnchorMember as \"CreatedAt\" as get-only properties; it is a sealed class attribute (AttributeTargets.Class) with Inherited=false and AllowMultiple=false."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_attr_retention_entity_id
+    where: Cohort/Abstractions/RetentionEntityIdAttribute.cs
+    status: active
+    when: "A host annotates an entity class with [RetentionEntityId(\"11111111-1111-1111-1111-111111111111\")] and reads the attribute back."
+    expect: "RetentionEntityIdAttribute parses the id with Guid.Parse in its constructor and exposes Id as a get-only Guid; an unparseable id string fails construction with FormatException."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_attr_retention_tenant
+    where: Cohort/Abstractions/RetentionTenantAttribute.cs
+    status: active
+    when: "A host marks a retained entity's tenant-id property with [RetentionTenant]."
+    expect: "RetentionTenantAttribute is a parameterless sealed property attribute (AttributeTargets.Property) with Inherited=false and AllowMultiple=false, and it declares no members."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_attr_retention_tenantless
+    where: Cohort/Abstractions/RetentionTenantlessAttribute.cs
+    status: active
+    when: "A host marks a shared retained entity class with [RetentionTenantless]."
+    expect: "RetentionTenantlessAttribute is a parameterless sealed class attribute (AttributeTargets.Class) with Inherited=false and AllowMultiple=false, and it declares no members."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_tenancy_mode_multi_tenant
+    where: Cohort/Hosting/TenancyMode.cs
+    status: active
+    when: "The host calls CohortOptionsBuilder.MultiTenant(\"TenantId\")."
+    expect: "TenancyMode exposes the member MultiTenant, and calling MultiTenant(\"TenantId\") configures the host for multi-tenancy with Guid tenant ids keyed on that property."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_tenancy_mode_single_tenant
+    where: Cohort/Hosting/TenancyMode.cs
+    status: active
+    when: "The host calls CohortOptionsBuilder.SingleTenant()."
+    expect: "TenancyMode exposes the member SingleTenant, and calling SingleTenant() configures the host for single-tenancy with no tenant property."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_tenancy_mode_unconfigured
+    where: Cohort/Hosting/TenancyMode.cs
+    status: active
+    when: "AddCohort configures options without calling SingleTenant() or MultiTenant()."
+    expect: "TenancyMode exposes the member Unconfigured as the state of a host that has made no tenancy call, and a builder with no tenancy call yields CohortOptions.TenancyMode.Unconfigured."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_ext_cohort_model_builder_extensions_configure_cohort_tables
+    where: Cohort/Migrations/CohortModelBuilderExtensions.cs
+    status: shortfall
+    when: "The host calls ModelBuilder.ConfigureCohortTables() (optionally naming a schema) on its EF Core model."
+    expect: "ConfigureCohortTables configures Cohort's internal tables on the host model for the optional schema and returns the ModelBuilder."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: "Today the method throws NotImplementedException (\"Not implemented: slice 'readiness'\") and configures nothing."
+    reason: null
+    question: null
+  - id: api_ext_retention_entity_ids_of
+    where: Cohort/Abstractions/RetentionEntityIds.cs
+    status: shortfall
+    when: "RetentionEntityIds.Of<TEntity>() is called for an entity type annotated with [RetentionEntityId]."
+    expect: "The method returns the entity's parsed [RetentionEntityId] Guid."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: "Today the method throws NotImplementedException (\"Not implemented: slice 'readiness'\") and never resolves the attribute."
+    reason: null
+    question: null
+  - id: api_ext_service_collection_extensions_add_cohort
+    where: Cohort/Hosting/ServiceCollectionExtensions.cs
+    status: active
+    when: "A host calls AddCohort<TContext>(configure) on an IServiceCollection with TContext its EF Core DbContext."
+    expect: "AddCohort<TContext>(this IServiceCollection services, Action<CohortOptionsBuilder> configure) where TContext : DbContext registers Cohort's services and options for the context: the CohortOptions built from the configure callback is resolvable, every builder setting is reflected on it, and the same IServiceCollection is returned."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_anonymise
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls Anonymise(\"AnonymisedAt\") with either an optional IAnonymiseUpdateHook or an extra-assignments delegate, and reads the resolved options."
+    expect: "CohortOptions.AnonymisedAtPropertyName is \"AnonymisedAt\"; the hook overload stores the optional IAnonymiseUpdateHook (a null hook leaves no hook) and the delegate overload stores it as an IAnonymiseUpdateHook; both overloads return the builder for chaining."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_batch_size
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls BatchSize(1000), or omits it."
+    expect: "CohortOptions.BatchSize is 1000 when set and 5000 when omitted."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_lock_timeout
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls LockTimeout(TimeSpan.FromSeconds(10)), or omits it."
+    expect: "CohortOptions.LockTimeout is the given TimeSpan and 5 seconds when omitted."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_multi_tenant
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls CohortOptionsBuilder.MultiTenant(\"TenantId\") and reads the resolved options."
+    expect: "CohortOptions.TenancyMode is TenancyMode.MultiTenant and CohortOptions.TenantPropertyName is \"TenantId\"; a null tenantPropertyName throws ArgumentNullException; the method returns the builder for chaining."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_schedule
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls Schedule(\"0 2 * * *\"), or omits it."
+    expect: "CohortOptions.Schedule is the given cron expression and null when omitted."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_single_tenant
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls CohortOptionsBuilder.SingleTenant() and reads the resolved options."
+    expect: "CohortOptions.TenancyMode is TenancyMode.SingleTenant and CohortOptions.TenantPropertyName is null; the method returns the builder for chaining."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_soft_delete
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls SoftDelete(writer) with an ISoftDeleteWriter and reads the resolved options."
+    expect: "CohortOptions.SoftDeleteWriter is the supplied ISoftDeleteWriter; a null writer throws ArgumentNullException; the method returns the builder for chaining."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_soft_delete_flag_and_timestamp
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls SoftDeleteFlagAndTimestamp(\"IsDeleted\", \"DeletedAt\") (optionally with extra assignments) and reads the resolved writer."
+    expect: "CohortOptions.SoftDeleteWriter has MarkerPropertyName \"IsDeleted\" and GetAssignments(context) yields Set(\"IsDeleted\", true), Set(\"DeletedAt\", now), followed by the extra assignments."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_soft_delete_timestamp_only
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls SoftDeleteTimestampOnly(\"DeletedAt\") (optionally with extra assignments) and reads the resolved writer."
+    expect: "CohortOptions.SoftDeleteWriter has MarkerPropertyName \"DeletedAt\" and GetAssignments(context) yields Set(\"DeletedAt\", now) followed by the extra assignments, with no boolean flag assignment."
+    source: ruling
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_opt_time_zone
+    where: Cohort/Hosting/CohortOptionsBuilder.cs
+    status: active
+    when: "The host calls TimeZone(\"Europe/London\"), or omits it."
+    expect: "CohortOptions.TimeZone is the given time zone identifier and \"UTC\" when omitted."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_type_cohort_readiness_exception
+    where: Cohort/Abstractions/CohortReadinessException.cs
+    status: active
+    when: "Cohort startup readiness detects configuration errors and constructs CohortReadinessException with a list of error strings."
+    expect: "CohortReadinessException(IEnumerable<string> errors) exposes Errors as a get-only IReadOnlyList<string> equal to the supplied errors, in order."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_type_retained_row_for_key
+    where: Cohort/Abstractions/RetainedRow.cs
+    status: active
+    when: "Cohort code creates RetainedRow.ForKey(entityId, tenantId, key1, key2) for a row with a composite key and reads it back."
+    expect: "ForKey returns a RetainedRow whose EntityId, TenantId, and KeyValues equal the supplied values (KeyValues copied into its own list); RetainedRow is a sealed record constructible only through ForKey."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: cap_readiness_ambiguous_shared_table
+    where: docs/capabilities.json#readinessRefusals.ambiguous-shared-table
+    status: shortfall
+    when: "Multiple retained entity types share one database table without an unambiguous discriminator or ownership boundary."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the ambiguously shared table."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.ambiguous-shared-table
+    shortfall: "Today no readiness check exists: AddCohort never inspects retained mappings, so an ambiguously shared table starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_duplicate_entity_id
+    where: docs/capabilities.json#readinessRefusals.duplicate-entity-id
+    status: shortfall
+    when: "Two distinct retained entity types declare the same [RetentionEntityId] GUID."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the duplicated entity id."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.duplicate-entity-id
+    shortfall: "Today no readiness check exists: duplicate [RetentionEntityId] GUIDs start without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_empty_erasure_subject_kind
+    where: docs/capabilities.json#readinessRefusals.empty-erasure-subject-kind
+    status: shortfall
+    when: "An [ErasureSubject] attribute carries a null, empty, or whitespace-only kind."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the entity with the empty erasure subject kind, while the attribute constructor itself still stores the kind verbatim without throwing."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.empty-erasure-subject-kind
+    shortfall: "Today no readiness check exists: an [ErasureSubject] with an empty or whitespace-only kind starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_insufficient_trigger_privileges
+    where: docs/capabilities.json#readinessRefusals.insufficient-trigger-privileges
+    status: shortfall
+    when: "The database role lacks the privileges required to read or invoke Cohort hold-guard functions and triggers."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the missing privileges."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.insufficient-trigger-privileges
+    shortfall: "Today no readiness check exists: hold-guard privileges are never inspected before starting."
+    reason: null
+    question: null
+  - id: cap_readiness_missing_configure_cohort_tables
+    where: docs/capabilities.json#readinessRefusals.missing-configure-cohort-tables
+    status: shortfall
+    when: "The host's EF model has not had ConfigureCohortTables applied, or the database is missing Cohort's required internal tables."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the missing Cohort table configuration."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.missing-configure-cohort-tables
+    shortfall: "Today ConfigureCohortTables itself throws NotImplementedException and no readiness check verifies Cohort's tables."
+    reason: null
+    question: null
+  - id: cap_readiness_missing_or_invalid_entity_id
+    where: docs/capabilities.json#readinessRefusals.missing-or-invalid-entity-id
+    status: shortfall
+    when: "A retained entity lacks [RetentionEntityId], or its attribute supplies an empty or invalid GUID string."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the entity whose retention entity id is missing or invalid."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.missing-or-invalid-entity-id
+    shortfall: "Today no readiness check exists: AddCohort never inspects retained entities for [RetentionEntityId], so a missing or invalid id starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_missing_tenancy_config
+    where: docs/capabilities.json#readinessRefusals.missing-tenancy-config
+    status: shortfall
+    when: "AddCohort is configured without calling SingleTenant() or MultiTenant(tenantPropertyName), leaving TenancyMode.Unconfigured."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the missing tenancy configuration."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.missing-tenancy-config
+    shortfall: "Today AddCohort accepts TenancyMode.Unconfigured and registers it on CohortOptions without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_missing_tenant_column
+    where: docs/capabilities.json#readinessRefusals.missing-tenant-column
+    status: shortfall
+    when: "A retained entity in a multi-tenant host has neither the configured tenant property (or [RetentionTenant]) nor [RetentionTenantless]."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the entity that lacks tenant configuration."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.missing-tenant-column
+    shortfall: "Today no readiness check exists: AddCohort never inspects retained entities for tenant configuration, so an unmarked entity starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_no_primary_key
+    where: docs/capabilities.json#readinessRefusals.no-primary-key
+    status: shortfall
+    when: "A retained entity is mapped as keyless with no primary key."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the keyless retained entity."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.no-primary-key
+    shortfall: "Today no readiness check exists: keyless retained entities start without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_non_datetime_anchor
+    where: docs/capabilities.json#readinessRefusals.non-datetime-anchor
+    status: shortfall
+    when: "The [Retain] anchor member named by AnchorMember does not exist on the entity or is not a supported date/time column type."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the missing or non-datetime anchor member."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.non-datetime-anchor
+    shortfall: "Today no readiness check exists: anchor members are never inspected, so a missing or non-datetime anchor starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_non_postgresql_provider
+    where: docs/capabilities.json#readinessRefusals.non-postgresql-provider
+    status: shortfall
+    when: "AddCohort or startup readiness runs against a DbContext configured with a database provider other than Npgsql PostgreSQL (for example SQLite or EF InMemory)."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the unsupported provider, before any Cohort work runs."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.non-postgresql-provider
+    shortfall: "Today no readiness check exists: AddCohort never inspects the configured provider, so a non-PostgreSQL host starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_postgresql_below_15
+    where: docs/capabilities.json#readinessRefusals.postgresql-below-15
+    status: shortfall
+    when: "Startup readiness connects to a PostgreSQL server older than major version 15."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the server version below the PostgreSQL 15 minimum."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.postgresql-below-15
+    shortfall: "Today no readiness check exists: nothing inspects the PostgreSQL server version, so an older server starts without any refusal."
+    reason: null
+    question: null
+  - id: cap_readiness_renamed_cohort_column
+    where: docs/capabilities.json#readinessRefusals.renamed-cohort-column
+    status: shortfall
+    when: "A Cohort internal table column has been renamed or altered from the schema ConfigureCohortTables created."
+    expect: "Startup readiness refuses the host by throwing CohortReadinessException naming the altered Cohort column."
+    source: written
+    sourceRef: docs/capabilities.json#readinessRefusals.renamed-cohort-column
+    shortfall: "Today no readiness check exists: nothing inspects Cohort's internal table schema, so an altered column starts without any refusal."
+    reason: null
+    question: null
+  - id: ruling_api_baseline
+    where: docs/rulings.json#ruling-api-baseline
+    status: active
+    when: "The Cohort public API surface is inspected (docs/public-api.md pinned against Cohort/PublicAPI.Unshipped.txt under PublicApiAnalyzers)."
+    expect: "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionPreview, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-api-baseline
+    shortfall: null
+    reason: null
+    question: null
+  - id: ruling_dropped_attributes
+    where: docs/rulings.json#ruling-dropped-attributes
+    status: active
+    when: "The marker-attribute surface of Cohort is inspected (the sealed Attribute types under Cohort/Abstractions)."
+    expect: "Cohort exposes exactly Retain, RetentionEntityId, ExemptFromRetention, Anonymise, AnonymiseWith, ErasureSubject, RetentionTenant, RetentionSoftDelete, RetentionDeletedAt, RetentionAnonymisedAt, and RetentionTenantless as its eleven marker attributes, and no RetentionRecordId, HeldWith, or HeldWithReferencing attribute exists."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-dropped-attributes
+    shortfall: null
+    reason: null
+    question: null
+  - id: ruling_tenancy_config
+    where: docs/rulings.json#ruling-tenancy-config
+    status: shortfall
+    when: "A host calls AddCohort<TContext> without declaring SingleTenant() or MultiTenant(tenantPropertyName), or declares a retained entity in multi-tenant mode without a tenant property (or [RetentionTenant]) or [RetentionTenantless]."
+    expect: "AddCohort never assumes a default tenant column name; startup readiness refuses a host with TenancyMode.Unconfigured and refuses any retained entity in a multi-tenant host that lacks both the configured tenant property (or [RetentionTenant]) and [RetentionTenantless]."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-tenancy-config
+    shortfall: "Today AddCohort accepts TenancyMode.Unconfigured and registers it on CohortOptions without refusing, and no readiness validation inspects retained entities for tenant configuration."
+    reason: null
+    question: null

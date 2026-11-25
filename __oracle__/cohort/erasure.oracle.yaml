@@ -1,0 +1,93 @@
+kind: cli
+slice: erasure
+rows:
+  - id: api_attr_erasure_subject
+    where: Cohort/Abstractions/ErasureSubjectAttribute.cs
+    status: active
+    when: "A host marks a retained entity property as an erasure subject with [ErasureSubject(\"email\")] and reads the attribute's Kind back."
+    expect: "exit 0; ErasureSubjectAttribute stores the supplied kind verbatim in its get-only Kind property without throwing, whatever the kind contains; it is a sealed property attribute (AttributeTargets.Property) with Inherited=false and AllowMultiple=false, leaving null, empty, and whitespace kinds for readiness validation to refuse."
+    source: written
+    sourceRef: docs/public-api.md
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_erasure_transaction_caller
+    where: Cohort/Abstractions/ErasureTransaction.cs
+    status: active
+    when: "A host or test reflects over the public enum ErasureTransaction in Cohort.Application when choosing who owns the transaction for an erasure run."
+    expect: "exit 0; the public enum ErasureTransaction exposes exactly the members Owned and Caller, and Caller names an erasure run that executes inside the caller's active database transaction using savepoints as needed."
+    source: written
+    sourceRef: docs/public-api.md:40
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_erasure_transaction_owned
+    where: Cohort/Abstractions/ErasureTransaction.cs
+    status: active
+    when: "A host or test reflects over the public enum ErasureTransaction in Cohort.Application when choosing who owns the transaction for an erasure run."
+    expect: "exit 0; the public enum ErasureTransaction exposes exactly the members Owned and Caller, and Owned names an erasure run where Cohort opens, commits, and rolls back its own database transaction per batch."
+    source: written
+    sourceRef: docs/public-api.md:40
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_port_retention_erasure_execute_async
+    where: Cohort/Abstractions/IRetentionErasure.cs
+    status: shortfall
+    when: "The harness resolves IRetentionErasure from AddCohort<TestDbContext>'s container and calls ExecuteAsync with a RetentionErasureRequest (Tenanted or Untenanted) whose ErasureScope names the subject kind and identifier to erase."
+    expect: "exit 0; ExecuteAsync erases all matching rows for the requested data subject across every registered retained entity, purging them or anonymising them when the entity has anonymise members (even when the entity's retention rule uses RetentionStrategy.SoftDelete), and returns an ErasureResult carrying only per-table counts of the erasure, never any erased row keys."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-erasure-strict
+    shortfall: "Today's only registered IRetentionErasure is StubRetentionErasure, which throws NotImplementedException with message \"Not implemented: slice 'erasure'\" for every ExecuteAsync call, so no rows are ever erased and no ErasureResult is returned."
+    reason: null
+    question: null
+  - id: api_type_erasure_scope_for
+    where: Cohort/Abstractions/ErasureScope.cs
+    status: active
+    when: "A host or test builds an erasure request's data-subject scope with ErasureScope.For and reads the returned scope's Kind and Subject."
+    expect: "exit 0; ErasureScope.For(string kind, object subject) returns an ErasureScope carrying the supplied subject kind (matching an [ErasureSubject] kind on a retained entity property) and the subject identifier value to match, and the private-constructor record has no other public way to construct one."
+    source: written
+    sourceRef: docs/public-api.md:101
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_type_retention_erasure_request_tenanted
+    where: Cohort/Abstractions/RetentionErasureRequest.cs
+    status: active
+    when: "A host or test builds a tenant-scoped erasure request with RetentionErasureRequest.Tenanted for a multi-tenant host and reads the returned request's properties."
+    expect: "exit 0; RetentionErasureRequest.Tenanted(TenantContext tenant, ErasureScope scope, DateTimeOffset? at = null, ErasureTransaction transaction = ErasureTransaction.Owned) returns a TenantedRequest carrying the supplied Tenant, ErasureScope, optional At timestamp, and Transaction mode, from the closed abstract record whose only cases are TenantedRequest and UntenantedRequest."
+    source: written
+    sourceRef: docs/public-api.md:111
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_type_retention_erasure_request_untenanted
+    where: Cohort/Abstractions/RetentionErasureRequest.cs
+    status: active
+    when: "A host or test builds a tenantless erasure request with RetentionErasureRequest.Untenanted for a single-tenant host or tenantless entities and reads the returned request's properties."
+    expect: "exit 0; RetentionErasureRequest.Untenanted(ErasureScope scope, DateTimeOffset? at = null, ErasureTransaction transaction = ErasureTransaction.Owned) returns an UntenantedRequest carrying the supplied ErasureScope, optional At timestamp, and Transaction mode, from the closed abstract record whose only cases are TenantedRequest and UntenantedRequest."
+    source: written
+    sourceRef: docs/public-api.md:111
+    shortfall: null
+    reason: null
+    question: null
+  - id: ruling_erasure_strict
+    where: docs/rulings.json#ruling-erasure-strict
+    status: shortfall
+    when: "An erasure run targets a data subject across retained entities whose retention rules include a RetentionStrategy.SoftDelete rule and whose entities include ones with anonymise members."
+    expect: "Erasure always purges matching rows (or anonymises them when the entity has anonymise members), even when the entity's retention rule uses RetentionStrategy.SoftDelete, and records only per-table counts in the erasure ledger without storing erased row keys."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-erasure-strict
+    shortfall: "Today's only registered IRetentionErasure is StubRetentionErasure, which throws NotImplementedException with message \"Not implemented: slice 'erasure'\" for every ExecuteAsync call, so nothing is ever purged, anonymised, or recorded in any erasure ledger."
+    reason: null
+    question: null
+  - id: ruling_erasure_subject_kind
+    where: docs/rulings.json#ruling-erasure-subject-kind
+    status: shortfall
+    when: "A retained entity declares an [ErasureSubject] attribute, including declarations whose kind is null, empty, or whitespace-only."
+    expect: "[ErasureSubject(string kind)] stores the supplied kind verbatim without throwing in its constructor, and readiness validation refuses any entity whose [ErasureSubject] kind is null, empty, or whitespace by reporting it in CohortReadinessException."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-erasure-subject-kind
+    shortfall: "Today no readiness validation exists, so an entity whose [ErasureSubject] kind is null, empty, or whitespace starts without any CohortReadinessException, even though the attribute constructor itself stores the kind verbatim without throwing."
+    reason: null
+    question: null

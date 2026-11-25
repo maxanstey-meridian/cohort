@@ -1,0 +1,53 @@
+kind: cli
+slice: fk-graph
+rows:
+  - id: cap_fk_cascade
+    where: docs/capabilities.json#fkActions.cascade
+    status: shortfall
+    when: "A retained parent entity has an ON DELETE CASCADE foreign key from a retained child entity, an ON DELETE CASCADE foreign key from an unmarked child table, and an ON DELETE CASCADE self-reference; the harness runs sweeps covering (1) a due parent referenced by a not-due or held retained child, (2) a due parent referenced by due retained children and an unmarked child row, and (3) a due self-referencing grandparent whose due child row still references it."
+    expect: "exit 0; a retained row is never wiped out by a database CASCADE without its own decision: in (1) the due parent stays in place and is counted in EntitySweepCount.BlockedCount while the not-due or held retained child survives; in (2) due retained children are purged child-first by their own decision, then the due parent is purged and its unmarked child row cascades away; in (3) the self-referencing table clears one level per run, purging the leaf first while keeping its parent in BlockedCount until the next run."
+    source: written
+    sourceRef: "docs/capabilities.json#fkActions.cascade"
+    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so no cascade relationship is ever traversed and no purge ever runs."
+    reason: null
+    question: null
+  - id: cap_fk_no_action
+    where: docs/capabilities.json#fkActions.no-action
+    status: shortfall
+    when: "A retained parent entity and a retained child entity are joined by an ON DELETE NO ACTION foreign key from child to parent; the harness runs two sweeps: one against a due parent row whose referencing child rows are not due, and one against a due parent row whose referencing child rows are due in the same pass."
+    expect: "exit 0; with not-due referencing child rows the due parent's deletion is blocked at the constraint's check time — at statement time for a non-deferrable constraint, at the transaction's check for a deferred one — and the parent row survives in place with the block reported through EntitySweepCount.BlockedCount and no EntityFailures entry; with due referencing child rows the sweep retires the child rows before the parent so the NO ACTION check passes and both are deleted, without an unhandled constraint violation and without losing unrelated rows."
+    source: written
+    sourceRef: "docs/capabilities.json#fkActions.no-action"
+    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so NO ACTION relationships are never evaluated."
+    reason: null
+    question: null
+  - id: cap_fk_restrict
+    where: docs/capabilities.json#fkActions.restrict
+    status: shortfall
+    when: "A retained parent entity and a retained child entity are joined by an ON DELETE RESTRICT foreign key from child to parent; a parent row is due for purge while child rows referencing it exist and are not being retired in the same pass, and the harness runs the sweep."
+    expect: "exit 0; the due parent row is not deleted — the RESTRICT foreign key immediately blocks its deletion while referencing child rows exist — the parent row survives in place with the block reported through EntitySweepCount.BlockedCount and no EntityFailures entry, the sweep completes without touching unrelated rows, and once the referencing child rows no longer exist the same parent row purges normally."
+    source: written
+    sourceRef: "docs/capabilities.json#fkActions.restrict"
+    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so RESTRICT relationships are never evaluated and no parent is ever blocked."
+    reason: null
+    question: null
+  - id: cap_fk_set_null
+    where: docs/capabilities.json#fkActions.set-null
+    status: shortfall
+    when: "A retained parent entity and a retained child entity are joined by an ON DELETE SET NULL foreign key from child to parent; a parent row is due for purge with child rows referencing it and other child rows referencing a not-due parent row, and the harness runs the sweep."
+    expect: "exit 0; the due parent row is purged and every child row referencing it keeps its row with all of its referencing foreign-key columns set to NULL, child rows referencing the not-due parent keep their column values, and the not-due parent row is untouched."
+    source: written
+    sourceRef: "docs/capabilities.json#fkActions.set-null"
+    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so SET NULL relationships are never applied."
+    reason: null
+    question: null
+  - id: cap_fk_set_null_cols
+    where: docs/capabilities.json#fkActions.set-null-cols
+    status: shortfall
+    when: "A retained parent entity and a retained child entity are joined by a PostgreSQL 15+ ON DELETE SET NULL (column_list) foreign key that names a subset of the child's referencing columns; a parent row is due for purge with child rows referencing it, and the harness runs the sweep."
+    expect: "exit 0; the due parent row is purged and each child row referencing it has only the named subset of its referencing columns set to NULL while the child's other referencing columns keep their values, and rows not referencing the due parent are untouched."
+    source: written
+    sourceRef: "docs/capabilities.json#fkActions.set-null-cols"
+    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so column-list SET NULL relationships are never applied."
+    reason: null
+    question: null

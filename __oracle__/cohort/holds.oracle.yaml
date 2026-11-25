@@ -1,0 +1,93 @@
+kind: cli
+slice: holds
+rows:
+  - id: api_enum_place_hold_outcome_hold_id_in_use
+    where: Cohort/Abstractions/PlaceHoldOutcome.cs
+    status: shortfall
+    when: "The harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls PlaceAsync with a PlaceHoldRequest whose HoldId already belongs to an existing hold."
+    expect: "exit 0; PlaceAsync returns PlaceHoldOutcome.HoldIdInUse, the closed outcome PlaceHoldOutcome exposes for a hold identifier already in use per docs/public-api.md:37."
+    source: written
+    sourceRef: "docs/public-api.md:37"
+    shortfall: "Today's only registered IRetentionHolds is StubRetentionHolds, which throws NotImplementedException with message \"Not implemented: slice 'holds'\" for every PlaceAsync call, so HoldIdInUse is never returned."
+    reason: null
+    question: null
+  - id: api_enum_place_hold_outcome_placed
+    where: Cohort/Abstractions/PlaceHoldOutcome.cs
+    status: shortfall
+    when: "The harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls PlaceAsync with a PlaceHoldRequest for an existing retained row whose HoldId no active hold uses."
+    expect: "exit 0; PlaceAsync returns PlaceHoldOutcome.Placed, the closed outcome PlaceHoldOutcome exposes for a successfully placed hold per docs/public-api.md:37."
+    source: written
+    sourceRef: "docs/public-api.md:37"
+    shortfall: "Today's only registered IRetentionHolds is StubRetentionHolds, which throws NotImplementedException with message \"Not implemented: slice 'holds'\" for every PlaceAsync call, so Placed is never returned."
+    reason: null
+    question: null
+  - id: api_enum_place_hold_outcome_row_not_found
+    where: Cohort/Abstractions/PlaceHoldOutcome.cs
+    status: shortfall
+    when: "The harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls PlaceAsync with a PlaceHoldRequest whose Row names no retained row in any registered retained entity."
+    expect: "exit 0; PlaceAsync returns PlaceHoldOutcome.RowNotFound, the closed outcome PlaceHoldOutcome exposes for a target row that could not be found per docs/public-api.md:37."
+    source: written
+    sourceRef: "docs/public-api.md:37"
+    shortfall: "Today's only registered IRetentionHolds is StubRetentionHolds, which throws NotImplementedException with message \"Not implemented: slice 'holds'\" for every PlaceAsync call, so RowNotFound is never returned."
+    reason: null
+    question: null
+  - id: api_ext_cohort_migration_builder_extensions_create_cohort_hold_guard
+    where: Cohort/Migrations/CohortMigrationBuilderExtensions.cs
+    status: shortfall
+    when: "A host migration calls CreateCohortHoldGuard() on its MigrationBuilder with the default cohort schema \"public\"."
+    expect: "exit 0; the migration appends SQL creating the shared PostgreSQL trigger function that blocks deletes on held rows, and a direct SQL delete of a guarded held row fails with SQLSTATE CH001 (HoldGuard.SqlState)."
+    source: written
+    sourceRef: "docs/public-api.md:77"
+    shortfall: "Today CreateCohortHoldGuard throws NotImplementedException with message \"Not implemented: slice 'holds'\", so no trigger-function SQL is ever emitted."
+    reason: null
+    question: null
+  - id: api_ext_cohort_migration_builder_extensions_guard_held_rows
+    where: Cohort/Migrations/CohortMigrationBuilderExtensions.cs
+    status: shortfall
+    when: "A host migration calls GuardHeldRows(\"items\", entityId) on its MigrationBuilder after CreateCohortHoldGuard()."
+    expect: "exit 0; the migration attaches the hold-guard trigger to the named retained table for the given entity id, so deleting a held row of that entity fails with SQLSTATE CH001 while deleting an unheld row succeeds."
+    source: written
+    sourceRef: "docs/public-api.md:78"
+    shortfall: "Today GuardHeldRows throws NotImplementedException with message \"Not implemented: slice 'holds'\", so no trigger SQL is ever attached to the table."
+    reason: null
+    question: null
+  - id: api_ext_hold_guard_sql_state
+    where: Cohort/Abstractions/HoldGuard.cs
+    status: active
+    when: "The harness reads HoldGuard.SqlState."
+    expect: "exit 0; SqlState is the public constant \"CH001\"."
+    source: written
+    sourceRef: "docs/public-api.md:88"
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_port_retention_holds_place_async
+    where: Cohort/Abstractions/IRetentionHolds.cs
+    status: shortfall
+    when: "AddCohort<TestDbContext> is configured and the harness resolves IRetentionHolds from the container and calls PlaceAsync with a PlaceHoldRequest (HoldId, Row, Reason, optional ExpiresAt) for an existing retained row."
+    expect: "exit 0; PlaceAsync places an active hold on the target row and returns PlaceHoldOutcome.Placed, persisting the hold with its HoldId, the row's entity id and encoded record key, the tenant id when present, the Reason, the creation timestamp, and the optional ExpiresAt, so the held row is protected until the hold is removed or expires."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-holds-in-scope
+    shortfall: "Today's only registered IRetentionHolds is StubRetentionHolds, which throws NotImplementedException with message \"Not implemented: slice 'holds'\" for every PlaceAsync call, so no hold is ever placed and no row is protected."
+    reason: null
+    question: null
+  - id: api_port_retention_holds_remove_async
+    where: Cohort/Abstractions/IRetentionHolds.cs
+    status: shortfall
+    when: "An active hold exists for a retained row and the harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls RemoveAsync with that hold's HoldId."
+    expect: "exit 0; the hold is removed and no longer protects the row, so the row becomes eligible for retirement and deletion again."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-holds-in-scope
+    shortfall: "Today's only registered IRetentionHolds is StubRetentionHolds, which throws NotImplementedException with message \"Not implemented: slice 'holds'\" for every RemoveAsync call, so no hold is ever removed."
+    reason: null
+    question: null
+  - id: ruling_holds_in_scope
+    where: docs/rulings.json#ruling-holds-in-scope
+    status: shortfall
+    when: "A held row faces retirement or deletion: a retention sweep (Purge, SoftDelete, or Anonymise), an erasure run, a parent delete that would cascade to it, or a host-initiated delete."
+    expect: "An active hold placed via IRetentionHolds.PlaceAsync prevents the held row (and any parent whose delete would cascade to it) from being purged, soft-deleted, anonymised, erased, or deleted by the host until the hold is removed via IRetentionHolds.RemoveAsync or expires at its ExpiresAt."
+    source: ruling
+    sourceRef: docs/rulings.json#ruling-holds-in-scope
+    shortfall: "Today no hold protection exists anywhere: PlaceAsync and RemoveAsync are StubRetentionHolds stubs that throw NotImplementedException, CreateCohortHoldGuard and GuardHeldRows throw NotImplementedException so no hold-guard trigger can be installed, and nothing in the sweep, erasure, or host-delete paths checks holds."
+    reason: null
+    question: null

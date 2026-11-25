@@ -6,7 +6,7 @@
       "slice": "host-delete",
       "title": "Host-initiated deletes are in scope",
       "summary": "Direct host deletes and coordinated deletes via IHostDeleteGuard are first-class actions in Cohort's contract.",
-      "rule": "When host code deletes a row directly or through IHostDeleteGuard, any active hold on the row or on a cascade-reachable retained child must block the delete (raising SQLSTATE CH001 on direct SQL deletes or returning HostDeleteOutcome.Protected from IHostDeleteGuard)."
+      "rule": "When host code deletes a row directly, any active hold on the row or on a cascade-reachable retained child must block the delete with SQLSTATE CH001; when deleting through IHostDeleteGuard, any active hold or positive LegalMin protecting the row or a cascade-reachable retained child must suppress the delete action and return HostDeleteOutcome.Protected."
     },
     {
       "id": "ruling-holds-in-scope",

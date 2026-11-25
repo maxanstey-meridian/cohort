@@ -78,8 +78,8 @@ public sealed partial class OracleRowsDiscovererTests
             .Should()
             .OnlyHaveUniqueItems("discovered row IDs must not collide under ledger normalization");
 
-        var (canonicalSlices, expectedCapabilityIds) = ReadCapabilitiesMetadata(repoRoot);
-        var expectedRulingIds = ReadRulingIds(repoRoot);
+        var (canonicalSlices, expectedCapabilityRows) = ReadCapabilitiesMetadata(repoRoot);
+        var expectedRulingRows = ReadRulingRows(repoRoot);
 
         canonicalSlices.Should().HaveCount(9);
         foreach (var row in rows)
@@ -96,25 +96,58 @@ public sealed partial class OracleRowsDiscovererTests
 
         rows.Count.Should().BeInRange(120, 220);
 
-        var idSet = allIds.ToHashSet(StringComparer.Ordinal);
-        foreach (var expectedRulingId in expectedRulingIds)
+        var rowsById = rows.ToDictionary(static row => row.Id, StringComparer.Ordinal);
+        foreach (var expectedRuling in expectedRulingRows)
         {
-            idSet
+            rowsById
                 .Should()
-                .Contain(
-                    expectedRulingId,
-                    $"every ruling in docs/rulings.json must be emitted as '{expectedRulingId}'"
+                .ContainKey(
+                    expectedRuling.Id,
+                    $"every ruling in docs/rulings.json must be emitted as '{expectedRuling.Id}'"
+                );
+            rowsById[expectedRuling.Id]
+                .Should()
+                .Be(
+                    expectedRuling,
+                    $"ruling row '{expectedRuling.Id}' must match slice and where from docs/rulings.json"
                 );
         }
 
-        foreach (var expectedCapabilityId in expectedCapabilityIds)
+        foreach (var expectedCapability in expectedCapabilityRows)
         {
-            idSet
+            rowsById
                 .Should()
-                .Contain(
-                    expectedCapabilityId,
-                    $"every capability in docs/capabilities.json must be emitted as '{expectedCapabilityId}'"
+                .ContainKey(
+                    expectedCapability.Id,
+                    $"every capability in docs/capabilities.json must be emitted as '{expectedCapability.Id}'"
                 );
+            rowsById[expectedCapability.Id]
+                .Should()
+                .Be(
+                    expectedCapability,
+                    $"capability row '{expectedCapability.Id}' must match slice and where from docs/capabilities.json"
+                );
+        }
+
+        var apiRows = rows.Where(static r => r.Id.StartsWith("api_", StringComparison.Ordinal))
+            .ToList();
+        foreach (var apiRow in apiRows)
+        {
+            apiRow
+                .Where.Should()
+                .StartWith(
+                    "Cohort/",
+                    $"API row '{apiRow.Id}' must point to a repo-relative path under Cohort/"
+                );
+            apiRow
+                .Where.Should()
+                .EndWith(".cs", $"API row '{apiRow.Id}' must point to a C# source file");
+            apiRow
+                .Where.Should()
+                .NotContain("\\", $"API row '{apiRow.Id}' must use forward slashes in where");
+            File.Exists(Path.Combine(repoRoot, apiRow.Where))
+                .Should()
+                .BeTrue($"API row '{apiRow.Id}' where path '{apiRow.Where}' must exist on disk");
         }
 
         rows.Count(static r => r.Id.StartsWith("api_attr_", StringComparison.Ordinal))
@@ -136,11 +169,52 @@ public sealed partial class OracleRowsDiscovererTests
             .Should()
             .Be(15, "all 15 public type entry points must be discovered");
 
-        idSet.Should().Contain("api_attr_retain");
-        idSet.Should().Contain("api_port_retention_holds_place_async");
-        idSet.Should().Contain("api_ext_service_collection_extensions_add_cohort");
-        idSet.Should().Contain("api_opt_multi_tenant");
-        idSet.Should().Contain("api_type_cohort_readiness_exception");
+        DiscoveredRow[] expectedConcreteRows =
+        [
+            new(
+                "api_ext_service_collection_extensions_add_cohort",
+                "readiness",
+                "Cohort/Hosting/ServiceCollectionExtensions.cs"
+            ),
+            new(
+                "api_ext_service_collection_extensions_add_cohort_worker",
+                "worker",
+                "Cohort/Hosting/ServiceCollectionExtensions.cs"
+            ),
+            new(
+                "api_ext_service_collection_extensions_add_retirement_step",
+                "sweep-strategies",
+                "Cohort/Hosting/ServiceCollectionExtensions.cs"
+            ),
+            new("api_attr_retain", "readiness", "Cohort/Abstractions/RetainAttribute.cs"),
+            new(
+                "api_port_retention_holds_place_async",
+                "holds",
+                "Cohort/Abstractions/IRetentionHolds.cs"
+            ),
+            new("api_opt_multi_tenant", "readiness", "Cohort/Hosting/CohortOptionsBuilder.cs"),
+            new(
+                "api_type_cohort_readiness_exception",
+                "readiness",
+                "Cohort/Abstractions/CohortReadinessException.cs"
+            ),
+            new("ruling_host_deletes", "host-delete", "docs/rulings.json#ruling-host-deletes"),
+            new(
+                "cap_fk_set_null_cols",
+                "fk-graph",
+                "docs/capabilities.json#fkActions.set-null-cols"
+            ),
+        ];
+
+        foreach (var expected in expectedConcreteRows)
+        {
+            rowsById
+                .Should()
+                .ContainKey(expected.Id, $"expected concrete row '{expected.Id}' to be emitted");
+            rowsById[expected.Id]
+                .Should()
+                .Be(expected, $"concrete row '{expected.Id}' must match expected slice and where");
+        }
     }
 
     [Fact]
@@ -424,7 +498,7 @@ public sealed partial class OracleRowsDiscovererTests
 
     private static (
         HashSet<string> CanonicalSlices,
-        List<string> ExpectedCapabilityIds
+        List<DiscoveredRow> ExpectedCapabilityRows
     ) ReadCapabilitiesMetadata(string repoRoot)
     {
         var path = Path.Combine(repoRoot, "docs", "capabilities.json");
@@ -437,36 +511,50 @@ public sealed partial class OracleRowsDiscovererTests
             slices.Add(ReadRequiredString(slice, "id"));
         }
 
-        var expectedIds = new List<string>();
+        var expectedRows = new List<DiscoveredRow>();
         foreach (var (arrayName, prefix) in _capabilityArrays)
         {
             foreach (var entry in root.GetProperty(arrayName).EnumerateArray())
             {
                 var rawId = ReadRequiredString(entry, "id");
-                expectedIds.Add(prefix + ToSnakeCase(rawId));
+                var slice = ReadRequiredString(entry, "slice");
+                expectedRows.Add(
+                    new DiscoveredRow(
+                        prefix + ToSnakeCase(rawId),
+                        slice,
+                        $"docs/capabilities.json#{arrayName}.{rawId}"
+                    )
+                );
             }
         }
 
-        return (slices, expectedIds);
+        return (slices, expectedRows);
     }
 
-    private static List<string> ReadRulingIds(string repoRoot)
+    private static List<DiscoveredRow> ReadRulingRows(string repoRoot)
     {
         var path = Path.Combine(repoRoot, "docs", "rulings.json");
         using var document = JsonDocument.Parse(File.ReadAllText(path));
         var root = document.RootElement;
 
-        var expectedIds = new List<string>();
+        var expectedRows = new List<DiscoveredRow>();
         foreach (var ruling in root.GetProperty("rulings").EnumerateArray())
         {
             var rawId = ReadRequiredString(ruling, "id");
+            var slice = ReadRequiredString(ruling, "slice");
             var trimmed = rawId.StartsWith("ruling-", StringComparison.Ordinal)
                 ? rawId["ruling-".Length..]
                 : rawId;
-            expectedIds.Add("ruling_" + ToSnakeCase(trimmed));
+            expectedRows.Add(
+                new DiscoveredRow(
+                    "ruling_" + ToSnakeCase(trimmed),
+                    slice,
+                    $"docs/rulings.json#{rawId}"
+                )
+            );
         }
 
-        return expectedIds;
+        return expectedRows;
     }
 
     private static string ReadRequiredString(JsonElement element, string propertyName)

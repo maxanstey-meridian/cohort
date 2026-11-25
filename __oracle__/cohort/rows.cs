@@ -53,7 +53,7 @@ file sealed record OracleRow(string Id, string Slice, string Where);
 
 file static class Discoverer
 {
-    private static readonly (string ArrayName, string Prefix)[] CapabilityArrays =
+    private static readonly (string ArrayName, string Prefix)[] _capabilityArrays =
     [
         ("strategies", "cap_strategy_"),
         ("fkActions", "cap_fk_"),
@@ -203,7 +203,7 @@ file static class Discoverer
         }
 
         var rows = new List<OracleRow>();
-        foreach (var (arrayName, prefix) in CapabilityArrays)
+        foreach (var (arrayName, prefix) in _capabilityArrays)
         {
             if (
                 !root.TryGetProperty(arrayName, out var arrayElement)

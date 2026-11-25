@@ -7,6 +7,7 @@ using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 
 namespace Cohort.Tests.LayerB.Corpus;
@@ -1001,6 +1002,7 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
         var interceptor = new RlsSessionConnectionInterceptor(rlsScope);
 
         var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
         services.AddSingleton(rlsScope);
         services.AddSingleton<IRetentionExecutionScope>(rlsScope);
         services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));

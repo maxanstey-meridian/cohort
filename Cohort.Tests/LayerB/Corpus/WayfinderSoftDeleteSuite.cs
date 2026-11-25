@@ -98,7 +98,9 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             new StaticRuleProvider(
                 new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
                 {
+                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                     ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete),
+                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                 }
             ),
             db =>
@@ -165,6 +167,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         EntitySummaries:
                         [
                             new ExpectedEntitySummary(
+                                UsersEntityId,
+                                "users",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
+                            ),
+                            new ExpectedEntitySummary(
                                 ProjectsEntityId,
                                 "projects",
                                 "soft_delete",
@@ -174,6 +187,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                                 Deferred: 0,
                                 NullAnchor: 0,
                                 ExpectedRecordKeys: ["1"]
+                            ),
+                            new ExpectedEntitySummary(
+                                EventsEntityId,
+                                "events",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
                             ),
                         ]
                     ),
@@ -199,7 +223,9 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             new StaticRuleProvider(
                 new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
                 {
+                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                     ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete),
+                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                 }
             ),
             db =>
@@ -263,6 +289,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         EntitySummaries:
                         [
                             new ExpectedEntitySummary(
+                                UsersEntityId,
+                                "users",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
+                            ),
+                            new ExpectedEntitySummary(
                                 ProjectsEntityId,
                                 "projects",
                                 "soft_delete",
@@ -272,6 +309,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                                 Deferred: 0,
                                 NullAnchor: 0,
                                 ExpectedRecordKeys: ["2"]
+                            ),
+                            new ExpectedEntitySummary(
+                                EventsEntityId,
+                                "events",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
                             ),
                         ]
                     ),
@@ -301,7 +349,9 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             new StaticRuleProvider(
                 new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
                 {
+                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                     ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
+                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
                 }
             ),
             db =>
@@ -360,6 +410,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         EntitySummaries:
                         [
                             new ExpectedEntitySummary(
+                                UsersEntityId,
+                                "users",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
+                            ),
+                            new ExpectedEntitySummary(
                                 ProjectsEntityId,
                                 "projects",
                                 "purge",
@@ -369,6 +430,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                                 Deferred: 0,
                                 NullAnchor: 0,
                                 ExpectedRecordKeys: ["1"]
+                            ),
+                            new ExpectedEntitySummary(
+                                EventsEntityId,
+                                "events",
+                                "purge",
+                                Affected: 0,
+                                Held: 0,
+                                Blocked: 0,
+                                Deferred: 0,
+                                NullAnchor: 0,
+                                ExpectedRecordKeys: []
                             ),
                         ]
                     ),

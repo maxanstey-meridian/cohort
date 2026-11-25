@@ -46,7 +46,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
         var deletedAt = new DateTimeOffset(2026, 5, 1, 12, 0, 0, TimeSpan.Zero);
-        var anonymisedAt = new DateTimeOffset(2026, 5, 2, 8, 30, 0, TimeSpan.Zero);
 
         await ExecuteSqlAsync(
             db.AdminConnectionString,
@@ -105,7 +104,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         );
 
         timestampOnlyResult.IsMatch.Should().BeTrue(timestampOnlyResult.FormatDiagnostics());
-        anonymisedAt.Should().BeAfter(deletedAt);
     }
 
     [Fact]

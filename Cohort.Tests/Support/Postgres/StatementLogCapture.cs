@@ -6,6 +6,8 @@ namespace Cohort.Tests.Support.Postgres;
 
 public sealed partial class StatementLogCapture
 {
+    private static readonly TimeSpan _defaultReadTimeout = TimeSpan.FromSeconds(10);
+
     private readonly PostgresContainerFixture _fixture;
     private readonly DateTime _sinceUtc;
 
@@ -41,17 +43,36 @@ public sealed partial class StatementLogCapture
         var sentinel = $"cohort_sentinel_{Guid.NewGuid():N}";
         await EmitSentinelAsync(sentinel, cancellationToken);
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_defaultReadTimeout);
+
         string stderr;
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            stderr = await _fixture.GetContainerStderrLogsAsync(_sinceUtc, cancellationToken);
+            if (timeoutCts.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new TimeoutException(
+                    $"Timed out after {_defaultReadTimeout} waiting for PostgreSQL statement-log sentinel '{sentinel}'."
+                );
+            }
+
+            stderr = await _fixture.GetContainerStderrLogsAsync(_sinceUtc, timeoutCts.Token);
             if (stderr.Contains(sentinel, StringComparison.Ordinal))
             {
                 break;
             }
 
-            await Task.Yield();
+            try
+            {
+                await Task.Delay(10, timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Timed out after {_defaultReadTimeout} waiting for PostgreSQL statement-log sentinel '{sentinel}'."
+                );
+            }
         }
 
         return ParseStatements(stderr, ApplicationName, sentinel);

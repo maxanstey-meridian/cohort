@@ -12,6 +12,8 @@ public enum RowLockMode
 
 public sealed class LockProbe : IAsyncDisposable
 {
+    private static readonly TimeSpan _defaultWaitTimeout = TimeSpan.FromSeconds(10);
+
     private readonly string _monitorConnectionString;
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
@@ -166,12 +168,21 @@ public sealed class LockProbe : IAsyncDisposable
             );
         }
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_defaultWaitTimeout);
+
         await using var monitorConnection = new NpgsqlConnection(_monitorConnectionString);
-        await monitorConnection.OpenAsync(cancellationToken);
+        await monitorConnection.OpenAsync(timeoutCts.Token);
 
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (timeoutCts.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new TimeoutException(
+                    $"Timed out after {_defaultWaitTimeout} waiting for a PostgreSQL session to block on PID {BackendPid}."
+                );
+            }
 
             await using var command = new NpgsqlCommand(
                 """
@@ -186,13 +197,22 @@ public sealed class LockProbe : IAsyncDisposable
             );
             command.Parameters.AddWithValue("pid", BackendPid);
 
-            var hasWaiter = (bool)(await command.ExecuteScalarAsync(cancellationToken) ?? false);
+            var hasWaiter = (bool)(await command.ExecuteScalarAsync(timeoutCts.Token) ?? false);
             if (hasWaiter)
             {
                 return;
             }
 
-            await Task.Yield();
+            try
+            {
+                await Task.Delay(10, timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Timed out after {_defaultWaitTimeout} waiting for a PostgreSQL session to block on PID {BackendPid}."
+                );
+            }
         }
     }
 

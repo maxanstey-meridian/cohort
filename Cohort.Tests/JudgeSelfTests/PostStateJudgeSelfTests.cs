@@ -902,6 +902,119 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         );
     }
 
+    [Fact]
+    public async Task HoldAndLedgerJudges_WithUuidEntityAndTenantColumns_ReadAndVerifyCleanly()
+    {
+        await using var database = await postgres.CreateDatabaseAsync();
+
+        var holdId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var entityId = Guid.NewGuid();
+        var tenantId = Guid.NewGuid();
+
+        await ExecuteSqlAsync(
+            database.MigratorConnectionString,
+            $"""
+            CREATE SCHEMA cohort_uuid;
+
+            CREATE TABLE cohort_uuid.retention_holds (
+                hold_id uuid PRIMARY KEY,
+                entity_id uuid NOT NULL,
+                record_key text NOT NULL,
+                tenant_id uuid NULL,
+                reason text NOT NULL,
+                created_at timestamptz NOT NULL,
+                expires_at timestamptz NULL,
+                removed_at timestamptz NULL
+            );
+
+            CREATE TABLE cohort_uuid.retention_runs (
+                run_id uuid PRIMARY KEY,
+                tenant_id uuid NULL,
+                run_kind text NOT NULL,
+                status text NOT NULL,
+                started_at timestamptz NOT NULL,
+                completed_at timestamptz NULL
+            );
+
+            CREATE TABLE cohort_uuid.retention_run_entity_summaries (
+                run_id uuid NOT NULL,
+                entity_id uuid NOT NULL,
+                category text NOT NULL,
+                strategy text NOT NULL,
+                affected bigint NOT NULL,
+                held bigint NOT NULL,
+                blocked bigint NOT NULL,
+                deferred bigint NOT NULL,
+                null_anchor bigint NOT NULL,
+                PRIMARY KEY (run_id, entity_id)
+            );
+
+            CREATE TABLE cohort_uuid.retention_run_rows (
+                run_id uuid NOT NULL,
+                entity_id uuid NOT NULL,
+                record_key text NOT NULL,
+                PRIMARY KEY (run_id, entity_id, record_key)
+            );
+
+            INSERT INTO cohort_uuid.retention_holds
+                (hold_id, entity_id, record_key, tenant_id, reason, created_at)
+            VALUES
+                ('{holdId}', '{entityId}', '42', '{tenantId}', 'litigation', '2026-01-10T00:00:00Z');
+
+            INSERT INTO cohort_uuid.retention_runs
+                (run_id, tenant_id, run_kind, status, started_at, completed_at)
+            VALUES
+                ('{runId}', '{tenantId}', 'sweep', 'succeeded', '2026-01-10T00:00:00Z', '2026-01-10T00:01:00Z');
+
+            INSERT INTO cohort_uuid.retention_run_entity_summaries
+                (run_id, entity_id, category, strategy, affected, held, blocked, deferred, null_anchor)
+            VALUES
+                ('{runId}', '{entityId}', 'invoices', 'purge', 1, 1, 0, 0, 0);
+
+            INSERT INTO cohort_uuid.retention_run_rows (run_id, entity_id, record_key)
+            VALUES ('{runId}', '{entityId}', '99');
+            """
+        );
+
+        var holdJudge = new HoldAndSqlStateJudge(database.AdminConnectionString);
+        var holdResult = await holdJudge.VerifyActiveHoldAsync(
+            "cohort_uuid",
+            holdId,
+            expectedEntityId: entityId.ToString("D"),
+            expectedRecordKey: "42",
+            expectedTenantId: tenantId.ToString("D"),
+            expectedReason: "litigation"
+        );
+        holdResult.IsMatch.Should().BeTrue(holdResult.FormatDiagnostics());
+
+        var ledgerJudge = new LedgerJudge(database.AdminConnectionString);
+        var ledgerResult = await ledgerJudge.VerifyRunAsync(
+            "cohort_uuid",
+            new ExpectedRetentionRun(
+                runId,
+                tenantId.ToString("D"),
+                "sweep",
+                "succeeded",
+                RequireCompletedAt: true,
+                [
+                    new ExpectedEntitySummary(
+                        entityId.ToString("D"),
+                        "invoices",
+                        "purge",
+                        Affected: 1,
+                        Held: 1,
+                        Blocked: 0,
+                        Deferred: 0,
+                        NullAnchor: 0,
+                        ExpectedRecordKeys: ["99"]
+                    ),
+                ]
+            )
+        );
+        ledgerResult.IsMatch.Should().BeTrue(ledgerResult.FormatDiagnostics());
+    }
+
     private static async Task ExecuteSqlAsync(string connectionString, string sql)
     {
         await using var connection = new NpgsqlConnection(connectionString);

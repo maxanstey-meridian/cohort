@@ -76,7 +76,7 @@ public sealed class LedgerJudge
 
         await using var command = new NpgsqlCommand(
             $"""
-            SELECT run_id, tenant_id, run_kind, status, started_at, completed_at
+            SELECT run_id, tenant_id::text, run_kind, status, started_at, completed_at
             FROM {qualifiedTable}
             WHERE run_id = @runId;
             """,
@@ -214,7 +214,7 @@ public sealed class LedgerJudge
 
         await using var command = new NpgsqlCommand(
             $"""
-            SELECT entity_id, category, strategy, affected, held, blocked, deferred, null_anchor
+            SELECT entity_id::text, category, strategy, affected, held, blocked, deferred, null_anchor
             FROM {qualifiedTable}
             WHERE run_id = @runId;
             """,
@@ -349,7 +349,7 @@ public sealed class LedgerJudge
 
         await using var command = new NpgsqlCommand(
             $"""
-            SELECT entity_id, record_key
+            SELECT entity_id::text, record_key
             FROM {qualifiedTable}
             WHERE run_id = @runId;
             """,

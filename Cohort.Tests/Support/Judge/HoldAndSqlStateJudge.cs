@@ -325,7 +325,7 @@ public sealed class HoldAndSqlStateJudge
             $"{TablePostStateJudge.QuoteIdentifier(schema)}.{TablePostStateJudge.QuoteIdentifier("retention_holds")}";
         await using var command = new NpgsqlCommand(
             $"""
-            SELECT hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at
+            SELECT hold_id, entity_id::text, record_key, tenant_id::text, reason, created_at, expires_at, removed_at
             FROM {qualifiedTable}
             WHERE hold_id = @holdId;
             """,

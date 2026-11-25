@@ -356,19 +356,44 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     )
     {
         var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<HostDeleteRowsDbContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<HostDeleteRowsDbContext>(configureOptions);
-        services.AddSingleton(RowsRuleProvider());
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<HostDeleteRowsDbContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<HostDeleteRowsDbContext>(configureOptions);
+            services.AddSingleton(RowsRuleProvider());
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<HostDeleteRowsDbContext>();
-        await context.Database.EnsureCreatedAsync();
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<HostDeleteRowsDbContext>();
+            await context.Database.EnsureCreatedAsync();
 
-        return new HostDeleteScenario<HostDeleteRowsDbContext>(database, provider, scope, context);
+            return new HostDeleteScenario<HostDeleteRowsDbContext>(
+                database,
+                provider,
+                scope.Value,
+                context
+            );
+        }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
+
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
+
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private async Task<HostDeleteScenario<HostDeleteCascadeDbContext>> CreateCascadeScenarioAsync(
@@ -376,24 +401,45 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     )
     {
         var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<HostDeleteCascadeDbContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<HostDeleteCascadeDbContext>(configureOptions);
-        services.AddSingleton(CascadeRuleProvider());
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<HostDeleteCascadeDbContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<HostDeleteCascadeDbContext>(configureOptions);
+            services.AddSingleton(CascadeRuleProvider());
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<HostDeleteCascadeDbContext>();
-        await context.Database.EnsureCreatedAsync();
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context =
+                scope.Value.ServiceProvider.GetRequiredService<HostDeleteCascadeDbContext>();
+            await context.Database.EnsureCreatedAsync();
 
-        return new HostDeleteScenario<HostDeleteCascadeDbContext>(
-            database,
-            provider,
-            scope,
-            context
-        );
+            return new HostDeleteScenario<HostDeleteCascadeDbContext>(
+                database,
+                provider,
+                scope.Value,
+                context
+            );
+        }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
+
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
+
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task SeedRowAsync(HostDeleteRowsDbContext context, int id)

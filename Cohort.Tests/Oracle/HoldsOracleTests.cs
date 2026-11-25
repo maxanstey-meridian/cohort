@@ -498,18 +498,38 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     )
     {
         var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<HoldsRowsDbContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<HoldsRowsDbContext>(configureOptions);
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<HoldsRowsDbContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<HoldsRowsDbContext>(configureOptions);
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<HoldsRowsDbContext>();
-        await context.Database.EnsureCreatedAsync();
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<HoldsRowsDbContext>();
+            await context.Database.EnsureCreatedAsync();
 
-        return new HoldScenario<HoldsRowsDbContext>(database, provider, scope, context);
+            return new HoldScenario<HoldsRowsDbContext>(database, provider, scope.Value, context);
+        }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
+
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
+
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private async Task<HoldScenario<HoldsScopeDbContext>> CreateScopeScenarioAsync(
@@ -518,19 +538,39 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     )
     {
         var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<HoldsScopeDbContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<HoldsScopeDbContext>(configureOptions);
-        services.AddSingleton(ruleProvider);
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<HoldsScopeDbContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<HoldsScopeDbContext>(configureOptions);
+            services.AddSingleton(ruleProvider);
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<HoldsScopeDbContext>();
-        await context.Database.EnsureCreatedAsync();
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<HoldsScopeDbContext>();
+            await context.Database.EnsureCreatedAsync();
 
-        return new HoldScenario<HoldsScopeDbContext>(database, provider, scope, context);
+            return new HoldScenario<HoldsScopeDbContext>(database, provider, scope.Value, context);
+        }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
+
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
+
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task SeedRowAsync(

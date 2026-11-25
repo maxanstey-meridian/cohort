@@ -521,20 +521,40 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         where TContext : DbContext
     {
         var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<TContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<TContext>(configureOptions);
-        services.AddSingleton(ruleProvider);
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddDbContext<TContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<TContext>(configureOptions);
+            services.AddSingleton(ruleProvider);
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<TContext>();
-        await context.Database.EnsureCreatedAsync();
-        await seedAsync(context);
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<TContext>();
+            await context.Database.EnsureCreatedAsync();
+            await seedAsync(context);
 
-        return new Scenario<TContext>(database, provider, scope);
+            return new Scenario<TContext>(database, provider, scope.Value);
+        }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
+
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
+
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task AssertTableStateAsync(

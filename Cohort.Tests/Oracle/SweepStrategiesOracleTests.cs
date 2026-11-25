@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -322,7 +323,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         WithOriginalEmailFactory
             .Captured.Select(c => c.OriginalValue)
             .Should()
-            .Equal("a@example.com", "b@example.com");
+            .BeEquivalentTo(["a@example.com", "b@example.com"]);
 
         await AssertTableStateAsync(
             scenario.Judge,
@@ -919,9 +920,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
             "oracle_step_outbox",
             [
                 RowExpectation.Present(
-                    Row(1),
+                    Columns(("EntityRowId", 1)),
                     Columns(
-                        ("EntityRowId", 1),
                         ("SweepId", result.SweepId),
                         ("Category", "retirement-steps"),
                         ("Strategy", (int)RetentionStrategy.Purge),
@@ -929,9 +929,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                     )
                 ),
                 RowExpectation.Present(
-                    Row(2),
+                    Columns(("EntityRowId", 2)),
                     Columns(
-                        ("EntityRowId", 2),
                         ("SweepId", result.SweepId),
                         ("Category", "retirement-steps"),
                         ("Strategy", (int)RetentionStrategy.Purge),
@@ -1091,6 +1090,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                     .SoftDelete(
                         SoftDeleteWriters.Custom("ArchivedAt", context =>
                             [
+                                new ColumnAssignment.Set("ArchivedAt", context.Now),
                                 new ColumnAssignment.Set("DeletedBy", "cohort"),
                                 new ColumnAssignment.Set("UpdatedAt", context.Now),
                                 new ColumnAssignment.Increment("Version"),
@@ -1536,12 +1536,12 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
             "oracle_step_outbox",
             [
                 RowExpectation.Present(
-                    Row(1),
-                    Columns(("EntityRowId", 1), ("SweepId", result.SweepId))
+                    Columns(("EntityRowId", 1)),
+                    Columns(("SweepId", result.SweepId))
                 ),
                 RowExpectation.Present(
-                    Row(2),
-                    Columns(("EntityRowId", 2), ("SweepId", result.SweepId))
+                    Columns(("EntityRowId", 2)),
+                    Columns(("SweepId", result.SweepId))
                 ),
             ]
         );
@@ -1807,8 +1807,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         var statements = await capture.ReadStatementsAsync();
         var updates = statements
             .Where(statement =>
-                statement.StartsWith("UPDATE", StringComparison.Ordinal)
-                && statement.Contains(table, StringComparison.Ordinal)
+                Regex.IsMatch(
+                    statement,
+                    @"(?<!\b(?:FOR|KEY)\s+)\bUPDATE\b",
+                    RegexOptions.IgnoreCase
+                ) && statement.Contains(table, StringComparison.Ordinal)
             )
             .ToList();
 

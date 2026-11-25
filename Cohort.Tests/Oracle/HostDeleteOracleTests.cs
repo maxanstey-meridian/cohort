@@ -272,6 +272,23 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
             [RowExpectation.Present(Row(1), Columns())]
         );
 
+        // A delete through the guard is also suppressed with Protected when the row sits inside
+        // its rule's positive LegalMin.
+        var legalDeleteRuns = 0;
+        var protectedByLegalMin = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_legalEntityId, null, 1)],
+            async _ => legalDeleteRuns++
+        );
+        protectedByLegalMin.Should().Be(HostDeleteOutcome.Protected);
+        legalDeleteRuns
+            .Should()
+            .Be(0, "the guard suppresses the delete when the row is inside a positive LegalMin");
+        await AssertTableStateAsync(
+            scenario.Judge,
+            LegalTableName,
+            [RowExpectation.Present(Row(1), Columns())]
+        );
+
         // With no hold on either row, the direct SQL delete of the unheld parent cascades
         // through the unheld child.
         var released = await scenario.HoldJudge.AssertStatementSucceedsAsync(
@@ -292,6 +309,13 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     }
 
     // --- Shared scenario plumbing. ---
+
+    private static IRetentionRuleProvider RowsRuleProvider()
+    {
+        var provider = Substitute.For<IRetentionRuleProvider>();
+        ResolveRule(provider, "host-delete-rows", RetentionRule());
+        return provider;
+    }
 
     private static IRetentionRuleProvider CascadeRuleProvider()
     {
@@ -337,6 +361,7 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
             options.UseNpgsql(database.MigratorConnectionString)
         );
         services.AddCohort<HostDeleteRowsDbContext>(configureOptions);
+        services.AddSingleton(RowsRuleProvider());
 
         var provider = services.BuildServiceProvider();
         var scope = provider.CreateAsyncScope();

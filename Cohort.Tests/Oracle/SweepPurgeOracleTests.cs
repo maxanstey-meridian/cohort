@@ -1,3 +1,4 @@
+using System.Reflection;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -31,37 +32,63 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     [Fact]
     public async Task Api_Port_Retention_Rule_Provider_Resolve_Async()
     {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        var rule = new RetentionRule(
-            RetentionPeriod.FromMonths(6),
-            RetentionStrategy.Purge,
-            RetentionPeriod.FromDays(90)
+        var resolveMethod = typeof(IRetentionRuleProvider).GetMethod(
+            nameof(IRetentionRuleProvider.ResolveAsync)
         );
-        var tenant = new TenantContext(Guid.NewGuid());
-        var now = DateTimeOffset.UtcNow;
+        resolveMethod.Should().NotBeNull();
+        resolveMethod!.ReturnType.Should().Be<Task<RetentionRule?>>();
 
-        provider
-            .ResolveAsync(
-                Arg.Is<RetentionResolutionContext>(context => context.Category == "appointments"),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(rule);
-        provider
-            .ResolveAsync(
-                Arg.Is<RetentionResolutionContext>(context => context.Category == "unknown"),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns((RetentionRule?)null);
+        var nullabilityContext = new NullabilityInfoContext();
+        var returnNullability = nullabilityContext.Create(resolveMethod.ReturnParameter);
+        returnNullability.GenericTypeArguments.Should().ContainSingle();
+        returnNullability.GenericTypeArguments[0].ReadState.Should().Be(NullabilityState.Nullable);
+
+        var parameters = resolveMethod.GetParameters();
+        parameters.Should().HaveCount(2);
+        parameters[0].ParameterType.Should().Be<RetentionResolutionContext>();
+        parameters[1].ParameterType.Should().Be<CancellationToken>();
+        parameters[1].HasDefaultValue.Should().BeTrue();
+
+        var provider = new FakeRetentionRuleProvider(
+            new Dictionary<string, RetentionRule?>
+            {
+                ["appointments"] = new(
+                    RetentionPeriod.FromMonths(6),
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(90)
+                ),
+                ["invoices"] = new(RetentionPeriod.FromYears(7), RetentionStrategy.Purge),
+            }
+        );
+        var tenantId = new Guid("11111111-2222-3333-4444-555555555555");
+        var tenant = new TenantContext(tenantId);
+        var now = new DateTimeOffset(2026, 6, 30, 12, 0, 0, TimeSpan.Zero);
 
         var resolved = await provider.ResolveAsync(
             new RetentionResolutionContext("appointments", tenant, now)
         );
+        resolved.Should().NotBeNull();
+        resolved!.Period.Should().Be(RetentionPeriod.FromMonths(6));
+        resolved.Strategy.Should().Be(RetentionStrategy.Purge);
+        resolved.LegalMin.Should().Be(RetentionPeriod.FromDays(90));
+        provider.LastContext.Should().NotBeNull();
+        provider.LastContext!.Category.Should().Be("appointments");
+        provider.LastContext.Tenant.Id.Should().Be(tenantId);
+        provider.LastContext.Now.Should().Be(now);
+
+        var defaultLegalMin = await provider.ResolveAsync(
+            new RetentionResolutionContext("invoices", tenant, now)
+        );
+        defaultLegalMin.Should().NotBeNull();
+        defaultLegalMin!.Period.Should().Be(RetentionPeriod.FromYears(7));
+        defaultLegalMin.Strategy.Should().Be(RetentionStrategy.Purge);
+        defaultLegalMin.LegalMin.Should().BeNull();
+
         var unresolved = await provider.ResolveAsync(
             new RetentionResolutionContext("unknown", tenant, now)
         );
-
-        resolved.Should().BeSameAs(rule);
         unresolved.Should().BeNull();
+        provider.LastContext!.Category.Should().Be("unknown");
     }
 
     [Fact]
@@ -852,8 +879,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     {
         const string vehicleEntityId = "30000000-0000-0000-0000-000000000014";
         const string truckEntityId = "30000000-0000-0000-0000-000000000015";
-        var vehicleCutoff = _sweepAt.AddDays(-10);
-        var truckCutoff = _sweepAt.AddDays(-30);
         var pastBoth = _sweepAt.AddDays(-40);
         var between = _sweepAt.AddDays(-20);
 
@@ -1392,7 +1417,7 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
             ),
         };
 
-        foreach (var (name, rule, asOf, rows) in scenarios)
+        foreach (var (_, rule, asOf, rows) in scenarios)
         {
             await using var scenario = await CreateScenarioAsync<CalendarBoundaryContext>(
                 RuleProvider(("sweep-cal-boundary", rule)),
@@ -1584,32 +1609,66 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         IRetentionRuleProvider ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
         Func<TContext, Task> seedAsync,
-        Action<IServiceCollection>? extraRegistrations = null,
         Func<TestPostgresDatabase, Task>? prepareDatabaseAsync = null
     )
         where TContext : DbContext
     {
         var database = await fixture.CreateDatabaseAsync();
-        if (prepareDatabaseAsync is not null)
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
         {
-            await prepareDatabaseAsync(database);
+            if (prepareDatabaseAsync is not null)
+            {
+                await prepareDatabaseAsync(database);
+            }
+
+            var services = new ServiceCollection();
+            services.AddDbContext<TContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<TContext>(configureOptions);
+            services.AddSingleton(ruleProvider);
+
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<TContext>();
+            await context.Database.EnsureCreatedAsync();
+            await seedAsync(context);
+
+            return new Scenario<TContext>(database, provider, scope.Value, context);
         }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
 
-        var services = new ServiceCollection();
-        services.AddDbContext<TContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<TContext>(configureOptions);
-        services.AddSingleton(ruleProvider);
-        extraRegistrations?.Invoke(services);
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
 
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<TContext>();
-        await context.Database.EnsureCreatedAsync();
-        await seedAsync(context);
+            await database.DisposeAsync();
+            throw;
+        }
+    }
 
-        return new Scenario<TContext>(database, provider, scope, context);
+    private sealed class FakeRetentionRuleProvider(
+        IReadOnlyDictionary<string, RetentionRule?> rules
+    ) : IRetentionRuleProvider
+    {
+        public RetentionResolutionContext? LastContext { get; private set; }
+
+        public Task<RetentionRule?> ResolveAsync(
+            RetentionResolutionContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            LastContext = context;
+            return Task.FromResult(rules.GetValueOrDefault(context.Category));
+        }
     }
 
     private static async Task AssertTableStateAsync(

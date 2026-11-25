@@ -2,6 +2,7 @@ using System.Reflection;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -205,7 +206,7 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
                 )
             ),
-            options => options.SingleTenant(),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
             async context =>
             {
                 context
@@ -311,7 +312,11 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
                 )
             ),
-            options => options.SingleTenant(),
+            options =>
+                options
+                    .SingleTenant()
+                    .SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt")
+                    .Anonymise("AnonymisedAt"),
             async context =>
             {
                 context
@@ -381,6 +386,41 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 _erasureResultPropertyNames,
                 "the erasure ledger records only per-table counts without storing erased row keys"
             );
+
+        var ledgerJudgement = await scenario.LedgerJudge.VerifyRunAsync(
+            "public",
+            new ExpectedRetentionRun(
+                result.SweepId,
+                TenantId: null,
+                RunKind: "erasure",
+                Status: "completed",
+                RequireCompletedAt: true,
+                EntitySummaries:
+                [
+                    new ExpectedEntitySummary(
+                        "20000000-0000-0000-0000-000000000003",
+                        "erasure-strict-soft-delete",
+                        "purge",
+                        Affected: 1,
+                        Held: 0,
+                        Blocked: 0,
+                        Deferred: 0,
+                        NullAnchor: 0
+                    ),
+                    new ExpectedEntitySummary(
+                        "20000000-0000-0000-0000-000000000004",
+                        "erasure-strict-anonymise",
+                        "anonymise",
+                        Affected: 1,
+                        Held: 0,
+                        Blocked: 0,
+                        Deferred: 0,
+                        NullAnchor: 0
+                    ),
+                ]
+            )
+        );
+        ledgerJudgement.IsMatch.Should().BeTrue(ledgerJudgement.FormatDiagnostics());
 
         await AssertTableStateAsync(
             scenario.Judge,
@@ -543,11 +583,14 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
             _provider = provider;
             Scope = scope;
             Judge = new TablePostStateJudge(database.AdminConnectionString);
+            LedgerJudge = new LedgerJudge(database.AdminConnectionString);
         }
 
         public AsyncServiceScope Scope { get; }
 
         public TablePostStateJudge Judge { get; }
+
+        public LedgerJudge LedgerJudge { get; }
 
         public async ValueTask DisposeAsync()
         {
@@ -648,6 +691,7 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 entity.ToTable("oracle_erasure_port_audits");
                 entity.HasKey(e => e.Id);
             });
+            modelBuilder.ConfigureCohortTables();
         }
     }
 
@@ -666,6 +710,7 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 entity.ToTable("oracle_erasure_strict_anonymise");
                 entity.HasKey(e => e.Id);
             });
+            modelBuilder.ConfigureCohortTables();
         }
     }
 

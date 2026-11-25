@@ -41,14 +41,6 @@ public sealed class RuntimeOracleTests(
         );
         """;
 
-    private const string TenantlessSchemaSql = """
-        CREATE TABLE public.runtime_tenantless_records (
-            id uuid PRIMARY KEY,
-            due_at timestamptz NOT NULL,
-            label text NOT NULL
-        );
-        """;
-
     private const string OwnedTxFailureTriggerSql = """
         CREATE OR REPLACE FUNCTION public.abort_on_fail_label_delete() RETURNS trigger AS $$
         BEGIN
@@ -670,10 +662,7 @@ public sealed class RuntimeOracleTests(
                 USING (current_user = 'cohort_app_system');
             GRANT DELETE ON public.runtime_tenantless_records TO cohort_app_system;
             """;
-        await using var db = await CreateRuntimeDatabaseAsync(
-            extraSql: rlsSql,
-            tenantlessTableOnly: true
-        );
+        await using var db = await CreateRuntimeDatabaseAsync(extraSql: rlsSql);
 
         var rowIds = new[] { Guid.NewGuid(), Guid.NewGuid() };
         await SeedTenantlessRowsAsync(db.AdminConnectionString, rowIds);
@@ -681,7 +670,7 @@ public sealed class RuntimeOracleTests(
         var recordingScope = new RecordingExecutionScope();
         await using var provider = BuildCohort(
             o => o.UseNpgsql(db.SystemRoleConnectionString),
-            o => o.SingleTenant(),
+            o => o.MultiTenant("TenantId"),
             services => services.AddScoped<IRetentionExecutionScope>(_ => recordingScope)
         );
         await using var scope = provider.CreateAsyncScope();
@@ -1017,15 +1006,11 @@ public sealed class RuntimeOracleTests(
             .Be(4, "the previously locked rows retire once the host locks are released");
     }
 
-    private async Task<TestPostgresDatabase> CreateRuntimeDatabaseAsync(
-        string? extraSql = null,
-        bool tenantlessTableOnly = false
-    )
+    private async Task<TestPostgresDatabase> CreateRuntimeDatabaseAsync(string? extraSql = null)
     {
-        var schemaSql = tenantlessTableOnly ? TenantlessSchemaSql : RuntimeSchemaSql;
         var templateName = await postgres.CreateTemplateDatabaseAsync(async connection =>
         {
-            await ExecuteSqlAsync(connection, schemaSql);
+            await ExecuteSqlAsync(connection, RuntimeSchemaSql);
             if (!string.IsNullOrWhiteSpace(extraSql))
             {
                 await ExecuteSqlAsync(connection, extraSql);

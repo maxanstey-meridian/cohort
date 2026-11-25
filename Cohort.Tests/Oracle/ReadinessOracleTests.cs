@@ -636,12 +636,23 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessAnchorContext>(
-            services,
-            o => o.SingleTenant(),
-            error => Regex.IsMatch(error, "anchor", RegexOptions.IgnoreCase),
-            "readiness must name the missing or non-datetime anchor member"
+        var act = FluentActions.Invoking(() =>
+            services.AddCohort<ReadinessAnchorContext>(o => o.SingleTenant())
         );
+        var exception = act.Should().Throw<CohortReadinessException>().Which;
+
+        exception
+            .Errors.Should()
+            .Contain(
+                error => error.Contains("ReadinessStringAnchorEntity", StringComparison.Ordinal),
+                "readiness must name the entity whose anchor member is not a supported date/time type"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error => error.Contains("ReadinessMissingAnchorEntity", StringComparison.Ordinal),
+                "readiness must name the entity whose anchor member is missing"
+            );
     }
 
     [Fact]
@@ -1087,14 +1098,20 @@ file sealed class ReadinessSharedTableContext : DbContext
     }
 }
 
+[Retain("items", "CreatedAt")]
+[RetentionEntityId("11111111-1111-1111-1111-111111111111")]
 file sealed class ReadinessSharedTableEntityA
 {
     public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
+[Retain("items", "CreatedAt")]
+[RetentionEntityId("22222222-2222-2222-2222-222222222222")]
 file sealed class ReadinessSharedTableEntityB
 {
     public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
 file sealed class ReadinessDuplicateIdContext : DbContext
@@ -1314,7 +1331,7 @@ file sealed class ReadinessStringAnchorEntity
 }
 
 [Retain("invoices", "MissingAnchor")]
-[RetentionEntityId("11111111-1111-1111-1111-111111111111")]
+[RetentionEntityId("22222222-2222-2222-2222-222222222222")]
 file sealed class ReadinessMissingAnchorEntity
 {
     public int Id { get; set; }

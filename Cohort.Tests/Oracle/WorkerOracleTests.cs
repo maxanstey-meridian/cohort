@@ -1,5 +1,3 @@
-// The SystemTimeout alias holds the timer constants: inside the nested timer double below, the
-// simple name System binds to the inherited TimeProvider.System property, not the root namespace.
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -7,9 +5,9 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using Xunit;
-using SystemTimeout = System.Threading.Timeout;
 
 namespace Cohort.Tests.Oracle;
 
@@ -17,12 +15,10 @@ namespace Cohort.Tests.Oracle;
 // normalise (lowercase, alphanumeric only) to their row id (Decision D4). All three worker rows
 // are shortfall rows (Decision D3): they assert the locked expect and fail plainly today because
 // AddCohortWorker throws NotImplementedException ("Not implemented: slice 'worker'"). The
-// scheduled run is driven through a virtual clock instead of wall-clock waits, and the sweep is a
-// hand-written port fake that lets the test release each recorded call, so assertions are
-// deterministic however the worker schedules its continuations. No database resources are used,
-// so the shared Postgres container fixture is not joined. The clock is a test double inside this
-// file because adding the Microsoft.Extensions.TimeProvider.Testing package would edit
-// Cohort.Tests.csproj, which this piece does not own.
+// scheduled run is driven through Microsoft.Extensions.Time.Testing.FakeTimeProvider instead of
+// wall-clock waits, and the sweep is a hand-written port fake that lets the test release each
+// recorded call, so assertions are deterministic however the worker schedules its continuations.
+// No database resources are used, so the shared Postgres container fixture is not joined.
 public sealed class WorkerOracleTests
 {
     private const string WorkerSchedule = "0 3 * * *";
@@ -85,7 +81,7 @@ public sealed class WorkerOracleTests
         _ = services.AddCohortWorker();
         await using var provider = services.BuildServiceProvider();
 
-        await WithStartedWorkerAsync(provider, sweep, async () =>
+        await WithStartedWorkerAsync(provider, clock, sweep, async () =>
         {
             // One scheduled run fires at 03:00 Europe/London (02:00 UTC on this BST date).
             clock.Advance(TimeSpan.FromMinutes(11));
@@ -93,7 +89,9 @@ public sealed class WorkerOracleTests
             var first = await sweep.WaitForCallAsync(0, _callTimeout);
             first.Release.TrySetResult(EmptySweepResult());
             var second = await sweep.WaitForCallAsync(1, _callTimeout);
+            var timersBeforeRelease = clock.TimerRegistrations;
             second.Release.TrySetResult(EmptySweepResult());
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _callTimeout);
 
             Guid[] swept = [TenantedTenantId(first.Request), TenantedTenantId(second.Request)];
             swept
@@ -118,7 +116,7 @@ public sealed class WorkerOracleTests
         _ = services.AddCohortWorker();
         await using var provider = services.BuildServiceProvider();
 
-        await WithStartedWorkerAsync(provider, sweep, async () =>
+        await WithStartedWorkerAsync(provider, clock, sweep, async () =>
         {
             // 02:59 Europe/London: one minute before the scheduled occurrence.
             clock.Advance(TimeSpan.FromMinutes(9));
@@ -134,7 +132,9 @@ public sealed class WorkerOracleTests
                 .BeOfType<RetentionSweepRequest.TenantedRequest>(
                     "the run sweeps over the tenants the source returned"
                 );
+            var timersBeforeFirstRelease = clock.TimerRegistrations;
             first.Release.TrySetResult(EmptySweepResult());
+            await clock.WaitForTimerRegistrationAsync(timersBeforeFirstRelease + 1, _callTimeout);
             sweep.CallsCount.Should().Be(1);
 
             // 03:59 Europe/London: still within the same daily occurrence window.
@@ -145,7 +145,9 @@ public sealed class WorkerOracleTests
             // on the next scheduled occurrence and never catches up missed occurrences.
             clock.Advance(TimeSpan.FromHours(72));
             var second = await sweep.WaitForCallAsync(1, _callTimeout);
+            var timersBeforeSecondRelease = clock.TimerRegistrations;
             second.Release.TrySetResult(EmptySweepResult());
+            await clock.WaitForTimerRegistrationAsync(timersBeforeSecondRelease + 1, _callTimeout);
             sweep
                 .CallsCount.Should()
                 .Be(
@@ -159,6 +161,7 @@ public sealed class WorkerOracleTests
 
     private static async Task WithStartedWorkerAsync(
         ServiceProvider provider,
+        ObservableFakeTimeProvider clock,
         FakeSweep sweep,
         Func<Task> run
     )
@@ -168,6 +171,7 @@ public sealed class WorkerOracleTests
         await worker.StartAsync(lifetime.Token);
         try
         {
+            await clock.WaitForTimerRegistrationAsync(1, _callTimeout);
             await run();
         }
         finally
@@ -180,12 +184,12 @@ public sealed class WorkerOracleTests
 
     private static (
         ServiceCollection Services,
-        FakeTimeProvider Clock,
+        ObservableFakeTimeProvider Clock,
         IRetentionTenantSource Source,
         FakeSweep Sweep
     ) BuildServices(TenantContext[] tenants)
     {
-        var clock = new FakeTimeProvider(_startUtc);
+        var clock = new ObservableFakeTimeProvider(_startUtc);
         var source = Substitute.For<IRetentionTenantSource>();
         source.GetTenantsAsync(Arg.Any<CancellationToken>()).Returns(tenants);
         var sweep = new FakeSweep();
@@ -316,42 +320,45 @@ public sealed class WorkerOracleTests
         TaskCompletionSource<RetentionSweepResult> Release
     );
 
-    // Virtual clock standing in for the host's TimeProvider: timers created through CreateTimer
-    // (the mechanism behind Task.Delay(..., TimeProvider, ...)) fire while the test advances
-    // time, so the worker's cron waits resolve deterministically instead of on wall-clock waits.
-    private sealed class FakeTimeProvider(DateTimeOffset start) : TimeProvider
+    // Thin subclass of Microsoft.Extensions.Time.Testing.FakeTimeProvider that delegates all
+    // clock and timer mechanics to the official library while signalling when the worker
+    // registers or reschedules an active timer, so tests advance time only after the worker is
+    // parked on its next wait.
+    private sealed class ObservableFakeTimeProvider(DateTimeOffset start) : FakeTimeProvider(start)
     {
         private readonly object _gate = new();
-        private readonly List<FakeTimer> _timers = [];
-        private DateTimeOffset _now = start;
+        private int _registrations;
+        private TaskCompletionSource? _signal;
 
-        public override DateTimeOffset GetUtcNow()
+        public int TimerRegistrations
         {
-            lock (_gate)
+            get
             {
-                return _now;
+                lock (_gate)
+                {
+                    return _registrations;
+                }
             }
         }
 
-        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
-
-        public void Advance(TimeSpan delta)
+        public async Task WaitForTimerRegistrationAsync(int expectedCount, TimeSpan timeout)
         {
-            lock (_gate)
+            while (true)
             {
-                _now += delta;
-                while (true)
+                TaskCompletionSource signal;
+                lock (_gate)
                 {
-                    FakeTimer? due = _timers
-                        .Where(timer => timer.NextDueUtc is { } at && at <= _now)
-                        .MinBy(timer => timer.NextDueUtc);
-                    if (due is null)
+                    if (_registrations >= expectedCount)
                     {
-                        break;
+                        return;
                     }
 
-                    due.Fire();
+                    signal = _signal ??= new TaskCompletionSource(
+                        TaskCreationOptions.RunContinuationsAsynchronously
+                    );
                 }
+
+                await signal.Task.WaitAsync(timeout);
             }
         }
 
@@ -362,127 +369,44 @@ public sealed class WorkerOracleTests
             TimeSpan period
         )
         {
-            ArgumentNullException.ThrowIfNull(callback);
-            var timer = new FakeTimer(this, callback, state, dueTime, period);
-            lock (_gate)
+            var inner = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime != Timeout.InfiniteTimeSpan)
             {
-                _timers.Add(timer);
-                timer.Reschedule(_now);
+                RecordRegistration();
             }
 
-            return timer;
+            return new ObservingTimer(this, inner);
         }
 
-        private void Remove(FakeTimer timer)
+        private void RecordRegistration()
         {
+            TaskCompletionSource? signal;
             lock (_gate)
             {
-                _ = _timers.Remove(timer);
+                _registrations++;
+                signal = _signal;
+                _signal = null;
             }
+
+            signal?.TrySetResult();
         }
 
-        private sealed class FakeTimer : ITimer
+        private sealed class ObservingTimer(ObservableFakeTimeProvider owner, ITimer inner) : ITimer
         {
-            private readonly FakeTimeProvider _owner;
-            private readonly TimerCallback _callback;
-            private readonly object? _state;
-            private TimeSpan _dueTime;
-            private TimeSpan _period;
-            private DateTimeOffset? _nextDueUtc;
-            private bool _disposed;
-
-            public FakeTimer(
-                FakeTimeProvider owner,
-                TimerCallback callback,
-                object? state,
-                TimeSpan dueTime,
-                TimeSpan period
-            )
-            {
-                _owner = owner;
-                _callback = callback;
-                _state = state;
-                _dueTime = dueTime;
-                _period = period;
-            }
-
-            public DateTimeOffset? NextDueUtc => _nextDueUtc;
-
-            public TimeSpan DueTime => _dueTime;
-
-            public TimeSpan Period => _period;
-
-            public TimeSpan Timeout
-            {
-                get
-                {
-                    if (_nextDueUtc is not { } due)
-                    {
-                        return SystemTimeout.InfiniteTimeSpan;
-                    }
-
-                    var remaining = due - _owner._now;
-                    return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
-                }
-            }
-
-            public bool IsActive => !_disposed && _nextDueUtc is not null;
-
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
-                lock (_owner._gate)
+                var changed = inner.Change(dueTime, period);
+                if (changed && dueTime != Timeout.InfiniteTimeSpan)
                 {
-                    if (_disposed)
-                    {
-                        return false;
-                    }
-
-                    _dueTime = dueTime;
-                    _period = period;
-                    Reschedule(_owner._now);
-                    return true;
-                }
-            }
-
-            public void Dispose()
-            {
-                if (_disposed)
-                {
-                    return;
+                    owner.RecordRegistration();
                 }
 
-                _disposed = true;
-                _nextDueUtc = null;
-                _owner.Remove(this);
+                return changed;
             }
 
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
+            public void Dispose() => inner.Dispose();
 
-            internal void Reschedule(DateTimeOffset now)
-            {
-                _nextDueUtc =
-                    _dueTime == SystemTimeout.InfiniteTimeSpan
-                        ? null
-                        : now + (_dueTime < TimeSpan.Zero ? TimeSpan.Zero : _dueTime);
-            }
-
-            internal void Fire()
-            {
-                if (_disposed)
-                {
-                    return;
-                }
-
-                _nextDueUtc =
-                    _period == SystemTimeout.InfiniteTimeSpan || _period <= TimeSpan.Zero
-                        ? null
-                        : _nextDueUtc + _period;
-                _callback(_state);
-            }
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
         }
     }
 

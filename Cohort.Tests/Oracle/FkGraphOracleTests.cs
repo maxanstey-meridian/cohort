@@ -582,9 +582,9 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
                     database.AdminConnectionString,
                     """
                     ALTER TABLE oracle_fk_set_null_cols_child
-                        DROP CONSTRAINT FK_oracle_fk_set_null_cols_child_owner;
+                        DROP CONSTRAINT "FK_oracle_fk_set_null_cols_child_owner";
                     ALTER TABLE oracle_fk_set_null_cols_child
-                        ADD CONSTRAINT FK_oracle_fk_set_null_cols_child_owner
+                        ADD CONSTRAINT "FK_oracle_fk_set_null_cols_child_owner"
                         FOREIGN KEY ("OwnerId", "OwnerCode")
                         REFERENCES oracle_fk_set_null_cols_parent ("Id", "Code")
                         ON DELETE SET NULL ("OwnerId");
@@ -652,26 +652,45 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
         where TContext : DbContext
     {
         var database = await fixture.CreateDatabaseAsync();
-
-        var services = new ServiceCollection();
-        services.AddDbContext<TContext>(options =>
-            options.UseNpgsql(database.MigratorConnectionString)
-        );
-        services.AddCohort<TContext>(configureOptions);
-        services.AddSingleton(ruleProvider);
-
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<TContext>();
-        await context.Database.EnsureCreatedAsync();
-        if (adjustSchemaAsync is not null)
+        ServiceProvider? provider = null;
+        AsyncServiceScope? scope = null;
+        try
         {
-            await adjustSchemaAsync(database);
+            var services = new ServiceCollection();
+            services.AddDbContext<TContext>(options =>
+                options.UseNpgsql(database.MigratorConnectionString)
+            );
+            services.AddCohort<TContext>(configureOptions);
+            services.AddSingleton(ruleProvider);
+
+            provider = services.BuildServiceProvider();
+            scope = provider.CreateAsyncScope();
+            var context = scope.Value.ServiceProvider.GetRequiredService<TContext>();
+            await context.Database.EnsureCreatedAsync();
+            if (adjustSchemaAsync is not null)
+            {
+                await adjustSchemaAsync(database);
+            }
+
+            await seedAsync(context);
+
+            return new Scenario<TContext>(database, provider, scope.Value, context);
         }
+        catch
+        {
+            if (scope is { } createdScope)
+            {
+                await createdScope.DisposeAsync();
+            }
 
-        await seedAsync(context);
+            if (provider is not null)
+            {
+                await provider.DisposeAsync();
+            }
 
-        return new Scenario<TContext>(database, provider, scope, context);
+            await database.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task AssertTableStateAsync(

@@ -1,0 +1,134 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using Npgsql;
+
+namespace Cohort.Tests.Support.Postgres;
+
+public sealed partial class StatementLogCapture
+{
+    private readonly PostgresContainerFixture _fixture;
+    private readonly DateTime _sinceUtc;
+
+    public StatementLogCapture(PostgresContainerFixture fixture)
+    {
+        ArgumentNullException.ThrowIfNull(fixture);
+
+        _fixture = fixture;
+        ApplicationName = $"cohort_probe_{Guid.NewGuid():N}";
+        // Subtract a small buffer so Docker's 1-second log timestamp granularity never clips lines.
+        _sinceUtc = DateTime.UtcNow.AddSeconds(-5);
+    }
+
+    public string ApplicationName { get; }
+
+    public string BuildCapturedConnectionString(string baseConnectionString)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseConnectionString);
+
+        var builder = new NpgsqlConnectionStringBuilder(baseConnectionString)
+        {
+            Pooling = false,
+            ApplicationName = ApplicationName,
+        };
+
+        return builder.ConnectionString;
+    }
+
+    public async Task<IReadOnlyList<string>> ReadStatementsAsync(
+        CancellationToken cancellationToken = default
+    )
+    {
+        var sentinel = $"cohort_sentinel_{Guid.NewGuid():N}";
+        await EmitSentinelAsync(sentinel, cancellationToken);
+
+        string stderr;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            stderr = await _fixture.GetContainerStderrLogsAsync(_sinceUtc, cancellationToken);
+            if (stderr.Contains(sentinel, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            await Task.Yield();
+        }
+
+        return ParseStatements(stderr, ApplicationName, sentinel);
+    }
+
+    private async Task EmitSentinelAsync(string sentinel, CancellationToken cancellationToken)
+    {
+        var controlBuilder = new NpgsqlConnectionStringBuilder(_fixture.AdminConnectionString)
+        {
+            Pooling = false,
+            ApplicationName = sentinel,
+        };
+
+        await using var connection = new NpgsqlConnection(controlBuilder.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        await using var command = new NpgsqlCommand($"SELECT 1 /* {sentinel} */;", connection);
+        await command.ExecuteScalarAsync(cancellationToken);
+    }
+
+    internal static IReadOnlyList<string> ParseStatements(
+        string stderr,
+        string applicationName,
+        string sentinel
+    )
+    {
+        var statements = new List<string>();
+        var prefix = $"{applicationName} | ";
+        StringBuilder? current = null;
+
+        var lines = stderr.Split('\n');
+        foreach (var rawLine in lines)
+        {
+            var line = rawLine.TrimEnd('\r');
+
+            if (line.Contains(sentinel, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            if (current is not null && line.StartsWith('\t'))
+            {
+                current.Append('\n');
+                current.Append(line.AsSpan(1));
+                continue;
+            }
+
+            if (current is not null)
+            {
+                statements.Add(current.ToString());
+                current = null;
+            }
+
+            if (!line.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var rest = line[prefix.Length..];
+            var match = StatementLogLineRegex().Match(rest);
+            if (match.Success)
+            {
+                current = new StringBuilder(match.Groups["sql"].Value);
+            }
+        }
+
+        if (current is not null)
+        {
+            statements.Add(current.ToString());
+        }
+
+        return statements;
+    }
+
+    [GeneratedRegex(
+        @"^LOG:\s+(?:statement|execute\s+[^:]+):\s+(?<sql>.*)$",
+        RegexOptions.CultureInvariant
+    )]
+    private static partial Regex StatementLogLineRegex();
+}

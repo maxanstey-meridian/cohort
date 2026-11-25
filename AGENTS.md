@@ -30,7 +30,7 @@ Public library contract types live in `Cohort/Abstractions/` (`Cohort.Domain` an
 
 ## Shortfall Trait Convention
 
-Mark tests for not-yet-implemented oracle slices with `[Trait("OracleStatus", "shortfall")]`. Never use `Skip=` on shortfall tests: `task test` filters them out (`OracleStatus!=shortfall`) while `task oracle:junit` runs them unfiltered so the oracle ledger records red shortfalls.
+Mark tests for not-yet-implemented oracle slices with `[Trait("OracleStatus", "shortfall")]`. Never use `Skip=` on shortfall tests: `task test` excludes both `OracleStatus=shortfall` and `Category=LayerB` (`OracleStatus!=shortfall&Category!=LayerB`), `task oracle:junit` runs unfiltered so the oracle ledger records red shortfalls, and `task census` runs `Category=LayerB` against `Cohort.Tests/LayerB/census-baseline.json`.
 
 ## Never-Commit Paths
 

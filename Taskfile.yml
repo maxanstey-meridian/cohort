@@ -13,9 +13,9 @@ tasks:
       - dotnet build Cohort.slnx --no-restore
 
   test:
-    desc: Run non-shortfall tests without rebuilding
+    desc: Run non-shortfall tests without rebuilding (excludes Layer B)
     cmds:
-      - dotnet test Cohort.slnx --no-build --filter "OracleStatus!=shortfall"
+      - dotnet test Cohort.slnx --no-build --filter "OracleStatus!=shortfall&Category!=LayerB"
 
   oracle:junit:
     desc: Run all tests unfiltered and write JUnit XML for the oracle ledger
@@ -25,7 +25,7 @@ tasks:
   census:
     desc: Run Layer B real-world corpus census tests
     cmds:
-      - echo "Layer B corpus fixtures land in Phase 2b" && dotnet test Cohort.Tests/Cohort.Tests.csproj --no-build --filter "Category=LayerB"
+      - dotnet test Cohort.Tests/Cohort.Tests.csproj --no-build --filter "Category=LayerB" --logger "console;verbosity=normal"
 
   format:
     desc: Apply analyzer fixes and format C# files with CSharpier

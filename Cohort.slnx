@@ -1,0 +1,4 @@
+<Solution>
+    <Project Path="Cohort/Cohort.csproj" />
+    <Project Path="Cohort.Tests/Cohort.Tests.csproj" />
+</Solution>

@@ -1,0 +1,319 @@
+#nullable enable
+Cohort.Application.AnonymiseFactoryExecutionMode
+Cohort.Application.AnonymiseFactoryExecutionMode.PerRow = 1 -> Cohort.Application.AnonymiseFactoryExecutionMode
+Cohort.Application.AnonymiseFactoryExecutionMode.PerRowWithOriginalValue = 2 -> Cohort.Application.AnonymiseFactoryExecutionMode
+Cohort.Application.AnonymiseFactoryExecutionMode.Static = 0 -> Cohort.Application.AnonymiseFactoryExecutionMode
+Cohort.Application.CohortReadinessException
+Cohort.Application.CohortReadinessException.CohortReadinessException(System.Collections.Generic.IEnumerable<string!>! errors) -> void
+Cohort.Application.CohortReadinessException.Errors.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Application.ErasureTransaction
+Cohort.Application.ErasureTransaction.Caller = 1 -> Cohort.Application.ErasureTransaction
+Cohort.Application.ErasureTransaction.Owned = 0 -> Cohort.Application.ErasureTransaction
+Cohort.Application.HostDeleteOutcome
+Cohort.Application.HostDeleteOutcome.Executed = 0 -> Cohort.Application.HostDeleteOutcome
+Cohort.Application.HostDeleteOutcome.Protected = 1 -> Cohort.Application.HostDeleteOutcome
+Cohort.Application.IAnonymiseUpdateHook
+Cohort.Application.IAnonymiseUpdateHook.GetAssignments(Cohort.Domain.ColumnAssignmentContext! context) -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!
+Cohort.Application.IAnonymiseValueFactory
+Cohort.Application.IAnonymiseValueFactory.Create(Cohort.Domain.AnonymiseValueContext! context) -> object?
+Cohort.Application.IAnonymiseValueFactory.ExecutionMode.get -> Cohort.Application.AnonymiseFactoryExecutionMode
+Cohort.Application.IHostDeleteGuard
+Cohort.Application.IHostDeleteGuard.ExecuteAsync(System.Collections.Generic.IReadOnlyCollection<Cohort.Domain.RetainedRow!>! rows, System.Func<System.Threading.CancellationToken, System.Threading.Tasks.Task!>! deleteAction, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.HostDeleteOutcome>!
+Cohort.Application.IRetentionErasure
+Cohort.Application.IRetentionErasure.ExecuteAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.ErasureResult!>!
+Cohort.Application.IRetentionExecutionScope
+Cohort.Application.IRetentionExecutionScope.RunAsync(Cohort.Application.RetentionExecutionContext! context, System.Func<System.Threading.Tasks.Task!>! work, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionHolds
+Cohort.Application.IRetentionHolds.PlaceAsync(Cohort.Domain.PlaceHoldRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.PlaceHoldOutcome>!
+Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionRuleProvider
+Cohort.Application.IRetentionRuleProvider.ResolveAsync(Cohort.Domain.RetentionResolutionContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionRule?>!
+Cohort.Application.IRetentionStep<TEntity>
+Cohort.Application.IRetentionStep<TEntity>.ExecuteAsync(TEntity row, Cohort.Domain.RetirementStepContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionSweep
+Cohort.Application.IRetentionSweep.ExecuteAsync(Cohort.Application.RetentionSweepRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionSweepResult!>!
+Cohort.Application.IRetentionTenantSource
+Cohort.Application.IRetentionTenantSource.GetTenantsAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Cohort.Domain.TenantContext!>!>!
+Cohort.Application.ISoftDeleteWriter
+Cohort.Application.ISoftDeleteWriter.GetAssignments(Cohort.Domain.ColumnAssignmentContext! context) -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!
+Cohort.Application.ISoftDeleteWriter.MarkerPropertyName.get -> string!
+Cohort.Application.PlaceHoldOutcome
+Cohort.Application.PlaceHoldOutcome.HoldIdInUse = 2 -> Cohort.Application.PlaceHoldOutcome
+Cohort.Application.PlaceHoldOutcome.Placed = 0 -> Cohort.Application.PlaceHoldOutcome
+Cohort.Application.PlaceHoldOutcome.RowNotFound = 1 -> Cohort.Application.PlaceHoldOutcome
+Cohort.Application.RetentionErasureRequest
+Cohort.Application.RetentionErasureRequest.At.get -> System.DateTimeOffset?
+Cohort.Application.RetentionErasureRequest.Scope.get -> Cohort.Domain.ErasureScope!
+Cohort.Application.RetentionErasureRequest.TenantedRequest
+Cohort.Application.RetentionErasureRequest.TenantedRequest.Tenant.get -> Cohort.Domain.TenantContext!
+Cohort.Application.RetentionErasureRequest.Transaction.get -> Cohort.Application.ErasureTransaction
+Cohort.Application.RetentionErasureRequest.UntenantedRequest
+Cohort.Application.RetentionExecutionContext
+Cohort.Application.RetentionExecutionContext.System
+Cohort.Application.RetentionExecutionContext.System.System(Cohort.Application.RetentionSystemWork Work) -> void
+Cohort.Application.RetentionExecutionContext.System.Work.get -> Cohort.Application.RetentionSystemWork
+Cohort.Application.RetentionExecutionContext.System.Work.init -> void
+Cohort.Application.RetentionExecutionContext.Tenant
+Cohort.Application.RetentionExecutionContext.Tenant.Tenant(System.Guid TenantId) -> void
+Cohort.Application.RetentionExecutionContext.Tenant.TenantId.get -> System.Guid
+Cohort.Application.RetentionExecutionContext.Tenant.TenantId.init -> void
+Cohort.Application.RetentionSweepRequest
+Cohort.Application.RetentionSweepRequest.At.get -> System.DateTimeOffset?
+Cohort.Application.RetentionSweepRequest.TenantedRequest
+Cohort.Application.RetentionSweepRequest.TenantedRequest.Tenant.get -> Cohort.Domain.TenantContext!
+Cohort.Application.RetentionSweepRequest.UntenantedRequest
+Cohort.Application.RetentionSystemWork
+Cohort.Application.RetentionSystemWork.Readiness = 0 -> Cohort.Application.RetentionSystemWork
+Cohort.Application.RetentionSystemWork.TenantlessPass = 1 -> Cohort.Application.RetentionSystemWork
+Cohort.Application.SoftDeleteWriters
+Cohort.Domain.AnonymiseAttribute
+Cohort.Domain.AnonymiseAttribute.AnonymiseAttribute(Cohort.Domain.AnonymiseMethod method, string? literal = null) -> void
+Cohort.Domain.AnonymiseAttribute.Literal.get -> string?
+Cohort.Domain.AnonymiseAttribute.Method.get -> Cohort.Domain.AnonymiseMethod
+Cohort.Domain.AnonymiseMethod
+Cohort.Domain.AnonymiseMethod.EmptyString = 1 -> Cohort.Domain.AnonymiseMethod
+Cohort.Domain.AnonymiseMethod.FixedLiteral = 2 -> Cohort.Domain.AnonymiseMethod
+Cohort.Domain.AnonymiseMethod.Null = 0 -> Cohort.Domain.AnonymiseMethod
+Cohort.Domain.AnonymiseValueContext
+Cohort.Domain.AnonymiseValueContext.AnonymiseValueContext(System.Type! EntityType, string! MemberName, object? OriginalValue, System.DateTimeOffset Now, System.Guid? TenantId) -> void
+Cohort.Domain.AnonymiseValueContext.EntityType.get -> System.Type!
+Cohort.Domain.AnonymiseValueContext.EntityType.init -> void
+Cohort.Domain.AnonymiseValueContext.MemberName.get -> string!
+Cohort.Domain.AnonymiseValueContext.MemberName.init -> void
+Cohort.Domain.AnonymiseValueContext.Now.get -> System.DateTimeOffset
+Cohort.Domain.AnonymiseValueContext.Now.init -> void
+Cohort.Domain.AnonymiseValueContext.OriginalValue.get -> object?
+Cohort.Domain.AnonymiseValueContext.OriginalValue.init -> void
+Cohort.Domain.AnonymiseValueContext.TenantId.get -> System.Guid?
+Cohort.Domain.AnonymiseValueContext.TenantId.init -> void
+Cohort.Domain.AnonymiseWithAttribute
+Cohort.Domain.AnonymiseWithAttribute.AnonymiseWithAttribute(System.Type! factoryType) -> void
+Cohort.Domain.AnonymiseWithAttribute.FactoryType.get -> System.Type!
+Cohort.Domain.ColumnAssignment
+Cohort.Domain.ColumnAssignment.Increment
+Cohort.Domain.ColumnAssignment.Increment.Delta.get -> int
+Cohort.Domain.ColumnAssignment.Increment.Increment(string! propertyName, int delta = 1) -> void
+Cohort.Domain.ColumnAssignment.PropertyName.get -> string!
+Cohort.Domain.ColumnAssignment.Set
+Cohort.Domain.ColumnAssignment.Set.Set(string! propertyName, object? value) -> void
+Cohort.Domain.ColumnAssignment.Set.Value.get -> object?
+Cohort.Domain.ColumnAssignmentContext
+Cohort.Domain.ColumnAssignmentContext.Category.get -> string!
+Cohort.Domain.ColumnAssignmentContext.Category.init -> void
+Cohort.Domain.ColumnAssignmentContext.ColumnAssignmentContext(System.Type! EntityType, string! Category, System.Guid? TenantId, System.DateTimeOffset Now) -> void
+Cohort.Domain.ColumnAssignmentContext.EntityType.get -> System.Type!
+Cohort.Domain.ColumnAssignmentContext.EntityType.init -> void
+Cohort.Domain.ColumnAssignmentContext.Now.get -> System.DateTimeOffset
+Cohort.Domain.ColumnAssignmentContext.Now.init -> void
+Cohort.Domain.ColumnAssignmentContext.TenantId.get -> System.Guid?
+Cohort.Domain.ColumnAssignmentContext.TenantId.init -> void
+Cohort.Domain.EntitySweepCount
+Cohort.Domain.EntitySweepCount.Affected.get -> long
+Cohort.Domain.EntitySweepCount.Affected.init -> void
+Cohort.Domain.EntitySweepCount.BlockedCount.get -> long
+Cohort.Domain.EntitySweepCount.BlockedCount.init -> void
+Cohort.Domain.EntitySweepCount.Category.get -> string!
+Cohort.Domain.EntitySweepCount.Category.init -> void
+Cohort.Domain.EntitySweepCount.DeferredCount.get -> long
+Cohort.Domain.EntitySweepCount.DeferredCount.init -> void
+Cohort.Domain.EntitySweepCount.EntitySweepCount(System.Type! EntityType, string! Category, System.Guid? TenantId, Cohort.Domain.RetentionStrategy Strategy, long Affected, long HeldCount, long SkippedCount, long NullAnchorCount, long RetainedCount, long DeferredCount, long BlockedCount) -> void
+Cohort.Domain.EntitySweepCount.EntityType.get -> System.Type!
+Cohort.Domain.EntitySweepCount.EntityType.init -> void
+Cohort.Domain.EntitySweepCount.HeldCount.get -> long
+Cohort.Domain.EntitySweepCount.HeldCount.init -> void
+Cohort.Domain.EntitySweepCount.NullAnchorCount.get -> long
+Cohort.Domain.EntitySweepCount.NullAnchorCount.init -> void
+Cohort.Domain.EntitySweepCount.RetainedCount.get -> long
+Cohort.Domain.EntitySweepCount.RetainedCount.init -> void
+Cohort.Domain.EntitySweepCount.SkippedCount.get -> long
+Cohort.Domain.EntitySweepCount.SkippedCount.init -> void
+Cohort.Domain.EntitySweepCount.Strategy.get -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.EntitySweepCount.Strategy.init -> void
+Cohort.Domain.EntitySweepCount.TenantId.get -> System.Guid?
+Cohort.Domain.EntitySweepCount.TenantId.init -> void
+Cohort.Domain.ErasureResult
+Cohort.Domain.ErasureResult.Complete.get -> bool
+Cohort.Domain.ErasureResult.Complete.init -> void
+Cohort.Domain.ErasureResult.CompletedAt.get -> System.DateTimeOffset
+Cohort.Domain.ErasureResult.CompletedAt.init -> void
+Cohort.Domain.ErasureResult.Counts.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntitySweepCount!>!
+Cohort.Domain.ErasureResult.Counts.init -> void
+Cohort.Domain.ErasureResult.EntityFailures.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.ErasureResult.EntityFailures.init -> void
+Cohort.Domain.ErasureResult.ErasureResult(System.Guid SweepId, System.DateTimeOffset StartedAt, System.DateTimeOffset CompletedAt, Cohort.Domain.ErasureScope! Scope, System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntitySweepCount!>! Counts, System.Collections.Generic.IReadOnlyList<string!>! EntityFailures, bool Complete) -> void
+Cohort.Domain.ErasureResult.Scope.get -> Cohort.Domain.ErasureScope!
+Cohort.Domain.ErasureResult.Scope.init -> void
+Cohort.Domain.ErasureResult.StartedAt.get -> System.DateTimeOffset
+Cohort.Domain.ErasureResult.StartedAt.init -> void
+Cohort.Domain.ErasureResult.SweepId.get -> System.Guid
+Cohort.Domain.ErasureResult.SweepId.init -> void
+Cohort.Domain.ErasureScope
+Cohort.Domain.ErasureScope.Kind.get -> string!
+Cohort.Domain.ErasureScope.Subject.get -> object!
+Cohort.Domain.ErasureSubjectAttribute
+Cohort.Domain.ErasureSubjectAttribute.ErasureSubjectAttribute(string! kind) -> void
+Cohort.Domain.ErasureSubjectAttribute.Kind.get -> string!
+Cohort.Domain.ExemptFromRetentionAttribute
+Cohort.Domain.ExemptFromRetentionAttribute.ExemptFromRetentionAttribute(string! reason) -> void
+Cohort.Domain.ExemptFromRetentionAttribute.Reason.get -> string!
+Cohort.Domain.HoldGuard
+Cohort.Domain.PlaceHoldRequest
+Cohort.Domain.PlaceHoldRequest.ExpiresAt.get -> System.DateTimeOffset?
+Cohort.Domain.PlaceHoldRequest.ExpiresAt.init -> void
+Cohort.Domain.PlaceHoldRequest.HoldId.get -> System.Guid
+Cohort.Domain.PlaceHoldRequest.HoldId.init -> void
+Cohort.Domain.PlaceHoldRequest.PlaceHoldRequest(System.Guid HoldId, Cohort.Domain.RetainedRow! Row, string! Reason, System.DateTimeOffset? ExpiresAt = null) -> void
+Cohort.Domain.PlaceHoldRequest.Reason.get -> string!
+Cohort.Domain.PlaceHoldRequest.Reason.init -> void
+Cohort.Domain.PlaceHoldRequest.Row.get -> Cohort.Domain.RetainedRow!
+Cohort.Domain.PlaceHoldRequest.Row.init -> void
+Cohort.Domain.RetainAttribute
+Cohort.Domain.RetainAttribute.AnchorMember.get -> string!
+Cohort.Domain.RetainAttribute.Category.get -> string!
+Cohort.Domain.RetainAttribute.RetainAttribute(string! category, string! anchorMember) -> void
+Cohort.Domain.RetainedRow
+Cohort.Domain.RetainedRow.EntityId.get -> System.Guid
+Cohort.Domain.RetainedRow.KeyValues.get -> System.Collections.Generic.IReadOnlyList<object!>!
+Cohort.Domain.RetainedRow.TenantId.get -> System.Guid?
+Cohort.Domain.RetentionAnonymisedAtAttribute
+Cohort.Domain.RetentionAnonymisedAtAttribute.RetentionAnonymisedAtAttribute() -> void
+Cohort.Domain.RetentionDeletedAtAttribute
+Cohort.Domain.RetentionDeletedAtAttribute.RetentionDeletedAtAttribute() -> void
+Cohort.Domain.RetentionEntityIdAttribute
+Cohort.Domain.RetentionEntityIdAttribute.Id.get -> System.Guid
+Cohort.Domain.RetentionEntityIdAttribute.RetentionEntityIdAttribute(string! id) -> void
+Cohort.Domain.RetentionEntityIds
+Cohort.Domain.RetentionHold
+Cohort.Domain.RetentionHold.CreatedAt.get -> System.DateTimeOffset
+Cohort.Domain.RetentionHold.CreatedAt.init -> void
+Cohort.Domain.RetentionHold.EntityId.get -> System.Guid
+Cohort.Domain.RetentionHold.EntityId.init -> void
+Cohort.Domain.RetentionHold.ExpiresAt.get -> System.DateTimeOffset?
+Cohort.Domain.RetentionHold.ExpiresAt.init -> void
+Cohort.Domain.RetentionHold.HoldId.get -> System.Guid
+Cohort.Domain.RetentionHold.HoldId.init -> void
+Cohort.Domain.RetentionHold.Reason.get -> string!
+Cohort.Domain.RetentionHold.Reason.init -> void
+Cohort.Domain.RetentionHold.RecordKey.get -> string!
+Cohort.Domain.RetentionHold.RecordKey.init -> void
+Cohort.Domain.RetentionHold.RemovedAt.get -> System.DateTimeOffset?
+Cohort.Domain.RetentionHold.RemovedAt.init -> void
+Cohort.Domain.RetentionHold.RetentionHold(System.Guid HoldId, System.Guid EntityId, string! RecordKey, System.Guid? TenantId, string! Reason, System.DateTimeOffset CreatedAt, System.DateTimeOffset? ExpiresAt, System.DateTimeOffset? RemovedAt) -> void
+Cohort.Domain.RetentionHold.TenantId.get -> System.Guid?
+Cohort.Domain.RetentionHold.TenantId.init -> void
+Cohort.Domain.RetentionPeriod
+Cohort.Domain.RetentionPeriod.Days.get -> int
+Cohort.Domain.RetentionPeriod.Days.init -> void
+Cohort.Domain.RetentionPeriod.Months.get -> int
+Cohort.Domain.RetentionPeriod.Months.init -> void
+Cohort.Domain.RetentionPeriod.RetentionPeriod(int Years, int Months, int Days) -> void
+Cohort.Domain.RetentionPeriod.Years.get -> int
+Cohort.Domain.RetentionPeriod.Years.init -> void
+Cohort.Domain.RetentionResolutionContext
+Cohort.Domain.RetentionResolutionContext.Category.get -> string!
+Cohort.Domain.RetentionResolutionContext.Category.init -> void
+Cohort.Domain.RetentionResolutionContext.Now.get -> System.DateTimeOffset
+Cohort.Domain.RetentionResolutionContext.Now.init -> void
+Cohort.Domain.RetentionResolutionContext.RetentionResolutionContext(string! Category, Cohort.Domain.TenantContext! Tenant, System.DateTimeOffset Now) -> void
+Cohort.Domain.RetentionResolutionContext.Tenant.get -> Cohort.Domain.TenantContext!
+Cohort.Domain.RetentionResolutionContext.Tenant.init -> void
+Cohort.Domain.RetentionRule
+Cohort.Domain.RetentionRule.LegalMin.get -> Cohort.Domain.RetentionPeriod?
+Cohort.Domain.RetentionRule.LegalMin.init -> void
+Cohort.Domain.RetentionRule.Period.get -> Cohort.Domain.RetentionPeriod!
+Cohort.Domain.RetentionRule.Period.init -> void
+Cohort.Domain.RetentionRule.RetentionRule(Cohort.Domain.RetentionPeriod! Period, Cohort.Domain.RetentionStrategy Strategy, Cohort.Domain.RetentionPeriod? LegalMin = null) -> void
+Cohort.Domain.RetentionRule.Strategy.get -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetentionRule.Strategy.init -> void
+Cohort.Domain.RetentionSoftDeleteAttribute
+Cohort.Domain.RetentionSoftDeleteAttribute.RetentionSoftDeleteAttribute() -> void
+Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetentionStrategy.Anonymise = 2 -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetentionStrategy.Purge = 0 -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetentionStrategy.SoftDelete = 1 -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetentionSweepResult
+Cohort.Domain.RetentionSweepResult.CompletedAt.get -> System.DateTimeOffset
+Cohort.Domain.RetentionSweepResult.CompletedAt.init -> void
+Cohort.Domain.RetentionSweepResult.Counts.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntitySweepCount!>!
+Cohort.Domain.RetentionSweepResult.Counts.init -> void
+Cohort.Domain.RetentionSweepResult.EntityFailures.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetentionSweepResult.EntityFailures.init -> void
+Cohort.Domain.RetentionSweepResult.RetentionSweepResult(System.Guid SweepId, System.DateTimeOffset StartedAt, System.DateTimeOffset CompletedAt, System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntitySweepCount!>! Counts, System.Collections.Generic.IReadOnlyList<string!>! EntityFailures) -> void
+Cohort.Domain.RetentionSweepResult.StartedAt.get -> System.DateTimeOffset
+Cohort.Domain.RetentionSweepResult.StartedAt.init -> void
+Cohort.Domain.RetentionSweepResult.SweepId.get -> System.Guid
+Cohort.Domain.RetentionSweepResult.SweepId.init -> void
+Cohort.Domain.RetentionTenantAttribute
+Cohort.Domain.RetentionTenantAttribute.RetentionTenantAttribute() -> void
+Cohort.Domain.RetentionTenantlessAttribute
+Cohort.Domain.RetentionTenantlessAttribute.RetentionTenantlessAttribute() -> void
+Cohort.Domain.RetirementStepContext
+Cohort.Domain.RetirementStepContext.At.get -> System.DateTimeOffset
+Cohort.Domain.RetirementStepContext.At.init -> void
+Cohort.Domain.RetirementStepContext.Category.get -> string!
+Cohort.Domain.RetirementStepContext.Category.init -> void
+Cohort.Domain.RetirementStepContext.RetirementStepContext(System.Guid SweepId, string! Category, Cohort.Domain.RetentionStrategy Strategy, System.Guid? TenantId, System.DateTimeOffset At) -> void
+Cohort.Domain.RetirementStepContext.Strategy.get -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.RetirementStepContext.Strategy.init -> void
+Cohort.Domain.RetirementStepContext.SweepId.get -> System.Guid
+Cohort.Domain.RetirementStepContext.SweepId.init -> void
+Cohort.Domain.RetirementStepContext.TenantId.get -> System.Guid?
+Cohort.Domain.RetirementStepContext.TenantId.init -> void
+Cohort.Domain.TenantContext
+Cohort.Domain.TenantContext.Id.get -> System.Guid
+Cohort.Domain.TenantContext.Jurisdiction.get -> string?
+Cohort.Domain.TenantContext.Tags.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+Cohort.Domain.TenantContext.TenantContext(System.Guid id, string? jurisdiction = null, System.Collections.Generic.IReadOnlyDictionary<string!, string!>? tags = null) -> void
+Cohort.Hosting.CohortOptions
+Cohort.Hosting.CohortOptions.AnonymisedAtPropertyName.get -> string?
+Cohort.Hosting.CohortOptions.AnonymiseUpdateHook.get -> Cohort.Application.IAnonymiseUpdateHook?
+Cohort.Hosting.CohortOptions.BatchSize.get -> int
+Cohort.Hosting.CohortOptions.LockTimeout.get -> System.TimeSpan
+Cohort.Hosting.CohortOptions.Schedule.get -> string?
+Cohort.Hosting.CohortOptions.SoftDeleteWriter.get -> Cohort.Application.ISoftDeleteWriter?
+Cohort.Hosting.CohortOptions.TenancyMode.get -> Cohort.Hosting.TenancyMode
+Cohort.Hosting.CohortOptions.TenantPropertyName.get -> string?
+Cohort.Hosting.CohortOptions.TimeZone.get -> string!
+Cohort.Hosting.CohortOptionsBuilder
+Cohort.Hosting.CohortOptionsBuilder.Anonymise(string! anonymisedAtPropertyName, Cohort.Application.IAnonymiseUpdateHook? updateHook = null) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.Anonymise(string! anonymisedAtPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>! extraAssignments) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.BatchSize(int batchSize) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.CohortOptionsBuilder() -> void
+Cohort.Hosting.CohortOptionsBuilder.LockTimeout(System.TimeSpan lockTimeout) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.MultiTenant(string! tenantPropertyName) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.Schedule(string! schedule) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.SingleTenant() -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.SoftDelete(Cohort.Application.ISoftDeleteWriter! writer) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.SoftDeleteFlagAndTimestamp(string! flagPropertyName, string! deletedAtPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>? extraAssignments = null) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.SoftDeleteTimestampOnly(string! deletedAtPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>? extraAssignments = null) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.CohortOptionsBuilder.TimeZone(string! timeZone) -> Cohort.Hosting.CohortOptionsBuilder!
+Cohort.Hosting.RetentionExecutionScope
+Cohort.Hosting.ServiceCollectionExtensions
+Cohort.Hosting.TenancyMode
+Cohort.Hosting.TenancyMode.MultiTenant = 2 -> Cohort.Hosting.TenancyMode
+Cohort.Hosting.TenancyMode.SingleTenant = 1 -> Cohort.Hosting.TenancyMode
+Cohort.Hosting.TenancyMode.Unconfigured = 0 -> Cohort.Hosting.TenancyMode
+Cohort.Migrations.CohortMigrationBuilderExtensions
+Cohort.Migrations.CohortModelBuilderExtensions
+const Cohort.Domain.HoldGuard.SqlState = "CH001" -> string!
+static Cohort.Application.RetentionErasureRequest.Tenanted(Cohort.Domain.TenantContext! tenant, Cohort.Domain.ErasureScope! scope, System.DateTimeOffset? at = null, Cohort.Application.ErasureTransaction transaction = Cohort.Application.ErasureTransaction.Owned) -> Cohort.Application.RetentionErasureRequest.TenantedRequest!
+static Cohort.Application.RetentionErasureRequest.Untenanted(Cohort.Domain.ErasureScope! scope, System.DateTimeOffset? at = null, Cohort.Application.ErasureTransaction transaction = Cohort.Application.ErasureTransaction.Owned) -> Cohort.Application.RetentionErasureRequest.UntenantedRequest!
+static Cohort.Application.RetentionSweepRequest.Tenanted(Cohort.Domain.TenantContext! tenant, System.DateTimeOffset? at = null) -> Cohort.Application.RetentionSweepRequest.TenantedRequest!
+static Cohort.Application.RetentionSweepRequest.Untenanted(System.DateTimeOffset? at = null) -> Cohort.Application.RetentionSweepRequest.UntenantedRequest!
+static Cohort.Application.SoftDeleteWriters.Custom(string! markerPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>! assignments) -> Cohort.Application.ISoftDeleteWriter!
+static Cohort.Application.SoftDeleteWriters.FlagAndTimestamp(string! flagPropertyName, string! deletedAtPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>? extraAssignments = null) -> Cohort.Application.ISoftDeleteWriter!
+static Cohort.Application.SoftDeleteWriters.TimestampOnly(string! deletedAtPropertyName, System.Func<Cohort.Domain.ColumnAssignmentContext!, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ColumnAssignment!>!>? extraAssignments = null) -> Cohort.Application.ISoftDeleteWriter!
+static Cohort.Domain.ErasureScope.For(string! kind, object! subject) -> Cohort.Domain.ErasureScope!
+static Cohort.Domain.RetainedRow.ForKey(System.Guid entityId, System.Guid? tenantId, params object![]! keyValues) -> Cohort.Domain.RetainedRow!
+static Cohort.Domain.RetentionEntityIds.Of<TEntity>() -> System.Guid
+static Cohort.Domain.RetentionPeriod.FromDays(int days) -> Cohort.Domain.RetentionPeriod!
+static Cohort.Domain.RetentionPeriod.FromMonths(int months) -> Cohort.Domain.RetentionPeriod!
+static Cohort.Domain.RetentionPeriod.FromYears(int years) -> Cohort.Domain.RetentionPeriod!
+static Cohort.Domain.RetentionPeriod.Zero.get -> Cohort.Domain.RetentionPeriod!
+static Cohort.Hosting.RetentionExecutionScope.Unisolated.get -> Cohort.Application.IRetentionExecutionScope!
+static Cohort.Hosting.ServiceCollectionExtensions.AddCohort<TContext>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<Cohort.Hosting.CohortOptionsBuilder!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Cohort.Hosting.ServiceCollectionExtensions.AddCohortWorker(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Cohort.Hosting.ServiceCollectionExtensions.AddRetirementStep<TEntity, TStep>(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static Cohort.Migrations.CohortMigrationBuilderExtensions.CreateCohortHoldGuard(this Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder! migrationBuilder, string! cohortSchema = "public") -> Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder!
+static Cohort.Migrations.CohortMigrationBuilderExtensions.GuardHeldRows(this Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder! migrationBuilder, string! table, System.Guid entityId, string? schema = null, string! cohortSchema = "public") -> Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder!
+static Cohort.Migrations.CohortModelBuilderExtensions.ConfigureCohortTables(this Microsoft.EntityFrameworkCore.ModelBuilder! modelBuilder, string? schema = null) -> Microsoft.EntityFrameworkCore.ModelBuilder!

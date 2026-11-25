@@ -1,0 +1,53 @@
+version: '3'
+
+tasks:
+  install:
+    desc: Restore local dotnet tools and NuGet packages
+    cmds:
+      - dotnet tool restore
+      - dotnet restore Cohort.slnx
+
+  build:
+    desc: Build the solution without restoring
+    cmds:
+      - dotnet build Cohort.slnx --no-restore
+
+  test:
+    desc: Run non-shortfall tests without rebuilding
+    cmds:
+      - dotnet test Cohort.slnx --no-build --filter "OracleStatus!=shortfall"
+
+  oracle:junit:
+    desc: Run all tests unfiltered and write JUnit XML for the oracle ledger
+    cmds:
+      - dotnet test Cohort.Tests/Cohort.Tests.csproj --no-build --logger "junit;LogFilePath=TestResults/oracle-junit.xml;MethodFormat=Default;FailureBodyFormat=Verbose"
+
+  census:
+    desc: Run Layer B real-world corpus census tests
+    cmds:
+      - echo "Layer B corpus fixtures land in Phase 2b" && dotnet test Cohort.Tests/Cohort.Tests.csproj --no-build --filter "Category=LayerB"
+
+  format:
+    desc: Apply analyzer fixes and format C# files with CSharpier
+    cmds:
+      - dotnet format Cohort.slnx analyzers --severity warn
+      - dotnet csharpier format .
+
+  format:check:
+    desc: Verify CSharpier formatting and analyzer diagnostics without editing files
+    cmds:
+      - dotnet csharpier check .
+      - dotnet format Cohort.slnx analyzers --severity warn --verify-no-changes
+
+  plumb:
+    desc: Run Plumb architecture and tooling checks
+    cmds:
+      - ${PLUMB:-$HOME/Sites/plumb/plumb} .
+
+  gate:
+    desc: Run format:check, plumb, build, and test in order
+    cmds:
+      - task: format:check
+      - task: plumb
+      - task: build
+      - task: test

@@ -1,0 +1,14 @@
+{
+  "modules": {
+    "Holds": {
+      "Registry": "a hold is placed on one row of a retained table, named by the entity id and record identity Registry defines"
+    },
+    "Retention": {
+      "Registry": "a sweep resolves retained tables and reads the foreign-key graph Registry defines",
+      "Holds": "a sweep and host delete guard must never retire or delete a held row"
+    },
+    "Erasure": {
+      "Retention": "erasure retires a data subject's rows under Retention's protections and through its pipeline"
+    }
+  }
+}

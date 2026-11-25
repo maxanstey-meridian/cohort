@@ -1,0 +1,338 @@
+{
+  "schemaVersion": 1,
+  "slices": [
+    {
+      "id": "readiness",
+      "description": "Startup and model validation covering PostgreSQL provider/version checks, Cohort table schema verification, tenancy configuration, entity identity attributes, primary keys, anchor columns, erasure subject kinds, shared-table ambiguity, and trigger privileges."
+    },
+    {
+      "id": "holds",
+      "description": "Per-row legal holds placed and removed via IRetentionHolds, plus database-level hold guard triggers created with CreateCohortHoldGuard and GuardHeldRows using SQLSTATE CH001."
+    },
+    {
+      "id": "sweep-purge",
+      "description": "Core retention sweep execution for Purge rules, calendar boundary and legal-minimum evaluation, missing-rule entity failures, nullable anchor handling, and EF Core table/inheritance/key/schema mappings."
+    },
+    {
+      "id": "sweep-strategies",
+      "description": "Soft-delete and anonymisation retirement strategies, configurable soft-delete writers, explicit anonymisation markers and update hooks, value factories, and in-transaction per-row retirement steps."
+    },
+    {
+      "id": "fk-graph",
+      "description": "Foreign-key graph traversal and safe retirement ordering across CASCADE, RESTRICT, NO ACTION, SET NULL, and column-list SET NULL relationships, including self-references and hold propagation."
+    },
+    {
+      "id": "erasure",
+      "description": "Data-subject erasure via IRetentionErasure by non-empty subject kind and subject value, strict purge-or-anonymise semantics, caller or owned transactions, and count-only erasure ledger recording."
+    },
+    {
+      "id": "host-delete",
+      "description": "Coordinated host-initiated deletion via IHostDeleteGuard and database hold-guard trigger enforcement when host code deletes rows directly."
+    },
+    {
+      "id": "runtime",
+      "description": "Transaction modes, isolation levels, savepoints, PgBouncer transaction pooling, row-lock contention handling, and row-level security execution scopes."
+    },
+    {
+      "id": "worker",
+      "description": "Thin Cronos-backed background worker registered via AddCohortWorker iterating tenants from IRetentionTenantSource on CohortOptions.Schedule and CohortOptions.TimeZone."
+    }
+  ],
+  "strategies": [
+    {
+      "id": "purge",
+      "slice": "sweep-purge",
+      "description": "Hard-deletes due rows from the retained table once retention and legal-minimum periods have elapsed."
+    },
+    {
+      "id": "soft-delete",
+      "slice": "sweep-strategies",
+      "description": "Applies the configured ISoftDeleteWriter column assignments to due rows that are not already soft-deleted."
+    },
+    {
+      "id": "anonymise",
+      "slice": "sweep-strategies",
+      "description": "Redacts marked anonymise members, stamps the configured anonymised-at marker, and applies any configured IAnonymiseUpdateHook in a single UPDATE."
+    },
+    {
+      "id": "no-rule",
+      "slice": "sweep-purge",
+      "description": "IRetentionRuleProvider.ResolveAsync returns null for an entity category, recording an entity failure with zero rows touched."
+    }
+  ],
+  "fkActions": [
+    {
+      "id": "cascade",
+      "slice": "fk-graph",
+      "description": "ON DELETE CASCADE foreign key where deleting a parent row cascades deletion to referencing child rows."
+    },
+    {
+      "id": "restrict",
+      "slice": "fk-graph",
+      "description": "ON DELETE RESTRICT foreign key that immediately blocks parent deletion while referencing child rows exist."
+    },
+    {
+      "id": "no-action",
+      "slice": "fk-graph",
+      "description": "ON DELETE NO ACTION foreign key that blocks parent deletion at statement or transaction check time while referencing child rows exist."
+    },
+    {
+      "id": "set-null",
+      "slice": "fk-graph",
+      "description": "ON DELETE SET NULL foreign key that nulls all referencing foreign-key columns on child rows when the parent is deleted."
+    },
+    {
+      "id": "set-null-cols",
+      "slice": "fk-graph",
+      "description": "PostgreSQL 15+ ON DELETE SET NULL (column_list) foreign key that nulls only the named subset of referencing columns on child rows."
+    }
+  ],
+  "efMappings": [
+    {
+      "id": "plain",
+      "slice": "sweep-purge",
+      "description": "Standard EF Core entity mapped one-to-one to a single PostgreSQL table."
+    },
+    {
+      "id": "tph-base",
+      "slice": "sweep-purge",
+      "description": "Table-per-hierarchy inheritance where retention is declared on the base entity type."
+    },
+    {
+      "id": "tph-subtype",
+      "slice": "sweep-purge",
+      "description": "Table-per-hierarchy inheritance where retention is declared on a concrete subtype only, scoped by discriminator."
+    },
+    {
+      "id": "tph-both",
+      "slice": "sweep-purge",
+      "description": "Table-per-hierarchy inheritance where both base and subtype entities carry retention declarations."
+    },
+    {
+      "id": "tpt-base",
+      "slice": "sweep-purge",
+      "description": "Table-per-type inheritance where retention is declared on the base entity table."
+    },
+    {
+      "id": "tpt-subtype",
+      "slice": "sweep-purge",
+      "description": "Table-per-type inheritance where retention is declared on a derived subtype table."
+    },
+    {
+      "id": "tpt-both",
+      "slice": "sweep-purge",
+      "description": "Table-per-type inheritance where both base and subtype tables carry retention declarations."
+    },
+    {
+      "id": "tpc-abstract-base",
+      "slice": "sweep-purge",
+      "description": "Table-per-concrete-type inheritance with an abstract base type and separate concrete tables."
+    },
+    {
+      "id": "tpc-concrete",
+      "slice": "sweep-purge",
+      "description": "Table-per-concrete-type inheritance mapped to an individual concrete table."
+    },
+    {
+      "id": "owned-inline",
+      "slice": "sweep-purge",
+      "description": "Owned entity type stored as inline columns on its owner entity's table."
+    },
+    {
+      "id": "owned-json",
+      "slice": "sweep-purge",
+      "description": "Owned entity type stored inside a PostgreSQL jsonb column on its owner entity's table."
+    },
+    {
+      "id": "table-splitting",
+      "slice": "sweep-purge",
+      "description": "Multiple EF Core entity types mapped to the same underlying PostgreSQL table via table splitting."
+    },
+    {
+      "id": "composite-pk",
+      "slice": "sweep-purge",
+      "description": "Entity with a multi-column composite primary key encoded natively via cohort_key_text."
+    },
+    {
+      "id": "value-converter",
+      "slice": "sweep-purge",
+      "description": "Entity property using an EF Core ValueConverter for its primary key, anchor, tenant, erasure subject, or anonymised column."
+    },
+    {
+      "id": "global-query-filter",
+      "slice": "sweep-purge",
+      "description": "Entity configured with an EF Core HasQueryFilter (such as tenant or soft-delete filtering) that Cohort's SQL handles explicitly."
+    },
+    {
+      "id": "non-public-schema",
+      "slice": "sweep-purge",
+      "description": "Entity mapped to a PostgreSQL schema other than public."
+    },
+    {
+      "id": "partitioned-table",
+      "slice": "sweep-purge",
+      "description": "Entity mapped to a PostgreSQL declaratively partitioned table."
+    }
+  ],
+  "softDeleteShapes": [
+    {
+      "id": "flag-and-timestamp",
+      "slice": "sweep-strategies",
+      "description": "Boolean soft-delete flag and nullable deleted-at timestamp configured via SoftDeleteWriters.FlagAndTimestamp or SoftDeleteFlagAndTimestamp."
+    },
+    {
+      "id": "timestamp-only",
+      "slice": "sweep-strategies",
+      "description": "Nullable deleted-at timestamp with no boolean flag configured via SoftDeleteWriters.TimestampOnly or SoftDeleteTimestampOnly."
+    },
+    {
+      "id": "custom-writer",
+      "slice": "sweep-strategies",
+      "description": "Custom ISoftDeleteWriter or SoftDeleteWriters.Custom emitting host-defined column assignments such as DeletedBy, UpdatedAt, or Version increments."
+    },
+    {
+      "id": "unconfigured-refused",
+      "slice": "sweep-strategies",
+      "description": "A SoftDelete rule resolved when no ISoftDeleteWriter is configured or target columns are absent on the entity, failing loudly."
+    }
+  ],
+  "runtimeModes": [
+    {
+      "id": "owned-tx",
+      "slice": "runtime",
+      "description": "Cohort opens and commits its own database transaction per batch or operation."
+    },
+    {
+      "id": "caller-tx-begin-read-committed",
+      "slice": "runtime",
+      "description": "Caller-owned transaction opened with DbContext.Database.BeginTransactionAsync at READ COMMITTED isolation."
+    },
+    {
+      "id": "caller-tx-begin-repeatable-read",
+      "slice": "runtime",
+      "description": "Caller-owned transaction opened with DbContext.Database.BeginTransactionAsync at REPEATABLE READ isolation."
+    },
+    {
+      "id": "caller-tx-begin-serializable",
+      "slice": "runtime",
+      "description": "Caller-owned transaction opened with DbContext.Database.BeginTransactionAsync at SERIALIZABLE isolation."
+    },
+    {
+      "id": "caller-tx-use-transaction",
+      "slice": "runtime",
+      "description": "Caller-owned external DbTransaction enlisted via DbContext.Database.UseTransactionAsync."
+    },
+    {
+      "id": "caller-tx-transaction-scope",
+      "slice": "runtime",
+      "description": "Ambient System.Transactions.TransactionScope enlisted on the PostgreSQL connection."
+    },
+    {
+      "id": "caller-tx-raw-connection",
+      "slice": "runtime",
+      "description": "Caller-owned NpgsqlTransaction started directly on the underlying NpgsqlConnection."
+    },
+    {
+      "id": "savepoint",
+      "slice": "runtime",
+      "description": "Execution inside an active PostgreSQL SAVEPOINT within a caller-owned transaction."
+    },
+    {
+      "id": "pgbouncer-transaction-mode",
+      "slice": "runtime",
+      "description": "Execution through PgBouncer in transaction pooling mode without session-pinned state."
+    },
+    {
+      "id": "lock-for-update",
+      "slice": "runtime",
+      "description": "Concurrent host transaction holding a SELECT ... FOR UPDATE row lock on a target row."
+    },
+    {
+      "id": "lock-for-no-key-update",
+      "slice": "runtime",
+      "description": "Concurrent host transaction holding a SELECT ... FOR NO KEY UPDATE row lock on a target row."
+    },
+    {
+      "id": "lock-for-share",
+      "slice": "runtime",
+      "description": "Concurrent host transaction holding a SELECT ... FOR SHARE or FOR KEY SHARE row lock on a target row."
+    },
+    {
+      "id": "rls-tenant-role",
+      "slice": "runtime",
+      "description": "PostgreSQL row-level security enabled on retained tables, executed inside IRetentionExecutionScope with RetentionExecutionContext.Tenant."
+    },
+    {
+      "id": "rls-system-role",
+      "slice": "runtime",
+      "description": "PostgreSQL row-level security enabled on retained tables, executed inside IRetentionExecutionScope with RetentionExecutionContext.System."
+    }
+  ],
+  "readinessRefusals": [
+    {
+      "id": "non-postgresql-provider",
+      "slice": "readiness",
+      "description": "Refuses a DbContext configured with a database provider other than Npgsql PostgreSQL."
+    },
+    {
+      "id": "postgresql-below-15",
+      "slice": "readiness",
+      "description": "Refuses a PostgreSQL server older than major version 15."
+    },
+    {
+      "id": "missing-configure-cohort-tables",
+      "slice": "readiness",
+      "description": "Refuses startup when ConfigureCohortTables has not been called or Cohort's required tables are missing."
+    },
+    {
+      "id": "renamed-cohort-column",
+      "slice": "readiness",
+      "description": "Refuses startup when a Cohort internal table column has been renamed or altered from its expected schema."
+    },
+    {
+      "id": "missing-tenancy-config",
+      "slice": "readiness",
+      "description": "Refuses startup when AddCohort is configured without calling SingleTenant() or MultiTenant(tenantPropertyName)."
+    },
+    {
+      "id": "missing-tenant-column",
+      "slice": "readiness",
+      "description": "Refuses startup when a retained entity in a multi-tenant host has neither the configured tenant property (or [RetentionTenant]) nor [RetentionTenantless]."
+    },
+    {
+      "id": "missing-or-invalid-entity-id",
+      "slice": "readiness",
+      "description": "Refuses startup when a retained entity lacks [RetentionEntityId] or supplies an empty or invalid GUID."
+    },
+    {
+      "id": "duplicate-entity-id",
+      "slice": "readiness",
+      "description": "Refuses startup when two distinct retained entity types declare the same [RetentionEntityId] GUID."
+    },
+    {
+      "id": "no-primary-key",
+      "slice": "readiness",
+      "description": "Refuses startup when a retained entity is mapped as keyless with no primary key."
+    },
+    {
+      "id": "non-datetime-anchor",
+      "slice": "readiness",
+      "description": "Refuses startup when a [Retain] anchor member does not exist or is not a supported date/time column type."
+    },
+    {
+      "id": "empty-erasure-subject-kind",
+      "slice": "readiness",
+      "description": "Refuses startup when an [ErasureSubject] attribute carries an empty or whitespace-only kind."
+    },
+    {
+      "id": "ambiguous-shared-table",
+      "slice": "readiness",
+      "description": "Refuses startup when multiple retained entity types share a table without an unambiguous discriminator or ownership boundary."
+    },
+    {
+      "id": "insufficient-trigger-privileges",
+      "slice": "readiness",
+      "description": "Refuses startup when the database role lacks the privileges required to read or invoke Cohort hold-guard functions and triggers."
+    }
+  ]
+}

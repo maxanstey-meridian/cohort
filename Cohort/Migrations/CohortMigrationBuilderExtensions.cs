@@ -1,0 +1,22 @@
+using Microsoft.EntityFrameworkCore.Migrations;
+
+namespace Cohort.Migrations;
+
+/// <summary>EF Core migration builder extensions for installing PostgreSQL hold-guard triggers.</summary>
+public static class CohortMigrationBuilderExtensions
+{
+    /// <summary>Creates the shared PostgreSQL trigger function that blocks deletes on held rows.</summary>
+    public static MigrationBuilder CreateCohortHoldGuard(
+        this MigrationBuilder migrationBuilder,
+        string cohortSchema = "public"
+    ) => throw new NotImplementedException("Not implemented: slice 'holds'");
+
+    /// <summary>Attaches the hold-guard trigger to the specified retained table.</summary>
+    public static MigrationBuilder GuardHeldRows(
+        this MigrationBuilder migrationBuilder,
+        string table,
+        Guid entityId,
+        string? schema = null,
+        string cohortSchema = "public"
+    ) => throw new NotImplementedException("Not implemented: slice 'holds'");
+}

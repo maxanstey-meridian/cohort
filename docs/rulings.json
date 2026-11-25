@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "rulings": [
+    {
+      "id": "ruling-host-deletes",
+      "slice": "host-delete",
+      "title": "Host-initiated deletes are in scope",
+      "summary": "Direct host deletes and coordinated deletes via IHostDeleteGuard are first-class actions in Cohort's contract.",
+      "rule": "When host code deletes a row directly or through IHostDeleteGuard, any active hold on the row or on a cascade-reachable retained child must block the delete (raising SQLSTATE CH001 on direct SQL deletes or returning HostDeleteOutcome.Protected from IHostDeleteGuard)."
+    },
+    {
+      "id": "ruling-holds-in-scope",
+      "slice": "holds",
+      "title": "Per-row legal holds protect rows from retirement and deletion",
+      "summary": "Holds are placed and removed per row via IRetentionHolds and enforced across sweeps, erasure, and host deletes.",
+      "rule": "An active hold placed via IRetentionHolds.PlaceAsync prevents the held row (and any parent whose delete would cascade to it) from being purged, soft-deleted, anonymised, erased, or deleted by the host until the hold is removed or expires."
+    },
+    {
+      "id": "ruling-lock-contention",
+      "slice": "runtime",
+      "title": "Row locks held by concurrent host transactions are handled safely",
+      "summary": "Cohort operates cleanly alongside concurrent host transactions holding FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, or FOR KEY SHARE locks.",
+      "rule": "When a concurrent host transaction holds a row lock on a candidate row, Cohort respects CohortOptions.LockTimeout and lock-skipping semantics without deadlocking, silently losing data, or failing unrelated rows."
+    },
+    {
+      "id": "ruling-soft-delete-in-scope",
+      "slice": "sweep-strategies",
+      "title": "Soft delete is a first-class retention strategy and row state",
+      "summary": "RetentionStrategy.SoftDelete, host soft-delete columns, and already-soft-deleted row states are all supported.",
+      "rule": "Cohort supports SoftDelete as a retention strategy, skips rows that are already soft-deleted without re-stamping them, and continues to treat already-soft-deleted rows as eligible for Purge or Anonymise when their retention period expires."
+    },
+    {
+      "id": "ruling-calendar-boundary",
+      "slice": "sweep-purge",
+      "title": "Inclusive calendar boundary instants with time-zone month-end clamping",
+      "summary": "Due-date eligibility uses inclusive <= comparison in CohortOptions.TimeZone with year, month (clamped), then day subtraction.",
+      "rule": "A row is due when anchor <= asOf - period (inclusive) and, when LegalMin is set, anchor <= asOf - legalMin, computed in CohortOptions.TimeZone by subtracting years, then months (clamping to the target month's last day, e.g., 2025-03-31 minus 1 month is 2025-02-28 and 2024-03-31 minus 1 month is 2024-02-29), then days; a zero period means anchor <= asOf."
+    },
+    {
+      "id": "ruling-erasure-subject-kind",
+      "slice": "erasure",
+      "title": "Erasure subject kind must be non-empty and non-whitespace",
+      "summary": "Every [ErasureSubject(string kind)] declaration must name an explicit non-empty, non-whitespace subject kind.",
+      "rule": "[ErasureSubject(string kind)] stores the supplied kind verbatim without throwing in its constructor, and readiness validation refuses any entity whose [ErasureSubject] kind is null, empty, or whitespace by reporting it in CohortReadinessException."
+    },
+    {
+      "id": "ruling-owned-entity-types",
+      "slice": "sweep-purge",
+      "title": "Owned entity types mapped inline or as JSON are in scope",
+      "summary": "Retained entities containing EF Core owned types stored inline or in jsonb columns are supported.",
+      "rule": "Cohort supports retained entities whose EF Core model includes owned entity types mapped to inline columns or to a PostgreSQL jsonb column on the owner's table."
+    },
+    {
+      "id": "ruling-soft-delete-timestamp-only",
+      "slice": "sweep-strategies",
+      "title": "Timestamp-only soft delete is supported alongside flag-and-timestamp",
+      "summary": "Tables that mark soft deletion with a nullable deleted-at timestamp alone (no boolean flag) are supported.",
+      "rule": "SoftDeleteWriters.TimestampOnly and CohortOptionsBuilder.SoftDeleteTimestampOnly stamp only the nullable deleted-at timestamp column and treat a non-null value in that column as already soft-deleted."
+    },
+    {
+      "id": "ruling-api-baseline",
+      "slice": "readiness",
+      "title": "Lean v2 public API baseline",
+      "summary": "Cohort pins a minimal v2 public API and omits speculative operational features.",
+      "rule": "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionPreview, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
+    },
+    {
+      "id": "ruling-tenancy-config",
+      "slice": "readiness",
+      "title": "Explicit tenancy configuration is required at the composition root",
+      "summary": "Hosts must explicitly declare SingleTenant() or MultiTenant(tenantPropertyName) with Guid tenant IDs.",
+      "rule": "AddCohort<TContext> never assumes a default tenant column name; readiness refuses a host with TenancyMode.Unconfigured and refuses any retained entity in a multi-tenant host that lacks both the configured tenant property (or [RetentionTenant]) and [RetentionTenantless]."
+    },
+    {
+      "id": "ruling-execution-scope",
+      "slice": "runtime",
+      "title": "Database work runs inside IRetentionExecutionScope for RLS isolation",
+      "summary": "IRetentionExecutionScope wraps tenant and system database work, defaulting to RetentionExecutionScope.Unisolated.",
+      "rule": "Cohort executes tenant-scoped work inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.Tenant(tenantId) and readiness or tenantless work with RetentionExecutionContext.System(work), defaulting to RetentionExecutionScope.Unisolated when the host registers no custom scope."
+    },
+    {
+      "id": "ruling-worker-thin",
+      "slice": "worker",
+      "title": "Background worker is a thin Cronos loop without lock or recovery machinery",
+      "summary": "AddCohortWorker runs scheduled sweeps over IRetentionTenantSource using Cronos without run exclusivity or abandoned-run recovery.",
+      "rule": "AddCohortWorker schedules sweeps using Cronos with CohortOptions.Schedule and CohortOptions.TimeZone over tenants from IRetentionTenantSource, relying on row locks and idempotency rather than distributed run locks or abandoned-run recovery."
+    },
+    {
+      "id": "ruling-retirement-steps",
+      "slice": "sweep-strategies",
+      "title": "Retirement steps run per row inside the batch transaction",
+      "summary": "IRetentionStep<TEntity> runs in-transaction per retired row without Cohort owning an outbox or broker.",
+      "rule": "Steps registered via AddRetirementStep<TEntity, TStep> execute inside the same database transaction as the retiring batch for each retired row, allowing hosts to retire related rows or write to their own outbox without Cohort owning messaging infrastructure."
+    },
+    {
+      "id": "ruling-dropped-attributes",
+      "slice": "readiness",
+      "title": "Exactly eleven marker attributes form the public attribute surface",
+      "summary": "RetentionRecordId, HeldWith, and HeldWithReferencing are dropped in favour of native PostgreSQL key encoding and per-row holds.",
+      "rule": "Cohort exposes only Retain, RetentionEntityId, ExemptFromRetention, Anonymise, AnonymiseWith, ErasureSubject, RetentionTenant, RetentionSoftDelete, RetentionDeletedAt, RetentionAnonymisedAt, and RetentionTenantless; single and composite PostgreSQL primary keys are encoded natively via cohort_key_text and holds are strictly per-row plus pg_constraint cascade blocking."
+    },
+    {
+      "id": "ruling-soft-delete-config",
+      "slice": "sweep-strategies",
+      "title": "Soft-delete column assignments are configured explicitly at the composition root",
+      "summary": "Cohort makes no built-in column-name assumptions for soft delete and fails loudly if unconfigured.",
+      "rule": "Hosts configure soft-delete writes through CohortOptionsBuilder.SoftDelete, SoftDeleteFlagAndTimestamp, or SoftDeleteTimestampOnly using ISoftDeleteWriter and ColumnAssignment; if a SoftDelete rule resolves with no writer configured or target columns missing on the entity, Cohort fails loudly."
+    },
+    {
+      "id": "ruling-anonymise-stamp",
+      "slice": "sweep-strategies",
+      "title": "Anonymisation requires an explicit marker and supports a custom UPDATE hook",
+      "summary": "AnonymisedAt must be configured explicitly or marked with [RetentionAnonymisedAt], with optional IAnonymiseUpdateHook assignments.",
+      "rule": "An Anonymise rule stamps the configured anonymised-at property (or [RetentionAnonymisedAt] property) and applies any configured IAnonymiseUpdateHook column assignments in the same SQL UPDATE, and fails loudly if an Anonymise rule hits a table with no anonymised marker configured."
+    },
+    {
+      "id": "ruling-missing-rule-and-anchor",
+      "slice": "sweep-purge",
+      "title": "Missing rule is an entity failure; null anchor skips the row",
+      "summary": "Null from IRetentionRuleProvider fails the entity without touching rows, while a NULL anchor column value skips the row.",
+      "rule": "When IRetentionRuleProvider.ResolveAsync returns null, Cohort records an entry in EntityFailures and touches zero rows for that entity; when a nullable anchor column is NULL on a row, Cohort treats the row as not due, skips it, and increments NullAnchorCount without failing the entity."
+    },
+    {
+      "id": "ruling-erasure-strict",
+      "slice": "erasure",
+      "title": "Erasure never soft-deletes and records per-table counts only",
+      "summary": "AllowSoftDeleteAsErasure is dropped, and the erasure ledger never stores erased row keys.",
+      "rule": "Erasure always purges matching rows (or anonymises them when the entity has anonymise members), even when the entity's retention rule uses RetentionStrategy.SoftDelete, and records only per-table counts in the erasure ledger without storing erased row keys."
+    }
+  ]
+}

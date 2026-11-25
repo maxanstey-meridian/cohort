@@ -1,0 +1,4 @@
+{
+  "kind": "cli",
+  "rows": ["dotnet", "run", "rows.cs"]
+}

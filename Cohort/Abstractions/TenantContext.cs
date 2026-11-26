@@ -21,7 +21,11 @@ public sealed record TenantContext
     {
         Id = id;
         Jurisdiction = jurisdiction;
-        Tags = tags ?? ReadOnlyDictionary<string, string>.Empty;
+        Tags = tags is { Count: > 0 }
+            ? new ReadOnlyDictionary<string, string>(
+                new Dictionary<string, string>(tags, StringComparer.Ordinal)
+            )
+            : ReadOnlyDictionary<string, string>.Empty;
     }
 
     /// <summary>Gets the tenant identifier.</summary>

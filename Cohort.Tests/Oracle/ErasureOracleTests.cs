@@ -155,6 +155,12 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                             "purge",
                             Affected: 1
                         ),
+                        new ExpectedEntitySummary(
+                            "20000000-0000-0000-0000-000000000002",
+                            "erasure-port-anonymise",
+                            "anonymise",
+                            Affected: 0
+                        ),
                     ]
                 )
             );

@@ -60,11 +60,12 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
             }
         );
         var tenantId = new Guid("11111111-2222-3333-4444-555555555555");
-        var tenant = new TenantContext(
-            tenantId,
-            "UK",
-            new Dictionary<string, string> { ["tier"] = "regulated", ["region"] = "eu" }
-        );
+        var sourceTags = new Dictionary<string, string>
+        {
+            ["tier"] = "regulated",
+            ["region"] = "eu",
+        };
+        var tenant = new TenantContext(tenantId, "UK", sourceTags);
         var equalTenant = new TenantContext(
             tenantId,
             "UK",
@@ -75,9 +76,41 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
             "UK",
             new Dictionary<string, string> { ["tier"] = "standard", ["region"] = "eu" }
         );
+        var caseInsensitiveSameCaseTenant = new TenantContext(
+            tenantId,
+            "UK",
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["tier"] = "regulated",
+                ["region"] = "eu",
+            }
+        );
+        var caseInsensitiveDifferentCaseTenant = new TenantContext(
+            tenantId,
+            "UK",
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TIER"] = "regulated",
+                ["region"] = "eu",
+            }
+        );
         tenant.Should().Be(equalTenant);
         tenant.GetHashCode().Should().Be(equalTenant.GetHashCode());
         tenant.Should().NotBe(differentTagsTenant);
+        tenant.Equals(caseInsensitiveSameCaseTenant).Should().BeTrue();
+        caseInsensitiveSameCaseTenant.Equals(tenant).Should().BeTrue();
+        tenant.GetHashCode().Should().Be(caseInsensitiveSameCaseTenant.GetHashCode());
+        tenant.Equals(caseInsensitiveDifferentCaseTenant).Should().BeFalse();
+        caseInsensitiveDifferentCaseTenant.Equals(tenant).Should().BeFalse();
+
+        // Mutating the caller's source dictionary after construction must not affect Tags or hash.
+        var hashBeforeMutation = tenant.GetHashCode();
+        sourceTags["tier"] = "mutated";
+        sourceTags["added"] = "value";
+        tenant.Tags.Should().HaveCount(2);
+        tenant.Tags["tier"].Should().Be("regulated");
+        tenant.Should().Be(equalTenant);
+        tenant.GetHashCode().Should().Be(hashBeforeMutation);
 
         var now = new DateTimeOffset(2026, 6, 30, 12, 0, 0, TimeSpan.Zero);
 

@@ -12,6 +12,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Testcontainers.PostgreSql;
@@ -800,6 +801,203 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         var installedFunctions = await ExecuteScalarLongAsync(
             observer,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
+            """
+        );
+        installedFunctions.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Auto_install_inside_caller_transaction_uses_savepoint_preserves_lock_timeout_and_skips_caching()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(250)),
+            scope
+        );
+
+        await using (var tx = await context.Database.BeginTransactionAsync())
+        {
+            var npgsqlConnection = (NpgsqlConnection)context.Database.GetDbConnection();
+            var npgsqlTx = (NpgsqlTransaction)tx.GetDbTransaction();
+
+            await using (
+                var setTimeout = new NpgsqlCommand(
+                    "SET LOCAL lock_timeout = '7s';",
+                    npgsqlConnection,
+                    npgsqlTx
+                )
+            )
+            {
+                await setTimeout.ExecuteNonQueryAsync();
+            }
+
+            await readiness.EnsureReadyAsync();
+
+            // Caller's lock_timeout must be restored after RELEASE SAVEPOINT.
+            await using (
+                var readTimeout = new NpgsqlCommand(
+                    "SELECT current_setting('lock_timeout');",
+                    npgsqlConnection,
+                    npgsqlTx
+                )
+            )
+            {
+                var currentTimeout = (string?)await readTimeout.ExecuteScalarAsync();
+                currentTimeout.Should().Be("7s");
+            }
+
+            // Calling EnsureReadyAsync a second time inside the same uncommitted transaction
+            // must also skip caching so a caller rollback cannot leave stale readiness cached.
+            await readiness.EnsureReadyAsync();
+
+            await tx.RollbackAsync();
+        }
+
+        // Verify the caller rollback undid the hold-guard installation.
+        await using var verify = new NpgsqlConnection(database.AdminConnectionString);
+        await verify.OpenAsync();
+        var afterRollback = await ExecuteScalarLongAsync(
+            verify,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
+            """
+        );
+        afterRollback.Should().Be(0);
+
+        // Calling EnsureReadyAsync on the SAME readiness instance (same DI scope) outside the
+        // rolled-back transaction must re-install cleanly rather than returning a stale cache.
+        await readiness.EnsureReadyAsync();
+
+        var afterReinstall = await ExecuteScalarLongAsync(
+            verify,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
+            """
+        );
+        afterReinstall.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Failed_auto_install_inside_caller_transaction_rolls_back_savepoint_and_preserves_transaction()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
+        await blocker.OpenAsync();
+        await using var blockerTx = await blocker.BeginTransactionAsync();
+        await using (
+            var lockCmd = new NpgsqlCommand(
+                "LOCK TABLE public.plain_items IN ACCESS EXCLUSIVE MODE;",
+                blocker,
+                blockerTx
+            )
+        )
+        {
+            await lockCmd.ExecuteNonQueryAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(50)),
+            scope
+        );
+
+        await using var tx = await context.Database.BeginTransactionAsync();
+        var npgsqlConnection = (NpgsqlConnection)context.Database.GetDbConnection();
+        var npgsqlTx = (NpgsqlTransaction)tx.GetDbTransaction();
+
+        await using (
+            var setTimeout = new NpgsqlCommand(
+                "SET LOCAL lock_timeout = '7s';",
+                npgsqlConnection,
+                npgsqlTx
+            )
+        )
+        {
+            await setTimeout.ExecuteNonQueryAsync();
+        }
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains("lock_timeout", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("public.plain_items", StringComparison.Ordinal)
+            );
+
+        // Savepoint rollback must leave the caller transaction usable and preserve lock_timeout.
+        await using (
+            var readTimeout = new NpgsqlCommand(
+                "SELECT current_setting('lock_timeout');",
+                npgsqlConnection,
+                npgsqlTx
+            )
+        )
+        {
+            var currentTimeout = (string?)await readTimeout.ExecuteScalarAsync();
+            currentTimeout.Should().Be("7s");
+        }
+
+        await tx.CommitAsync();
+        await blockerTx.RollbackAsync();
+
+        var installedFunctions = await ExecuteScalarLongAsync(
+            blocker,
             $"""
             SELECT count(*)
             FROM pg_catalog.pg_proc p

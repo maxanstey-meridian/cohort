@@ -98,8 +98,11 @@ internal sealed class RetentionSweepService(
                             rule.LegalMin,
                             timeZone
                         );
-                        var effectiveCutoffDate = DateOnly.FromDateTime(
-                            TimeZoneInfo.ConvertTime(effectiveCutoffUtc, timeZone).DateTime
+                        var effectiveCutoffDate = CalendarCutoff.ComputeEffectiveCutoffDate(
+                            asOf,
+                            rule.Period,
+                            rule.LegalMin,
+                            timeZone
                         );
 
                         workItems.Add(

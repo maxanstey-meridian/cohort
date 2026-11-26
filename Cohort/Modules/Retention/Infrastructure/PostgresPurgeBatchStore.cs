@@ -318,6 +318,9 @@ internal sealed class PostgresPurgeBatchStore(
         var tenantPredicate = tenantId is not null
             ? $"AND {CohortHoldGuardSql.QuoteIdentifier(entity.TenantColumn!.ColumnName)} = @tenantId"
             : string.Empty;
+        var tenantPredicateOnT = tenantId is not null
+            ? $"AND t.{CohortHoldGuardSql.QuoteIdentifier(entity.TenantColumn!.ColumnName)} = @tenantId"
+            : string.Empty;
 
         var keysetPredicate = string.Empty;
         if (lastPkValues is not null)
@@ -354,6 +357,9 @@ internal sealed class PostgresPurgeBatchStore(
                        {keyTextExprOnT} AS __cohort_record_key
                 FROM win w
                 JOIN {qualifiedTable} t ON {pkJoinPredicate}
+                WHERE t.{quotedAnchor} IS NOT NULL
+                  AND t.{quotedAnchor} <= @cutoff
+                  {tenantPredicateOnT}
                 FOR UPDATE OF t SKIP LOCKED
             ),
             locked_agg AS (
@@ -462,7 +468,7 @@ internal sealed class PostgresPurgeBatchStore(
                     for (var i = 0; i < pkCount; i++)
                     {
                         lockCmd.Parameters.Add(
-                            PostgresParameterBinder.CreateTypedParameter(
+                            PostgresParameterBinder.CreateProviderParameter(
                                 entity.PrimaryKeyColumns[i],
                                 $"lastPk{i.ToString(CultureInfo.InvariantCulture)}",
                                 lastPkValues[i]

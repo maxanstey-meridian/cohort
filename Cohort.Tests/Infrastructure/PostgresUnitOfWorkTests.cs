@@ -575,6 +575,32 @@ public sealed class PostgresUnitOfWorkTests(
         var sameTypeCol = new ColumnMetadata("code", typeof(string), "text", upperStringConverter);
         PostgresParameterBinder.ConvertColumnValue(sameTypeCol, "abc").Should().Be("ABC");
 
+        var prefixStringConverter = new ValueConverter<string, string>(
+            v => "p:" + v,
+            v => v.StartsWith("p:", StringComparison.Ordinal) ? v.Substring(2) : v
+        );
+        var prefixedCol = new ColumnMetadata(
+            "prefixed_code",
+            typeof(string),
+            "text",
+            prefixStringConverter
+        );
+        var typedPrefixedParam = PostgresParameterBinder.CreateTypedParameter(
+            prefixedCol,
+            "code",
+            "abc"
+        );
+        typedPrefixedParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        typedPrefixedParam.Value.Should().Be("p:abc");
+
+        var providerPrefixedParam = PostgresParameterBinder.CreateProviderParameter(
+            prefixedCol,
+            "lastPk0",
+            "p:abc"
+        );
+        providerPrefixedParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        providerPrefixedParam.Value.Should().Be("p:abc");
+
         var tenantParam = PostgresParameterBinder.CreateTenantParameter(tenantCol, tenantGuid);
         tenantParam.ParameterName.Should().Be("tenantId");
         tenantParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Uuid);

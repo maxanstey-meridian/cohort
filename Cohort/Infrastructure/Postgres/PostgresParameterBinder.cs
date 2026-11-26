@@ -38,6 +38,19 @@ internal static class PostgresParameterBinder
         ArgumentNullException.ThrowIfNull(value);
 
         var providerValue = ConvertColumnValue(column, value);
+        return CreateProviderParameter(column, parameterName, providerValue);
+    }
+
+    internal static NpgsqlParameter CreateProviderParameter(
+        ColumnMetadata column,
+        string parameterName,
+        object providerValue
+    )
+    {
+        ArgumentNullException.ThrowIfNull(column);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameterName);
+        ArgumentNullException.ThrowIfNull(providerValue);
+
         var storeType = column.StoreType;
 
         switch (providerValue)

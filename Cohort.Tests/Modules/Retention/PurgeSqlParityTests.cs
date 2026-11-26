@@ -592,15 +592,159 @@ public sealed class PurgeSqlParityTests(
         count.SkippedCount.Should().Be(0);
         count.DeferredCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_timestamp_rows"
+        var remainingIds = await ReadRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "public",
+            "parity_timestamp_rows"
+        );
+        remainingIds.Should().Equal(1);
+    }
+
+    [Fact]
+    public async Task Concurrent_update_to_non_due_anchor_before_for_update_lock_is_not_deleted()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-30);
+        var nonDueAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", null),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TimestampParityRow>()
+            .AddRange([
+                new TimestampParityRow { Id = 1, Anchor = dueAnchor },
+                new TimestampParityRow { Id = 2, Anchor = dueAnchor },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before installing the test-only RLS gate that pauses Statement 1 after
+        // PostgreSQL takes its READ COMMITTED snapshot and before FOR UPDATE OF t locks the rows.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        const long advisoryLockKey = 99887766;
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            $"""
+            CREATE OR REPLACE FUNCTION public.parity_epq_gate()
+            RETURNS boolean
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF current_query() LIKE '%FOR UPDATE OF t SKIP LOCKED%'
+                   AND COALESCE(current_setting('cohort_test.epq_gated', true), '') <> '1' THEN
+                    PERFORM set_config('cohort_test.epq_gated', '1', true);
+                    PERFORM pg_advisory_lock_shared({advisoryLockKey.ToString(
+                CultureInfo.InvariantCulture
+            )});
+                    PERFORM pg_advisory_unlock_shared({advisoryLockKey.ToString(
+                CultureInfo.InvariantCulture
+            )});
+                END IF;
+                RETURN true;
+            END;
+            $$;
+
+            ALTER TABLE public.parity_timestamp_rows ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.parity_timestamp_rows FORCE ROW LEVEL SECURITY;
+            CREATE POLICY parity_epq_all ON public.parity_timestamp_rows
+                FOR ALL USING (true) WITH CHECK (true);
+            CREATE POLICY parity_epq_select ON public.parity_timestamp_rows
+                AS RESTRICTIVE FOR SELECT USING (public.parity_epq_gate());
+            """
+        );
+
+        await using var updaterConn = new NpgsqlConnection(host.Database.AdminConnectionString);
+        await updaterConn.OpenAsync();
+        await using var updaterTx = await updaterConn.BeginTransactionAsync();
+
+        await using (
+            var holdGateCmd = new NpgsqlCommand(
+                $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});",
+                updaterConn,
+                updaterTx
             )
         )
-            .Should()
-            .Equal(1);
+        {
+            await holdGateCmd.ExecuteNonQueryAsync();
+        }
+
+        var sweepTask = Task.Run(async () =>
+        {
+            await using var sweepScope = host.Provider.CreateAsyncScope();
+            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        });
+
+        await using (var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await monitorConn.OpenAsync();
+            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (true)
+            {
+                await using var checkCmd = new NpgsqlCommand(
+                    $"""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_locks
+                        WHERE locktype = 'advisory'
+                          AND objid = {advisoryLockKey.ToString(CultureInfo.InvariantCulture)}
+                          AND NOT granted
+                    );
+                    """,
+                    monitorConn
+                );
+                var isWaiting = (bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!;
+                if (isWaiting)
+                {
+                    break;
+                }
+
+                await Task.Yield();
+            }
+        }
+
+        // Commit the non-due update after Statement 1 has taken its snapshot, releasing the gate
+        // so FOR UPDATE OF t evaluates the updated tuple under EvalPlanQual.
+        await using (
+            var updateCmd = new NpgsqlCommand(
+                """
+                UPDATE public.parity_timestamp_rows
+                SET "Anchor" = @nonDue
+                WHERE "Id" = 1;
+                """,
+                updaterConn,
+                updaterTx
+            )
+        )
+        {
+            updateCmd.Parameters.AddWithValue("nonDue", nonDueAnchor);
+            await updateCmd.ExecuteNonQueryAsync();
+        }
+
+        await updaterTx.CommitAsync();
+
+        var result = await sweepTask;
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
+            .Subject;
+        count.Affected.Should().Be(1);
+
+        var remaining = await ReadRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "public",
+            "parity_timestamp_rows"
+        );
+        remaining.Should().Equal(1);
     }
 
     [Fact]

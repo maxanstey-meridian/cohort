@@ -1,8 +1,8 @@
 invariants:
   - id: HOLD-001
-    title: PostgreSQL CH001 triggers block DELETE and TRUNCATE on held rows, unguarded tables are refused, and sweep hold predicates align with clock_timestamp()
-    rule: Statement-level AFTER DELETE and BEFORE TRUNCATE triggers on guarded tables raise SQLSTATE CH001 whenever any targeted row has an active hold (removed_at IS NULL and expires_at IS NULL or in the future) in retention_holds; HoldSqlContract.ActiveHoldPredicate compares expires_at against LEAST(@asOf, clock_timestamp()) so sweeps never delete rows the trigger considers held; and PlaceAsync refuses unguarded non-Plain entity mappings and declaratively partitioned tables with NotImplementedException.
-    why: Enforcing holds inside PostgreSQL guarantees that direct SQL, host deletes, and Cohort sweeps cannot delete held rows even if application code is bypassed, aligning hold expiry with LEAST(@asOf, clock_timestamp()) eliminates unhandled CH001 under future asOf or clock skew, and refusing unguarded tables prevents silently placing unenforced holds.
+    title: PostgreSQL CH001 triggers block DELETE and TRUNCATE on held rows across all five mapping shapes and partition hierarchies, and sweep hold predicates align with clock_timestamp()
+    rule: Statement-level AFTER DELETE triggers on every guarded physical table, partitioned parent (relkind = 'p'), intermediate sub-partition (relkind = 'p'), and recursive leaf partition (relkind = 'r') — and BEFORE TRUNCATE triggers on non-partitioned tables and recursive leaf partitions — across Plain, TableSplitting, TPH, TPT, TPC, and declaratively partitioned mappings raise SQLSTATE CH001 whenever any targeted row has an active hold (removed_at IS NULL and expires_at IS NULL or in the future) in retention_holds; TPH and TPT holds isolate by nearest [Retain] ownership; and HoldSqlContract.ActiveHoldPredicate compares expires_at against LEAST(@asOf, clock_timestamp()) so sweeps never delete rows the trigger considers held.
+    why: Enforcing holds inside PostgreSQL across every physical table and partition level guarantees that direct SQL, host deletes, and Cohort sweeps cannot delete held rows even if application code is bypassed, nearest-[Retain] isolation prevents cross-entity hold leakage in inheritance hierarchies, and aligning hold expiry with LEAST(@asOf, clock_timestamp()) eliminates unhandled CH001 under future asOf or clock skew.
     owner:
       - CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql
       - CohortHoldGuardSql.BuildGuardHeldRowsSql
@@ -13,19 +13,23 @@ invariants:
       - PostgresHoldStore.PlaceAsync
     proof:
       - CohortHoldGuardSqlTests.GuardHeldRows_blocks_delete_and_truncate_with_CH001_and_allows_unheld_expired_and_removed
+      - CohortHoldGuardSqlTests.GuardHeldRows_attaches_recursively_to_subpartitioned_hierarchy_and_enforces_CH001
       - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Create_Cohort_Hold_Guard
       - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Guard_Held_Rows
       - HoldsOracleTests.Api_Port_Retention_Holds_Remove_Async
       - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
-      - RetentionHoldsTests.PlaceAsync_throws_NotImplementedException_on_tph_entity
-      - RetentionHoldsTests.PlaceAsync_throws_NotImplementedException_on_partitioned_table
+      - RetentionHoldsTests.PlaceAsync_supports_tph_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_tpt_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_tpc_abstract_base_across_concrete_tables_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_table_splitting_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_partitioned_table_and_blocks_delete_and_truncate_with_ch001
       - PurgeSqlParityTests.Future_asOf_with_hold_expiring_between_clock_timestamp_and_asOf_counts_held_without_CH001
     related:
       - RET-002
   - id: HOLD-002
-    title: Hold placement validates inputs, locks the target row with SELECT FOR UPDATE, and arbitrates duplicate hold IDs, while removal runs under PostgresUnitOfWork
-    rule: Placing a hold rejects empty HoldId, blank Reason, and incompatible tenancy, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside PostgresUnitOfWork (owned transaction or caller savepoint with lock_timeout save/restore), and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse; removing a hold also runs inside PostgresUnitOfWork so lock_timeout is applied and restored.
-    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary, and PostgresUnitOfWork keeps lock_timeout and caller transactions intact for both placement and removal.
+    title: Hold placement validates inputs, locks the target row with SELECT FOR UPDATE across all five mapping shapes, and arbitrates duplicate hold IDs, while removal runs under PostgresUnitOfWork
+    rule: Placing a hold rejects empty HoldId, blank Reason, and incompatible tenancy, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside PostgresUnitOfWork (owned transaction or caller savepoint with lock_timeout save/restore) across Plain, TableSplitting, partitioned tables, TPH (with nearest-[Retain] discriminator filtering), TPT (joining ancestor tables with NOT EXISTS exclusions for separately retained subtypes and deterministic FOR UPDATE OF lock order), and TPC (iterating concrete tables in deterministic order), and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse; removing a hold also runs inside PostgresUnitOfWork so lock_timeout is applied and restored.
+    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes across all five mapping shapes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, deterministic TPT lock order prevents deadlocks with Purge sweeps, ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary, and PostgresUnitOfWork keeps lock_timeout and caller transactions intact for both placement and removal.
     owner:
       - RetentionHoldsService.PlaceAsync
       - PostgresHoldStore.PlaceAsync
@@ -37,6 +41,11 @@ invariants:
       - RetentionHoldsTests.PlaceAsync_rejects_empty_hold_id_and_blank_reason
       - RetentionHoldsTests.PlaceAsync_locks_with_for_update_without_firing_update_triggers_or_touching_identity_columns
       - RetentionHoldsTests.PlaceAsync_inside_caller_transaction_uses_savepoints_for_commit_and_rollback
+      - RetentionHoldsTests.PlaceAsync_supports_tph_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_tpt_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_tpc_abstract_base_across_concrete_tables_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_table_splitting_and_ch001
+      - RetentionHoldsTests.PlaceAsync_supports_partitioned_table_and_blocks_delete_and_truncate_with_ch001
       - RetentionHoldsTests.RemoveAsync_enlists_in_caller_transaction_and_restores_lock_timeout
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Row_Not_Found

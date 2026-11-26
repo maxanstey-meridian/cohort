@@ -18,6 +18,38 @@ internal sealed record ColumnMetadata(
     ValueConverter? ValueConverter
 );
 
+internal sealed record PhysicalTableTarget(
+    string Schema,
+    string TableName,
+    IReadOnlyList<ColumnMetadata> PrimaryKeyColumns,
+    ColumnMetadata? AnchorColumn,
+    ColumnMetadata? TenantColumn
+);
+
+internal sealed record TphFilterMetadata(
+    ColumnMetadata DiscriminatorColumn,
+    bool MatchesAllRows,
+    IReadOnlyList<object> IncludedDiscriminatorValues
+);
+
+internal sealed record TptInheritanceLink(
+    string ChildSchema,
+    string ChildTable,
+    IReadOnlyList<string> ChildPkColumns,
+    string ParentSchema,
+    string ParentTable,
+    IReadOnlyList<string> ParentPkColumns
+);
+
+internal sealed record TptHierarchyMetadata(
+    IReadOnlyList<PhysicalTableTarget> AncestorTables,
+    IReadOnlyList<PhysicalTableTarget> OwnedDescendantTables,
+    IReadOnlyList<PhysicalTableTarget> ExcludedSubtypeTables,
+    IReadOnlyList<TptInheritanceLink> InheritanceLinks,
+    int AnchorTableIndex,
+    int? TenantTableIndex
+);
+
 internal sealed record RetainedEntityMetadata(
     Type EntityType,
     Guid EntityId,
@@ -30,5 +62,8 @@ internal sealed record RetainedEntityMetadata(
     ColumnMetadata? TenantColumn,
     bool IsTenantNullable,
     bool IsTenantless,
-    EntityMappingKind MappingKind
+    EntityMappingKind MappingKind,
+    IReadOnlyList<PhysicalTableTarget> PhysicalTables,
+    TphFilterMetadata? TphFilter,
+    TptHierarchyMetadata? TptHierarchy
 );

@@ -81,17 +81,6 @@ internal sealed class RetentionSweepService(
                             );
                         }
 
-                        if (
-                            entity.MappingKind != EntityMappingKind.Plain
-                            || entity.TableName is null
-                            || entity.Schema is null
-                        )
-                        {
-                            throw new NotImplementedException(
-                                "Not implemented: slice 'sweep-purge'"
-                            );
-                        }
-
                         var effectiveCutoffUtc = CalendarCutoff.ComputeEffectiveCutoff(
                             asOf,
                             rule.Period,

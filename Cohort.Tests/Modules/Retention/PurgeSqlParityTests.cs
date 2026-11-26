@@ -30,6 +30,18 @@ public sealed class PurgeSqlParityTests(
     private static readonly Guid _tenantedEntityId = Guid.Parse(
         "d5000000-0000-0000-0000-000000000004"
     );
+    private static readonly Guid _partitionedEntityId = Guid.Parse(
+        "d5000000-0000-0000-0000-000000000008"
+    );
+    private static readonly Guid _tpcBaseEntityId = Guid.Parse(
+        "d5000000-0000-0000-0000-000000000010"
+    );
+    private static readonly Guid _tptBaseEntityId = Guid.Parse(
+        "d5000000-0000-0000-0000-000000000011"
+    );
+    private static readonly Guid _tptMarkedChildEntityId = Guid.Parse(
+        "d5000000-0000-0000-0000-000000000012"
+    );
 
     [Fact]
     public async Task Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches()
@@ -486,54 +498,11 @@ public sealed class PurgeSqlParityTests(
     }
 
     [Fact]
-    public async Task Non_plain_TPH_mapping_throws_NotImplementedException_for_sweep_purge_slice()
-    {
-        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
-        await using var host = await CreateHostAsync<TphParityDbContext>(
-            new StaticRuleProvider(("parity-tph", rule)),
-            options => options.SingleTenant()
-        );
-
-        var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
-        await act.Should().ThrowAsync<NotImplementedException>().WithMessage("*sweep-purge*");
-    }
-
-    [Fact]
-    public async Task Partitioned_table_and_incoming_fk_table_throw_NotImplementedException_before_creating_run()
+    public async Task Incoming_fk_tables_including_tpt_external_and_non_inheritance_fks_throw_NotImplementedException_before_creating_run()
     {
         var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
 
-        // 1. Declaratively partitioned table -> sweep-purge NotImplementedException, 0 runs
-        //    created.
-        await using (
-            var partHost = await CreateHostAsync<PartitionedParityDbContext>(
-                new StaticRuleProvider(("parity-part", rule)),
-                options => options.SingleTenant()
-            )
-        )
-        {
-            await ExecuteSqlAsync(
-                partHost.Database.AdminConnectionString,
-                """
-                DROP TABLE public.parity_partitioned_rows;
-                CREATE TABLE public.parity_partitioned_rows (
-                    "Id" integer NOT NULL,
-                    "Anchor" timestamptz NOT NULL,
-                    PRIMARY KEY ("Id", "Anchor")
-                ) PARTITION BY RANGE ("Anchor");
-                CREATE TABLE public.parity_partitioned_rows_2025
-                    PARTITION OF public.parity_partitioned_rows
-                    FOR VALUES FROM ('2025-01-01T00:00:00Z') TO ('2026-01-01T00:00:00Z');
-                """
-            );
-
-            var act = () => partHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
-            await act.Should().ThrowAsync<NotImplementedException>().WithMessage("*sweep-purge*");
-
-            (await CountRunRowsAsync(partHost.Database.AdminConnectionString)).Should().Be(0);
-        }
-
-        // 2. Table with incoming pg_constraint FK -> fk-graph NotImplementedException, 0 runs
+        // 1. Plain table with incoming pg_constraint FK -> fk-graph NotImplementedException, 0 runs
         //    created.
         await using (
             var fkHost = await CreateHostAsync<IncomingFkParityDbContext>(
@@ -547,6 +516,891 @@ public sealed class PurgeSqlParityTests(
 
             (await CountRunRowsAsync(fkHost.Database.AdminConnectionString)).Should().Be(0);
         }
+
+        // 2. TPT table with an external incoming FK -> fk-graph NotImplementedException, 0 runs
+        //    created (even though TPT intra-hierarchy PK FKs are allowed).
+        await using (
+            var tptExternalFkHost = await CreateHostAsync<TptExternalFkParityDbContext>(
+                new StaticRuleProvider(("parity-tpt-ext-base", rule)),
+                options => options.SingleTenant()
+            )
+        )
+        {
+            var act = () =>
+                tptExternalFkHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
+            await act.Should().ThrowAsync<NotImplementedException>().WithMessage("*fk-graph*");
+
+            (await CountRunRowsAsync(tptExternalFkHost.Database.AdminConnectionString))
+                .Should()
+                .Be(0);
+        }
+
+        // 3. TPT table with a non-inheritance self-referencing / association FK -> fk-graph
+        //    NotImplementedException, 0 runs created.
+        await using (
+            var tptAssocFkHost = await CreateHostAsync<TptAssociationFkParityDbContext>(
+                new StaticRuleProvider(("parity-tpt-assoc-base", rule)),
+                options => options.SingleTenant()
+            )
+        )
+        {
+            var act = () => tptAssocFkHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
+            await act.Should().ThrowAsync<NotImplementedException>().WithMessage("*fk-graph*");
+
+            (await CountRunRowsAsync(tptAssocFkHost.Database.AdminConnectionString)).Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task Partitioned_table_ctid_collision_deletes_only_due_unheld_row_across_partitions()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<PartitionedParityDbContext>(
+            new StaticRuleProvider(("parity-part", rule)),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        await ExecuteSqlAsync(
+            host.Database.MigratorConnectionString,
+            """
+            DROP TABLE public.parity_partitioned_rows;
+            CREATE TABLE public.parity_partitioned_rows (
+                "Id" integer NOT NULL,
+                "Anchor" timestamptz NOT NULL,
+                PRIMARY KEY ("Id", "Anchor")
+            ) PARTITION BY RANGE ("Anchor");
+            CREATE TABLE public.parity_partitioned_rows_2025
+                PARTITION OF public.parity_partitioned_rows
+                FOR VALUES FROM ('2025-01-01T00:00:00Z') TO ('2026-01-01T00:00:00Z');
+            CREATE TABLE public.parity_partitioned_rows_2026
+                PARTITION OF public.parity_partitioned_rows
+                FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z');
+
+            -- Pair 1: both partitions receive ctid '(0,1)': 2025 row is due/unheld, 2026 row is
+            -- not-due.
+            -- Pair 2: both partitions receive ctid '(0,2)': 2025 row is due/unheld, 2026 row is
+            -- due/held.
+            INSERT INTO public.parity_partitioned_rows ("Id", "Anchor")
+            VALUES
+                (1, '2025-06-01T00:00:00Z'),
+                (2, '2026-06-25T00:00:00Z'),
+                (3, '2025-07-01T00:00:00Z'),
+                (4, '2026-01-15T00:00:00Z');
+            """
+        );
+
+        // Verify that the colliding rows actually share identical ctid values across partitions.
+        var ctidsById = new Dictionary<int, string>();
+        await using (var conn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                SELECT "Id", ctid::text
+                FROM public.parity_partitioned_rows
+                ORDER BY "Id";
+                """,
+                conn
+            );
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                ctidsById[reader.GetInt32(0)] = reader.GetString(1);
+            }
+        }
+
+        ctidsById[1].Should().Be("(0,1)");
+        ctidsById[2].Should().Be("(0,1)");
+        ctidsById[3].Should().Be("(0,2)");
+        ctidsById[4].Should().Be("(0,2)");
+
+        // Place an active hold on row 4 (ctid '(0,2)' in the 2026 partition).
+        var heldAnchor = new DateTimeOffset(2026, 1, 15, 0, 0, 0, TimeSpan.Zero);
+        var holdOutcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_partitionedEntityId, null, 4, heldAnchor),
+                "held row with colliding ctid"
+            )
+        );
+        holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(PartitionedParityRow))
+            .Subject;
+        count.Affected.Should().Be(2);
+        count.HeldCount.Should().Be(1);
+        count.RetainedCount.Should().Be(1);
+        count.SkippedCount.Should().Be(0);
+        count.DeferredCount.Should().Be(0);
+
+        var remainingIds = await ReadRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "public",
+            "parity_partitioned_rows"
+        );
+        remainingIds.Should().Equal(2, 4);
+    }
+
+    [Fact]
+    public async Task Tpc_abstract_base_aggregates_counts_and_single_summary_across_concrete_tables()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var retainedAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TpcParityDbContext>(
+            new StaticRuleProvider(("parity-tpc-base", rule)),
+            options => options.SingleTenant().BatchSize(2),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TpcParityAlpha>()
+            .AddRange([
+                new TpcParityAlpha
+                {
+                    Id = 1,
+                    Anchor = dueAnchor,
+                    AlphaCode = "a-due",
+                },
+                new TpcParityAlpha
+                {
+                    Id = 2,
+                    Anchor = dueAnchor,
+                    AlphaCode = "a-held",
+                },
+                new TpcParityAlpha
+                {
+                    Id = 3,
+                    Anchor = null,
+                    AlphaCode = "a-null",
+                },
+                new TpcParityAlpha
+                {
+                    Id = 4,
+                    Anchor = retainedAnchor,
+                    AlphaCode = "a-kept",
+                },
+            ]);
+        host.Context.Set<TpcParityBeta>()
+            .AddRange([
+                new TpcParityBeta
+                {
+                    Id = 11,
+                    Anchor = dueAnchor,
+                    BetaCode = "b-due",
+                },
+                new TpcParityBeta
+                {
+                    Id = 12,
+                    Anchor = dueAnchor,
+                    BetaCode = "b-held",
+                },
+                new TpcParityBeta
+                {
+                    Id = 13,
+                    Anchor = null,
+                    BetaCode = "b-null",
+                },
+                new TpcParityBeta
+                {
+                    Id = 14,
+                    Anchor = retainedAnchor,
+                    BetaCode = "b-kept",
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tpcBaseEntityId, null, 2),
+                    "hold alpha row"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tpcBaseEntityId, null, 12),
+                    "hold beta row"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TpcParityBase))
+            .Subject;
+        count.Affected.Should().Be(2);
+        count.HeldCount.Should().Be(2);
+        count.NullAnchorCount.Should().Be(2);
+        count.RetainedCount.Should().Be(2);
+        count.SkippedCount.Should().Be(0);
+        count.DeferredCount.Should().Be(0);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpc_alpha"
+            )
+        )
+            .Should()
+            .Equal(2, 3, 4);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpc_beta"
+            )
+        )
+            .Should()
+            .Equal(12, 13, 14);
+
+        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
+        var judgement = await ledgerJudge.VerifyRunAsync(
+            "public",
+            new ExpectedRetentionRun(
+                result.SweepId,
+                TenantId: null,
+                "sweep",
+                "completed",
+                RequireCompletedAt: true,
+                [
+                    new ExpectedEntitySummary(
+                        _tpcBaseEntityId.ToString("D", CultureInfo.InvariantCulture),
+                        "parity-tpc-base",
+                        "purge",
+                        Affected: 2,
+                        Held: 2,
+                        Blocked: 0,
+                        Deferred: 0,
+                        NullAnchor: 2,
+                        ExpectedRecordKeys: ["1", "11"]
+                    ),
+                ]
+            )
+        );
+        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
+    }
+
+    [Fact]
+    public async Task Tpc_concrete_table_lock_timeout_defers_blocked_table_and_sweeps_remaining_concrete_table()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TpcParityDbContext>(
+            new StaticRuleProvider(("parity-tpc-base", rule)),
+            options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TpcParityAlpha>()
+            .Add(
+                new TpcParityAlpha
+                {
+                    Id = 1,
+                    Anchor = dueAnchor,
+                    AlphaCode = "a-blocked",
+                }
+            );
+        host.Context.Set<TpcParityBeta>()
+            .Add(
+                new TpcParityBeta
+                {
+                    Id = 11,
+                    Anchor = dueAnchor,
+                    BetaCode = "b-swept",
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before locking parity_tpc_alpha.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await blockerConn.OpenAsync();
+            await using var blockerTx = await blockerConn.BeginTransactionAsync();
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    "LOCK TABLE public.parity_tpc_alpha IN ACCESS EXCLUSIVE MODE;",
+                    blockerConn,
+                    blockerTx
+                )
+            )
+            {
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+            var count = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TpcParityBase))
+                .Subject;
+            count.DeferredCount.Should().Be(1);
+            count.Affected.Should().Be(1);
+
+            await blockerTx.RollbackAsync();
+        }
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpc_alpha"
+            )
+        )
+            .Should()
+            .Equal(1);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpc_beta"
+            )
+        )
+            .Should()
+            .BeEmpty();
+    }
+
+    [Fact]
+    public async Task Tpt_dual_marked_sweep_respects_holds_on_base_and_subtype_and_deletes_leaf_to_root()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var retainedAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
+            new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", rule)),
+            options => options.SingleTenant().BatchSize(2),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        // Enforce RESTRICT on both TPT inheritance FKs so deleting parent before child fails with
+        // 23503, proving strict leaf-to-root deletion order.
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            ALTER TABLE public.parity_tpt_unmarked_children
+                DROP CONSTRAINT "FK_parity_tpt_unmarked_children_parity_tpt_bases_Id",
+                ADD CONSTRAINT "FK_parity_tpt_unmarked_children_parity_tpt_bases_Id"
+                    FOREIGN KEY ("Id") REFERENCES public.parity_tpt_bases ("Id") ON DELETE RESTRICT;
+            ALTER TABLE public.parity_tpt_marked_children
+                DROP CONSTRAINT "FK_parity_tpt_marked_children_parity_tpt_bases_Id",
+                ADD CONSTRAINT "FK_parity_tpt_marked_children_parity_tpt_bases_Id"
+                    FOREIGN KEY ("Id") REFERENCES public.parity_tpt_bases ("Id") ON DELETE RESTRICT;
+            """
+        );
+
+        host.Context.Set<TptParityBase>()
+            .AddRange([
+                new TptParityBase { Id = 1, Anchor = dueAnchor },
+                new TptParityBase { Id = 2, Anchor = dueAnchor },
+                new TptParityBase { Id = 3, Anchor = retainedAnchor },
+                new TptParityUnmarkedChild
+                {
+                    Id = 4,
+                    Anchor = dueAnchor,
+                    Note = "unmarked-due",
+                },
+                new TptParityUnmarkedChild
+                {
+                    Id = 5,
+                    Anchor = dueAnchor,
+                    Note = "unmarked-held",
+                },
+                new TptParityMarkedChild
+                {
+                    Id = 10,
+                    Anchor = dueAnchor,
+                    Badge = "marked-due",
+                },
+                new TptParityMarkedChild
+                {
+                    Id = 11,
+                    Anchor = dueAnchor,
+                    Badge = "marked-held",
+                },
+                new TptParityMarkedChild
+                {
+                    Id = 12,
+                    Anchor = retainedAnchor,
+                    Badge = "marked-kept",
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        // Place holds under each row's owning entity id.
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptBaseEntityId, null, 2),
+                    "hold base row"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptBaseEntityId, null, 5),
+                    "hold unmarked child under base"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptMarkedChildEntityId, null, 11),
+                    "hold marked child under subtype"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        var baseCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TptParityBase))
+            .Subject;
+        baseCount.Affected.Should().Be(2);
+        baseCount.HeldCount.Should().Be(2);
+        baseCount.RetainedCount.Should().Be(1);
+        baseCount.DeferredCount.Should().Be(0);
+
+        var markedCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
+            .Subject;
+        markedCount.Affected.Should().Be(1);
+        markedCount.HeldCount.Should().Be(1);
+        markedCount.RetainedCount.Should().Be(1);
+        markedCount.DeferredCount.Should().Be(0);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_bases"
+            )
+        )
+            .Should()
+            .Equal(2, 3, 5, 11, 12);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_unmarked_children"
+            )
+        )
+            .Should()
+            .Equal(5);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_marked_children"
+            )
+        )
+            .Should()
+            .Equal(11, 12);
+    }
+
+    [Fact]
+    public async Task Tph_abstract_base_with_all_concrete_subtypes_separately_retained_sweeps_with_zero_counts()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var retainedAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TphEmptyOwnerParityDbContext>(
+            new StaticRuleProvider(("parity-tph-base", rule), ("parity-tph-derived", rule)),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TphParityDerived>()
+            .AddRange([
+                new TphParityDerived
+                {
+                    Id = 1,
+                    Anchor = dueAnchor,
+                    Tag = "due",
+                },
+                new TphParityDerived
+                {
+                    Id = 2,
+                    Anchor = retainedAnchor,
+                    Tag = "kept",
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        var baseCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TphParityBase))
+            .Subject;
+        baseCount.Affected.Should().Be(0);
+        baseCount.HeldCount.Should().Be(0);
+        baseCount.RetainedCount.Should().Be(0);
+
+        var derivedCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TphParityDerived))
+            .Subject;
+        derivedCount.Affected.Should().Be(1);
+        derivedCount.RetainedCount.Should().Be(1);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tph_rows"
+            )
+        )
+            .Should()
+            .Equal(2);
+    }
+
+    [Fact]
+    public async Task Tpc_abstract_base_with_all_concrete_subtypes_separately_retained_sweeps_with_zero_counts()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var retainedAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TpcEmptyOwnerParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-tpc-empty-base", rule),
+                ("parity-tpc-empty-derived", rule)
+            ),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TpcEmptyOwnerDerived>()
+            .AddRange([
+                new TpcEmptyOwnerDerived
+                {
+                    Id = 1,
+                    Anchor = dueAnchor,
+                    Tag = "due",
+                },
+                new TpcEmptyOwnerDerived
+                {
+                    Id = 2,
+                    Anchor = retainedAnchor,
+                    Tag = "kept",
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        var baseCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TpcEmptyOwnerBase))
+            .Subject;
+        baseCount.Affected.Should().Be(0);
+        baseCount.HeldCount.Should().Be(0);
+        baseCount.RetainedCount.Should().Be(0);
+        baseCount.DeferredCount.Should().Be(0);
+
+        var derivedCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TpcEmptyOwnerDerived))
+            .Subject;
+        derivedCount.Affected.Should().Be(1);
+        derivedCount.RetainedCount.Should().Be(1);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpc_empty_derived"
+            )
+        )
+            .Should()
+            .Equal(2);
+    }
+
+    [Fact]
+    public async Task Tpt_non_due_count_lock_timeout_55P03_defers_blocked_entity()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
+            new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", null)),
+            options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TptParityBase>()
+            .Add(new TptParityBase { Id = 1, Anchor = asOf.AddDays(-20) });
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before holding an ACCESS EXCLUSIVE lock on parity_tpt_bases.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await blockerConn.OpenAsync();
+            await using var blockerTx = await blockerConn.BeginTransactionAsync();
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    "LOCK TABLE public.parity_tpt_bases IN ACCESS EXCLUSIVE MODE;",
+                    blockerConn,
+                    blockerTx
+                )
+            )
+            {
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+            var count = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
+                .Subject;
+            count.DeferredCount.Should().Be(1);
+            count.Affected.Should().Be(0);
+
+            await blockerTx.RollbackAsync();
+        }
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_bases"
+            )
+        )
+            .Should()
+            .Equal(1);
+    }
+
+    [Fact]
+    public async Task Tpt_batch_delete_lock_timeout_55P03_defers_locked_batch_and_rolls_back()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
+            new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", null)),
+            options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TptParityBase>()
+            .AddRange([
+                new TptParityUnmarkedChild
+                {
+                    Id = 1,
+                    Anchor = asOf.AddDays(-20),
+                    Note = "blocked-in-batch-delete",
+                },
+                new TptParityBase { Id = 2, Anchor = asOf.AddDays(-2) },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before locking the owned descendant table only. CountTptNonDueRowsAsync
+        // and Statement 1 touch only parity_tpt_bases and parity_tpt_marked_children, so 55P03
+        // fires inside ExecuteTptBatchAsync during leaf-to-root deletion.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await blockerConn.OpenAsync();
+            await using var blockerTx = await blockerConn.BeginTransactionAsync();
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    "LOCK TABLE public.parity_tpt_unmarked_children IN ACCESS EXCLUSIVE MODE;",
+                    blockerConn,
+                    blockerTx
+                )
+            )
+            {
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+            var count = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
+                .Subject;
+            count.DeferredCount.Should().Be(1);
+            count.Affected.Should().Be(0);
+            count.RetainedCount.Should().Be(1);
+
+            await blockerTx.RollbackAsync();
+        }
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_bases"
+            )
+        )
+            .Should()
+            .Equal(1, 2);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_tpt_unmarked_children"
+            )
+        )
+            .Should()
+            .Equal(1);
+    }
+
+    [Fact]
+    public async Task Tpt_multi_tenant_sweep_scopes_base_and_subtype_rows_to_requested_tenant()
+    {
+        var tenantA = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var tenantB = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-20);
+        var retainedAnchor = asOf.AddDays(-2);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<MultiTenantTptParityDbContext>(
+            new StaticRuleProvider(("parity-mt-tpt-base", rule), ("parity-mt-tpt-child", rule)),
+            options => options.MultiTenant("TenantId"),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<MultiTenantTptBase>()
+            .AddRange([
+                new MultiTenantTptBase
+                {
+                    Id = 1,
+                    TenantId = tenantA,
+                    Anchor = dueAnchor,
+                },
+                new MultiTenantTptBase
+                {
+                    Id = 2,
+                    TenantId = tenantA,
+                    Anchor = retainedAnchor,
+                },
+                new MultiTenantTptBase
+                {
+                    Id = 3,
+                    TenantId = tenantB,
+                    Anchor = dueAnchor,
+                },
+                new MultiTenantTptBase
+                {
+                    Id = 4,
+                    TenantId = tenantB,
+                    Anchor = retainedAnchor,
+                },
+                new MultiTenantTptMarkedChild
+                {
+                    Id = 10,
+                    TenantId = tenantA,
+                    Anchor = dueAnchor,
+                    Badge = "a-due",
+                },
+                new MultiTenantTptMarkedChild
+                {
+                    Id = 11,
+                    TenantId = tenantA,
+                    Anchor = retainedAnchor,
+                    Badge = "a-kept",
+                },
+                new MultiTenantTptMarkedChild
+                {
+                    Id = 12,
+                    TenantId = tenantB,
+                    Anchor = dueAnchor,
+                    Badge = "b-due",
+                },
+                new MultiTenantTptMarkedChild
+                {
+                    Id = 13,
+                    TenantId = tenantB,
+                    Anchor = retainedAnchor,
+                    Badge = "b-kept",
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(tenantA), asOf)
+        );
+
+        var baseCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(MultiTenantTptBase))
+            .Subject;
+        baseCount.TenantId.Should().Be(tenantA);
+        baseCount.Affected.Should().Be(1);
+        baseCount.RetainedCount.Should().Be(1);
+
+        var childCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(MultiTenantTptMarkedChild))
+            .Subject;
+        childCount.TenantId.Should().Be(tenantA);
+        childCount.Affected.Should().Be(1);
+        childCount.RetainedCount.Should().Be(1);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_mt_tpt_bases"
+            )
+        )
+            .Should()
+            .Equal(2, 3, 4, 11, 12, 13);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_mt_tpt_children"
+            )
+        )
+            .Should()
+            .Equal(11, 12, 13);
     }
 
     [Fact]
@@ -1681,7 +2535,7 @@ public sealed class PurgeSqlParityTests(
     }
 
     [RetentionEntityId("d5000000-0000-0000-0000-000000000006")]
-    [Retain("parity-tph", "Anchor")]
+    [Retain("parity-tph-base", "Anchor")]
     private abstract class TphParityBase
     {
         public int Id { get; set; }
@@ -1689,13 +2543,16 @@ public sealed class PurgeSqlParityTests(
         public DateTimeOffset Anchor { get; set; }
     }
 
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000013")]
+    [Retain("parity-tph-derived", "Anchor")]
     private sealed class TphParityDerived : TphParityBase
     {
         public string Tag { get; set; } = string.Empty;
     }
 
-    private sealed class TphParityDbContext(DbContextOptions<TphParityDbContext> options)
-        : DbContext(options)
+    private sealed class TphEmptyOwnerParityDbContext(
+        DbContextOptions<TphEmptyOwnerParityDbContext> options
+    ) : DbContext(options)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -1703,6 +2560,180 @@ public sealed class PurgeSqlParityTests(
             {
                 entity.ToTable("parity_tph_rows");
                 entity.HasDiscriminator<string>("Kind").HasValue<TphParityDerived>("derived");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000010")]
+    [Retain("parity-tpc-base", "Anchor")]
+    private abstract class TpcParityBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset? Anchor { get; set; }
+    }
+
+    private sealed class TpcParityAlpha : TpcParityBase
+    {
+        public string AlphaCode { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcParityBeta : TpcParityBase
+    {
+        public string BetaCode { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcParityDbContext(DbContextOptions<TpcParityDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TpcParityBase>(entity =>
+            {
+                entity.UseTpcMappingStrategy();
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TpcParityAlpha>(entity =>
+            {
+                entity.ToTable("parity_tpc_alpha");
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<TpcParityBeta>(entity =>
+            {
+                entity.ToTable("parity_tpc_beta");
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000011")]
+    [Retain("parity-tpt-base", "Anchor")]
+    private class TptParityBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TptParityUnmarkedChild : TptParityBase
+    {
+        public string Note { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000012")]
+    [Retain("parity-tpt-marked-child", "Anchor")]
+    private sealed class TptParityMarkedChild : TptParityBase
+    {
+        public string Badge { get; set; } = string.Empty;
+    }
+
+    private sealed class TptDualMarkedParityDbContext(
+        DbContextOptions<TptDualMarkedParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptParityBase>(entity =>
+            {
+                entity.ToTable("parity_tpt_bases");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<TptParityUnmarkedChild>(entity =>
+            {
+                entity.ToTable("parity_tpt_unmarked_children");
+            });
+            modelBuilder.Entity<TptParityMarkedChild>(entity =>
+            {
+                entity.ToTable("parity_tpt_marked_children");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000014")]
+    [Retain("parity-tpt-ext-base", "Anchor")]
+    private class TptExtFkBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TptExtFkDerived : TptExtFkBase
+    {
+        public string Label { get; set; } = string.Empty;
+    }
+
+    private sealed class TptExternalReferrer
+    {
+        public int Id { get; set; }
+
+        public int TargetId { get; set; }
+
+        public TptExtFkBase Target { get; set; } = null!;
+    }
+
+    private sealed class TptExternalFkParityDbContext(
+        DbContextOptions<TptExternalFkParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptExtFkBase>(entity =>
+            {
+                entity.ToTable("parity_tpt_ext_bases");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TptExtFkDerived>(entity =>
+            {
+                entity.ToTable("parity_tpt_ext_derived");
+            });
+            modelBuilder.Entity<TptExternalReferrer>(entity =>
+            {
+                entity.ToTable("parity_tpt_ext_referrers");
+                entity.HasKey(e => e.Id);
+                entity.HasOne(r => r.Target).WithMany().HasForeignKey(r => r.TargetId);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000015")]
+    [Retain("parity-tpt-assoc-base", "Anchor")]
+    private class TptAssocFkBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public TptAssocFkBase? Parent { get; set; }
+    }
+
+    private sealed class TptAssocFkDerived : TptAssocFkBase
+    {
+        public string Label { get; set; } = string.Empty;
+    }
+
+    private sealed class TptAssociationFkParityDbContext(
+        DbContextOptions<TptAssociationFkParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptAssocFkBase>(entity =>
+            {
+                entity.ToTable("parity_tpt_assoc_bases");
+                entity.HasKey(e => e.Id);
+                entity.HasOne(e => e.Parent).WithMany().HasForeignKey(e => e.ParentId);
+            });
+            modelBuilder.Entity<TptAssocFkDerived>(entity =>
+            {
+                entity.ToTable("parity_tpt_assoc_derived");
             });
             modelBuilder.ConfigureCohortTables();
         }
@@ -1792,6 +2823,80 @@ public sealed class PurgeSqlParityTests(
             {
                 entity.ToTable("parity_composite_rows");
                 entity.HasKey(e => new { e.PartA, e.PartB });
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000016")]
+    [Retain("parity-tpc-empty-base", "Anchor")]
+    private abstract class TpcEmptyOwnerBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000017")]
+    [Retain("parity-tpc-empty-derived", "Anchor")]
+    private sealed class TpcEmptyOwnerDerived : TpcEmptyOwnerBase
+    {
+        public string Tag { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcEmptyOwnerParityDbContext(
+        DbContextOptions<TpcEmptyOwnerParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TpcEmptyOwnerBase>(entity =>
+            {
+                entity.UseTpcMappingStrategy();
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TpcEmptyOwnerDerived>(entity =>
+            {
+                entity.ToTable("parity_tpc_empty_derived");
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000018")]
+    [Retain("parity-mt-tpt-base", "Anchor")]
+    private class MultiTenantTptBase
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000019")]
+    [Retain("parity-mt-tpt-child", "Anchor")]
+    private sealed class MultiTenantTptMarkedChild : MultiTenantTptBase
+    {
+        public string Badge { get; set; } = string.Empty;
+    }
+
+    private sealed class MultiTenantTptParityDbContext(
+        DbContextOptions<MultiTenantTptParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<MultiTenantTptBase>(entity =>
+            {
+                entity.ToTable("parity_mt_tpt_bases");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<MultiTenantTptMarkedChild>(entity =>
+            {
+                entity.ToTable("parity_mt_tpt_children");
             });
             modelBuilder.ConfigureCohortTables();
         }

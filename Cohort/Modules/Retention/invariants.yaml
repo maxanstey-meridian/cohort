@@ -17,9 +17,9 @@ invariants:
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_EvaluateDate_for_DateOnly_anchors
   - id: RET-002
-    title: Sweeps resolve rules in scope, run two-statement lock-then-hold-check Purge batches with SkippedCount accounting, and mark failed runs explicitly
-    rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF t SKIP LOCKED (accounting window_count - locked_count in SkippedCount and advancing keyset pagination to the window's MAX(pk)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld rows, and insert deleted record keys into retention_run_rows.
-    why: Locking in Statement 1 before checking holds in Statement 2 eliminates the READ COMMITTED PlaceHold race that raised unhandled CH001 while keeping unlocked rows retiring and locked rows accounted without infinite loops, in-scope rule resolution exposes active RLS context to tenant rule providers, and explicit failure marking prevents orphaned running rows in retention_runs.
+    title: Sweeps resolve rules in scope, run two-statement lock-then-hold-check Purge batches across all five mapping shapes with (tableoid, ctid) identity, and mark failed runs explicitly
+    rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF ... SKIP LOCKED (accounting window_count - locked_count in SkippedCount, advancing keyset pagination to the window's MAX(pk), and identifying non-TPT tuples by (tableoid, ctid)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld rows (filtering TPH by nearest-[Retain] discriminator values, deleting TPT sequentially leaf-to-root by parameterized VALUES PK joins while excluding only exact TPT inheritance-link FKs from the fk-graph guard, and aggregating TPC concrete tables into one EntitySweepCount and summary row), and insert deleted record keys into retention_run_rows.
+    why: Locking in Statement 1 before checking holds in Statement 2 eliminates the READ COMMITTED PlaceHold race that raised unhandled CH001 while keeping unlocked rows retiring and locked rows accounted without infinite loops, (tableoid, ctid) prevents cross-partition ctid collisions on partitioned tables, leaf-to-root TPT deletes honour RESTRICT/NO ACTION FKs without CTE ordering hazards, in-scope rule resolution exposes active RLS context to tenant rule providers, and explicit failure marking prevents orphaned running rows in retention_runs.
     owner:
       - PostgresPurgeBatchStore.ExecuteEntityAsync
       - RetentionSweepService.ExecuteAsync
@@ -33,6 +33,10 @@ invariants:
       - PurgeSqlParityTests.Lock_timeout_55P03_defers_blocked_entity_and_retires_unrelated_entities
       - PurgeSqlParityTests.RuleProvider_ResolveAsync_executes_inside_IRetentionExecutionScope_RunAsync
       - PurgeSqlParityTests.Unhandled_trigger_error_mid_sweep_rolls_back_batch_and_marks_run_failed
+      - PurgeSqlParityTests.Partitioned_table_ctid_collision_deletes_only_due_unheld_row_across_partitions
+      - PurgeSqlParityTests.Tpc_abstract_base_aggregates_counts_and_single_summary_across_concrete_tables
+      - PurgeSqlParityTests.Tpt_dual_marked_sweep_respects_holds_on_base_and_subtype_and_deletes_leaf_to_root
+      - PurgeSqlParityTests.Incoming_fk_tables_including_tpt_external_and_non_inheritance_fks_throw_NotImplementedException_before_creating_run
       - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
     related:
       - HOLD-001

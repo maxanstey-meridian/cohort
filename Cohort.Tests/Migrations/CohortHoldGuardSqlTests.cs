@@ -19,6 +19,9 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
     private static readonly Guid _compositeKeyEntityId = Guid.Parse(
         "77000000-0000-0000-0000-000000000002"
     );
+    private static readonly Guid _partitionedEntityId = Guid.Parse(
+        "77000000-0000-0000-0000-000000000003"
+    );
 
     [Fact]
     public void ConfigureCohortTables_maps_all_four_tables_columns_and_default_schema()
@@ -392,6 +395,256 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
         ex.Which.SqlState.Should().Be(HoldGuard.SqlState);
     }
 
+    [Fact]
+    public async Task GuardHeldRows_attaches_recursively_to_subpartitioned_hierarchy_and_enforces_CH001()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+
+        var options = new DbContextOptionsBuilder<GuardTestDbContext>()
+            .UseNpgsql(database.AdminConnectionString)
+            .Options;
+        await using (var context = new GuardTestDbContext(options))
+        {
+            await context.Database.EnsureCreatedAsync();
+        }
+
+        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
+        await connection.OpenAsync();
+
+        await ExecuteNonQueryAsync(
+            connection,
+            """
+            CREATE TABLE public.subpart_events (
+                "Id" integer NOT NULL,
+                "Region" text NOT NULL,
+                "CreatedAt" timestamptz NOT NULL,
+                PRIMARY KEY ("Id", "Region", "CreatedAt")
+            ) PARTITION BY RANGE ("CreatedAt");
+
+            CREATE TABLE public.subpart_events_2026 PARTITION OF public.subpart_events
+                FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z')
+                PARTITION BY LIST ("Region");
+
+            CREATE TABLE public.subpart_events_2026_eu PARTITION OF public.subpart_events_2026
+                FOR VALUES IN ('eu');
+
+            CREATE TABLE public.subpart_events_2026_us PARTITION OF public.subpart_events_2026
+                FOR VALUES IN ('us');
+
+            CREATE TABLE public.subpart_events_2027 PARTITION OF public.subpart_events
+                FOR VALUES FROM ('2027-01-01T00:00:00Z') TO ('2028-01-01T00:00:00Z');
+            """
+        );
+
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
+        migrationBuilder.CreateCohortHoldGuard();
+        migrationBuilder.GuardHeldRows("subpart_events", _partitionedEntityId);
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            database,
+            migrationBuilder.Operations
+        );
+
+        // Delete triggers are active on both partitioned parent and intermediate sub-partition (relkind = 'p').
+        var parentDeleteTriggerCount = await ExecuteScalarLongAsync(
+            connection,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN ('subpart_events', 'subpart_events_2026')
+              AND t.tgname = '{CohortHoldGuardSql.DeleteTriggerName(_partitionedEntityId)}'
+              AND NOT t.tgisinternal
+              AND t.tgenabled <> 'D';
+            """
+        );
+        parentDeleteTriggerCount.Should().Be(2);
+
+        // Truncate triggers are not attached to relkind = 'p' partitioned parents.
+        var parentTruncateTriggerCount = await ExecuteScalarLongAsync(
+            connection,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN ('subpart_events', 'subpart_events_2026')
+              AND t.tgname = '{CohortHoldGuardSql.TruncateTriggerName(_partitionedEntityId)}'
+              AND NOT t.tgisinternal;
+            """
+        );
+        parentTruncateTriggerCount.Should().Be(0);
+
+        // Both delete and truncate triggers are active on all 3 leaf partitions (relkind = 'r').
+        var leafTriggerCount = await ExecuteScalarLongAsync(
+            connection,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN (
+                  'subpart_events_2026_eu',
+                  'subpart_events_2026_us',
+                  'subpart_events_2027'
+              )
+              AND t.tgname IN (
+                  '{CohortHoldGuardSql.DeleteTriggerName(_partitionedEntityId)}',
+                  '{CohortHoldGuardSql.TruncateTriggerName(_partitionedEntityId)}'
+              )
+              AND t.tgenabled <> 'D';
+            """
+        );
+        leafTriggerCount.Should().Be(6);
+
+        await ExecuteNonQueryAsync(
+            connection,
+            """
+            INSERT INTO public.subpart_events ("Id", "Region", "CreatedAt") VALUES
+                (1, 'eu', '2026-06-01T00:00:00Z'),
+                (2, 'eu', '2026-06-02T00:00:00Z'),
+                (3, 'us', '2026-06-03T00:00:00Z'),
+                (4, 'us', '2026-06-04T00:00:00Z'),
+                (5, 'eu', '2026-06-05T00:00:00Z');
+            """
+        );
+
+        var euHeldKey = await ExecuteScalarStringAsync(
+            connection,
+            """
+            SELECT public.cohort_key_text(
+                public.cohort_key_value(1),
+                public.cohort_key_value('eu'::text),
+                public.cohort_key_value('2026-06-01T00:00:00Z'::timestamptz)
+            );
+            """
+        );
+        var usHeldKey = await ExecuteScalarStringAsync(
+            connection,
+            """
+            SELECT public.cohort_key_text(
+                public.cohort_key_value(3),
+                public.cohort_key_value('us'::text),
+                public.cohort_key_value('2026-06-03T00:00:00Z'::timestamptz)
+            );
+            """
+        );
+
+        await InsertHoldAsync(
+            connection,
+            "public",
+            _partitionedEntityId,
+            euHeldKey!,
+            expiresAtSql: "NULL",
+            removedAtSql: "NULL"
+        );
+        await InsertHoldAsync(
+            connection,
+            "public",
+            _partitionedEntityId,
+            usHeldKey!,
+            expiresAtSql: "NULL",
+            removedAtSql: "NULL"
+        );
+
+        // DELETE via parent, intermediate sub-partition, and direct leaf all block with CH001 for held rows.
+        var deleteParentEx = await FluentActions
+            .Awaiting(() =>
+                ExecuteNonQueryAsync(
+                    connection,
+                    """DELETE FROM public.subpart_events WHERE "Id" = 1;"""
+                )
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        deleteParentEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var deleteIntermediateEx = await FluentActions
+            .Awaiting(() =>
+                ExecuteNonQueryAsync(
+                    connection,
+                    """DELETE FROM public.subpart_events_2026 WHERE "Id" = 1;"""
+                )
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        deleteIntermediateEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var deleteLeafEx = await FluentActions
+            .Awaiting(() =>
+                ExecuteNonQueryAsync(
+                    connection,
+                    """DELETE FROM public.subpart_events_2026_us WHERE "Id" = 3;"""
+                )
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        deleteLeafEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        // TRUNCATE via parent and direct leaf both block with CH001 while holds are active.
+        var truncateParentEx = await FluentActions
+            .Awaiting(() =>
+                ExecuteNonQueryAsync(connection, "TRUNCATE TABLE public.subpart_events;")
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        truncateParentEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var truncateLeafEx = await FluentActions
+            .Awaiting(() =>
+                ExecuteNonQueryAsync(connection, "TRUNCATE TABLE public.subpart_events_2026_eu;")
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        truncateLeafEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        // Unheld rows delete cleanly via parent, intermediate sub-partition, and direct leaf.
+        await ExecuteNonQueryAsync(
+            connection,
+            """DELETE FROM public.subpart_events WHERE "Id" = 2;"""
+        );
+        await ExecuteNonQueryAsync(
+            connection,
+            """DELETE FROM public.subpart_events_2026 WHERE "Id" = 5;"""
+        );
+        await ExecuteNonQueryAsync(
+            connection,
+            """DELETE FROM public.subpart_events_2026_us WHERE "Id" = 4;"""
+        );
+
+        // Removing holds allows parent TRUNCATE.
+        await ExecuteNonQueryAsync(
+            connection,
+            "UPDATE public.retention_holds SET removed_at = clock_timestamp() WHERE entity_id = @entityId;",
+            ("entityId", _partitionedEntityId)
+        );
+        await ExecuteNonQueryAsync(connection, "TRUNCATE TABLE public.subpart_events;");
+    }
+
+    [Fact]
+    public async Task GuardHeldRows_throws_undefined_table_when_target_table_does_not_exist()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
+        migrationBuilder.CreateCohortHoldGuard();
+        migrationBuilder.GuardHeldRows("nonexistent_guard_target", _singleKeyEntityId);
+
+        var ex = await FluentActions
+            .Awaiting(() =>
+                CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+                    database,
+                    migrationBuilder.Operations
+                )
+            )
+            .Should()
+            .ThrowAsync<PostgresException>();
+        ex.Which.SqlState.Should().Be(PostgresErrorCodes.UndefinedTable);
+    }
+
     private static async Task InsertHoldAsync(
         NpgsqlConnection connection,
         string cohortSchema,
@@ -438,6 +691,15 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
         return result is DBNull or null
             ? null
             : Convert.ToString(result, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<long> ExecuteScalarLongAsync(NpgsqlConnection connection, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        return Convert.ToInt64(
+            await command.ExecuteScalarAsync(),
+            System.Globalization.CultureInfo.InvariantCulture
+        );
     }
 
     [RetentionEntityId("77000000-0000-0000-0000-000000000001")]

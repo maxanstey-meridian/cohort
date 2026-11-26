@@ -29,8 +29,29 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
     private static readonly Guid _compositeEntityId = Guid.Parse(
         "b3000000-0000-0000-0000-000000000004"
     );
-    private static readonly Guid _tphChildEntityId = Guid.Parse(
+    private static readonly Guid _tphBaseEntityId = Guid.Parse(
         "b3000000-0000-0000-0000-000000000005"
+    );
+    private static readonly Guid _tphChildEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000007"
+    );
+    private static readonly Guid _tphEmptyBaseEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000008"
+    );
+    private static readonly Guid _tphEmptyChildEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000009"
+    );
+    private static readonly Guid _tptBaseEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-00000000000a"
+    );
+    private static readonly Guid _tptChildEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-00000000000b"
+    );
+    private static readonly Guid _tpcBaseEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-00000000000c"
+    );
+    private static readonly Guid _splitMainEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-00000000000d"
     );
     private static readonly Guid _partitionedEntityId = Guid.Parse(
         "b3000000-0000-0000-0000-000000000006"
@@ -528,7 +549,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task PlaceAsync_throws_NotImplementedException_on_tph_entity()
+    public async Task PlaceAsync_supports_tph_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001()
     {
         var database = await fixture.CreateDatabaseAsync();
         await using var _ = database;
@@ -544,28 +565,395 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         var context = scope.ServiceProvider.GetRequiredService<TphHoldsTestDbContext>();
         await context.Database.EnsureCreatedAsync();
 
-        context.Set<TphChildHoldItem>().Add(new TphChildHoldItem { Id = 1, CreatedAt = _baseTime });
+        context
+            .Set<TphBaseHoldItem>()
+            .AddRange(
+                new TphBaseHoldItem { Id = 1, CreatedAt = _baseTime },
+                new TphChildHoldItem { Id = 2, CreatedAt = _baseTime },
+                new TphBaseHoldItem { Id = 3, CreatedAt = _baseTime }
+            );
+        context
+            .Set<TphEmptyChildHoldItem>()
+            .Add(new TphEmptyChildHoldItem { Id = 10, CreatedAt = _baseTime });
+        await context.SaveChangesAsync();
+
+        var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+
+        // Placing under the wrong entity id in a dual-marked TPH hierarchy returns RowNotFound.
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tphBaseEntityId, null, 2),
+                    "child row under base id"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tphChildEntityId, null, 1),
+                    "base row under child id"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        // Abstract [Retain] base whose only concrete subtype also has [Retain] owns 0 values,
+        // while the concrete subtype owns row 10.
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tphEmptyBaseEntityId, null, 10),
+                    "zero owned discriminators"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tphEmptyChildEntityId, null, 10),
+                    "concrete child owns row"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // Placing under the owning entity ids succeeds.
+        var baseHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    baseHoldId,
+                    RetainedRow.ForKey(_tphBaseEntityId, null, 1),
+                    "tph base hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var childHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    childHoldId,
+                    RetainedRow.ForKey(_tphChildEntityId, null, 2),
+                    "tph child hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        (await HoldExistsAsync(database.AdminConnectionString, baseHoldId)).Should().BeTrue();
+        (await HoldExistsAsync(database.AdminConnectionString, childHoldId)).Should().BeTrue();
+
+        // Direct DELETE of held base and child rows raises CH001; unheld row deletes cleanly.
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tph_hold_items WHERE "Id" = 1;"""
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tph_hold_items WHERE "Id" = 2;"""
+        );
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            """DELETE FROM public.tph_hold_items WHERE "Id" = 3;"""
+        );
+    }
+
+    [Fact]
+    public async Task PlaceAsync_supports_tpt_dual_marked_hierarchy_with_nearest_retain_isolation_and_ch001()
+    {
+        var database = await fixture.CreateDatabaseAsync();
+        await using var _ = database;
+
+        var services = new ServiceCollection();
+        services.AddDbContext<TptHoldsTestDbContext>(options =>
+            options.UseNpgsql(database.MigratorConnectionString)
+        );
+        services.AddCohort<TptHoldsTestDbContext>(o => o.MultiTenant("TenantId"));
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<TptHoldsTestDbContext>();
+        await context.Database.EnsureCreatedAsync();
+
+        context
+            .Set<TptBaseHoldItem>()
+            .AddRange(
+                new TptBaseHoldItem
+                {
+                    Id = 1,
+                    TenantId = _tenantA,
+                    CreatedAt = _baseTime,
+                },
+                new TptChildHoldItem
+                {
+                    Id = 2,
+                    TenantId = _tenantA,
+                    CreatedAt = _baseTime,
+                    Extra = "child",
+                },
+                new TptBaseHoldItem
+                {
+                    Id = 3,
+                    TenantId = _tenantA,
+                    CreatedAt = _baseTime,
+                }
+            );
+        await context.SaveChangesAsync();
+
+        var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+
+        // Wrong entity id returns RowNotFound (including NOT EXISTS exclusion for base over child).
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptBaseEntityId, _tenantA, 2),
+                    "child row under base id"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptChildEntityId, _tenantA, 1),
+                    "base row under child id"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        // Wrong tenant on ancestor table returns RowNotFound.
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tptChildEntityId, _tenantB, 2),
+                    "wrong ancestor tenant"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        // Correct entity ids and tenants place holds cleanly.
+        var baseHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    baseHoldId,
+                    RetainedRow.ForKey(_tptBaseEntityId, _tenantA, 1),
+                    "tpt base hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var childHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    childHoldId,
+                    RetainedRow.ForKey(_tptChildEntityId, _tenantA, 2),
+                    "tpt child hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        (await HoldExistsAsync(database.AdminConnectionString, baseHoldId)).Should().BeTrue();
+        (await HoldExistsAsync(database.AdminConnectionString, childHoldId)).Should().BeTrue();
+
+        // Direct DELETE of held child row from EITHER base or subtype table raises CH001.
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpt_base_hold_items WHERE "Id" = 2;"""
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpt_child_hold_items WHERE "Id" = 2;"""
+        );
+
+        // Direct DELETE of held base row raises CH001; unheld base row deletes cleanly.
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpt_base_hold_items WHERE "Id" = 1;"""
+        );
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpt_base_hold_items WHERE "Id" = 3;"""
+        );
+    }
+
+    [Fact]
+    public async Task PlaceAsync_supports_tpc_abstract_base_across_concrete_tables_and_ch001()
+    {
+        var database = await fixture.CreateDatabaseAsync();
+        await using var _ = database;
+
+        var services = new ServiceCollection();
+        services.AddDbContext<TpcHoldsTestDbContext>(options =>
+            options.UseNpgsql(database.MigratorConnectionString)
+        );
+        services.AddCohort<TpcHoldsTestDbContext>(o => o.SingleTenant());
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<TpcHoldsTestDbContext>();
+        await context.Database.EnsureCreatedAsync();
+
+        context
+            .Set<TpcAlphaHoldItem>()
+            .AddRange(
+                new TpcAlphaHoldItem { Id = 1, CreatedAt = _baseTime },
+                new TpcAlphaHoldItem { Id = 3, CreatedAt = _baseTime }
+            );
+        context.Set<TpcBetaHoldItem>().Add(new TpcBetaHoldItem { Id = 2, CreatedAt = _baseTime });
+        await context.SaveChangesAsync();
+
+        var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+
+        var alphaHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    alphaHoldId,
+                    RetainedRow.ForKey(_tpcBaseEntityId, null, 1),
+                    "tpc alpha hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var betaHoldId = Guid.NewGuid();
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    betaHoldId,
+                    RetainedRow.ForKey(_tpcBaseEntityId, null, 2),
+                    "tpc beta hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        (
+            await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tpcBaseEntityId, null, 999),
+                    "absent from all concrete tables"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.RowNotFound);
+
+        (await HoldExistsAsync(database.AdminConnectionString, alphaHoldId)).Should().BeTrue();
+        (await HoldExistsAsync(database.AdminConnectionString, betaHoldId)).Should().BeTrue();
+
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpc_alpha_hold_items WHERE "Id" = 1;"""
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpc_beta_hold_items WHERE "Id" = 2;"""
+        );
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            """DELETE FROM public.tpc_alpha_hold_items WHERE "Id" = 3;"""
+        );
+    }
+
+    [Fact]
+    public async Task PlaceAsync_supports_table_splitting_and_ch001()
+    {
+        var database = await fixture.CreateDatabaseAsync();
+        await using var _ = database;
+
+        var services = new ServiceCollection();
+        services.AddDbContext<TableSplittingHoldsTestDbContext>(options =>
+            options.UseNpgsql(database.MigratorConnectionString)
+        );
+        services.AddCohort<TableSplittingHoldsTestDbContext>(o => o.SingleTenant());
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<TableSplittingHoldsTestDbContext>();
+        await context.Database.EnsureCreatedAsync();
+
+        context
+            .Set<SplitMainHoldItem>()
+            .AddRange(
+                new SplitMainHoldItem
+                {
+                    Id = 1,
+                    CreatedAt = _baseTime,
+                    Detail = new SplitDetailHoldItem { Id = 1, Notes = "held" },
+                },
+                new SplitMainHoldItem
+                {
+                    Id = 2,
+                    CreatedAt = _baseTime,
+                    Detail = new SplitDetailHoldItem { Id = 2, Notes = "unheld" },
+                }
+            );
         await context.SaveChangesAsync();
 
         var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
         var holdId = Guid.NewGuid();
-        var act = () =>
-            holds.PlaceAsync(
+        (
+            await holds.PlaceAsync(
                 new PlaceHoldRequest(
                     holdId,
-                    RetainedRow.ForKey(_tphChildEntityId, null, 1),
-                    "tph hold"
+                    RetainedRow.ForKey(_splitMainEntityId, null, 1),
+                    "table splitting hold"
                 )
-            );
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
 
-        await act.Should()
-            .ThrowAsync<NotImplementedException>()
-            .WithMessage("Not implemented: slice 'sweep-purge'");
-        (await HoldExistsAsync(database.AdminConnectionString, holdId)).Should().BeFalse();
+        (await HoldExistsAsync(database.AdminConnectionString, holdId)).Should().BeTrue();
+
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.split_hold_items WHERE "Id" = 1;"""
+        );
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            """DELETE FROM public.split_hold_items WHERE "Id" = 2;"""
+        );
     }
 
     [Fact]
-    public async Task PlaceAsync_throws_NotImplementedException_on_partitioned_table()
+    public async Task PlaceAsync_supports_partitioned_table_and_blocks_delete_and_truncate_with_ch001()
     {
         var database = await fixture.CreateDatabaseAsync();
         await using var _ = database;
@@ -582,46 +970,63 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         await context.Database.EnsureCreatedAsync();
 
         // Replace the regular table created by EnsureCreated with a declaratively partitioned
-        // table.
-        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
-        {
-            await admin.OpenAsync();
-            await using var ddl = new NpgsqlCommand(
-                """
-                DROP TABLE public.partitioned_hold_items;
-                CREATE TABLE public.partitioned_hold_items (
-                    "Id" integer NOT NULL,
-                    "CreatedAt" timestamptz NOT NULL,
-                    PRIMARY KEY ("Id", "CreatedAt")
-                ) PARTITION BY RANGE ("CreatedAt");
+        // table owned by the migrator role so readiness can install triggers on it.
+        await ExecuteSqlAsync(
+            database.MigratorConnectionString,
+            """
+            DROP TABLE public.partitioned_hold_items;
+            CREATE TABLE public.partitioned_hold_items (
+                "Id" integer NOT NULL,
+                "CreatedAt" timestamptz NOT NULL,
+                PRIMARY KEY ("Id", "CreatedAt")
+            ) PARTITION BY RANGE ("CreatedAt");
 
-                CREATE TABLE public.partitioned_hold_items_2026
-                    PARTITION OF public.partitioned_hold_items
-                    FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z');
+            CREATE TABLE public.partitioned_hold_items_2026
+                PARTITION OF public.partitioned_hold_items
+                FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z');
 
-                INSERT INTO public.partitioned_hold_items ("Id", "CreatedAt")
-                VALUES (1, '2026-06-15T12:00:00Z');
-                """,
-                admin
-            );
-            await ddl.ExecuteNonQueryAsync();
-        }
+            INSERT INTO public.partitioned_hold_items ("Id", "CreatedAt")
+            VALUES (1, '2026-06-15T12:00:00Z'),
+                   (2, '2026-06-15T12:00:00Z');
+            """
+        );
 
         var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
         var holdId = Guid.NewGuid();
-        var act = () =>
-            holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    holdId,
-                    RetainedRow.ForKey(_partitionedEntityId, null, 1, _baseTime),
-                    "partitioned hold"
-                )
-            );
+        var outcome = await holds.PlaceAsync(
+            new PlaceHoldRequest(
+                holdId,
+                RetainedRow.ForKey(_partitionedEntityId, null, 1, _baseTime),
+                "partitioned hold"
+            )
+        );
 
-        await act.Should()
-            .ThrowAsync<NotImplementedException>()
-            .WithMessage("Not implemented: slice 'sweep-purge'");
-        (await HoldExistsAsync(database.AdminConnectionString, holdId)).Should().BeFalse();
+        outcome.Should().Be(PlaceHoldOutcome.Placed);
+        (await HoldExistsAsync(database.AdminConnectionString, holdId)).Should().BeTrue();
+
+        // Direct DELETE (via parent or leaf) and TRUNCATE (via parent or leaf) raise CH001.
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.partitioned_hold_items WHERE "Id" = 1;"""
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            """DELETE FROM public.partitioned_hold_items_2026 WHERE "Id" = 1;"""
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            "TRUNCATE public.partitioned_hold_items;"
+        );
+        await AssertSqlBlockedWithCh001Async(
+            database.AdminConnectionString,
+            "TRUNCATE public.partitioned_hold_items_2026;"
+        );
+
+        // Unheld row in the same leaf partition deletes cleanly.
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            """DELETE FROM public.partitioned_hold_items WHERE "Id" = 2;"""
+        );
     }
 
     [Fact]
@@ -943,6 +1348,21 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         throw new TimeoutException("Timed out waiting for PlaceAsync to block on the row lock.");
     }
 
+    private static async Task ExecuteSqlAsync(string connectionString, string sql)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task AssertSqlBlockedWithCh001Async(string connectionString, string sql)
+    {
+        var act = () => ExecuteSqlAsync(connectionString, sql);
+        var ex = (await act.Should().ThrowAsync<PostgresException>()).Which;
+        ex.SqlState.Should().Be(HoldGuard.SqlState);
+    }
+
     private static async Task<bool> HoldExistsAsync(string connectionString, Guid holdId)
     {
         await using var conn = new NpgsqlConnection(connectionString);
@@ -1092,17 +1512,35 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         }
     }
 
-    private abstract class TphBaseHoldItem
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000005")]
+    [Retain("tph-base-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private class TphBaseHoldItem
     {
         public int Id { get; set; }
 
         public DateTimeOffset CreatedAt { get; set; }
     }
 
-    [RetentionEntityId("b3000000-0000-0000-0000-000000000005")]
-    [Retain("tph-holds", "CreatedAt")]
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000007")]
+    [Retain("tph-child-holds", "CreatedAt")]
     [RetentionTenantless]
     private sealed class TphChildHoldItem : TphBaseHoldItem;
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000008")]
+    [Retain("tph-empty-base-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private abstract class TphEmptyBaseHoldItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000009")]
+    [Retain("tph-empty-child-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private sealed class TphEmptyChildHoldItem : TphEmptyBaseHoldItem;
 
     private sealed class TphHoldsTestDbContext(DbContextOptions<TphHoldsTestDbContext> options)
         : DbContext(options)
@@ -1115,6 +1553,128 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 entity.HasKey(e => e.Id);
             });
             modelBuilder.Entity<TphChildHoldItem>();
+            modelBuilder.Entity<TphEmptyBaseHoldItem>(entity =>
+            {
+                entity.ToTable("tph_empty_hold_items");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TphEmptyChildHoldItem>();
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-00000000000a")]
+    [Retain("tpt-base-holds", "CreatedAt")]
+    private class TptBaseHoldItem
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-00000000000b")]
+    [Retain("tpt-child-holds", "CreatedAt")]
+    private sealed class TptChildHoldItem : TptBaseHoldItem
+    {
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    private sealed class TptHoldsTestDbContext(DbContextOptions<TptHoldsTestDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptBaseHoldItem>(entity =>
+            {
+                entity.UseTptMappingStrategy();
+                entity.ToTable("tpt_base_hold_items");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TptChildHoldItem>(entity =>
+            {
+                entity.ToTable("tpt_child_hold_items");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-00000000000c")]
+    [Retain("tpc-base-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private abstract class TpcBaseHoldItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TpcAlphaHoldItem : TpcBaseHoldItem;
+
+    private sealed class TpcBetaHoldItem : TpcBaseHoldItem;
+
+    private sealed class TpcHoldsTestDbContext(DbContextOptions<TpcHoldsTestDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TpcBaseHoldItem>(entity =>
+            {
+                entity.UseTpcMappingStrategy();
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TpcAlphaHoldItem>(entity =>
+            {
+                entity.ToTable("tpc_alpha_hold_items");
+            });
+            modelBuilder.Entity<TpcBetaHoldItem>(entity =>
+            {
+                entity.ToTable("tpc_beta_hold_items");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-00000000000d")]
+    [Retain("split-main-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private sealed class SplitMainHoldItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+
+        public SplitDetailHoldItem Detail { get; set; } = null!;
+    }
+
+    private sealed class SplitDetailHoldItem
+    {
+        public int Id { get; set; }
+
+        public string Notes { get; set; } = string.Empty;
+    }
+
+    private sealed class TableSplittingHoldsTestDbContext(
+        DbContextOptions<TableSplittingHoldsTestDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<SplitMainHoldItem>(entity =>
+            {
+                entity.ToTable("split_hold_items");
+                entity.HasKey(e => e.Id);
+                entity
+                    .HasOne(e => e.Detail)
+                    .WithOne()
+                    .HasForeignKey<SplitDetailHoldItem>(d => d.Id);
+            });
+            modelBuilder.Entity<SplitDetailHoldItem>(entity =>
+            {
+                entity.ToTable("split_hold_items");
+                entity.HasKey(e => e.Id);
+            });
             modelBuilder.ConfigureCohortTables();
         }
     }

@@ -606,7 +606,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Partitioned_Table()
     {
         await using var scenario = await CreateScenarioAsync<PartitionedContext>(
@@ -662,7 +661,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Table_Splitting()
     {
         await using var scenario = await CreateScenarioAsync<TableSplitContext>(
@@ -720,7 +718,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tpc_Abstract_Base()
     {
         await using var scenario = await CreateScenarioAsync<TpcBaseContext>(
@@ -786,7 +783,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tpc_Concrete()
     {
         await using var scenario = await CreateScenarioAsync<TpcConcreteContext>(
@@ -844,7 +840,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tph_Base()
     {
         await using var scenario = await CreateScenarioAsync<TphBaseContext>(
@@ -905,7 +900,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tph_Subtype()
     {
         await using var scenario = await CreateScenarioAsync<TphSubtypeContext>(
@@ -966,7 +960,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tph_Both()
     {
         const string vehicleEntityId = "30000000-0000-0000-0000-000000000014";
@@ -1082,7 +1075,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tpt_Base()
     {
         await using var scenario = await CreateScenarioAsync<TptBaseContext>(
@@ -1133,7 +1125,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tpt_Both()
     {
         const string personEntityId = "30000000-0000-0000-0000-000000000017";
@@ -1248,7 +1239,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Tpt_Subtype()
     {
         await using var scenario = await CreateScenarioAsync<TptSubtypeContext>(

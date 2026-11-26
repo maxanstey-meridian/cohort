@@ -1,0 +1,742 @@
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Registry.Infrastructure;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Registry;
+
+public sealed class EfRetentionRegistryMetadataTests
+{
+    private const string DummyConnectionString =
+        "Host=127.0.0.1;Port=1;Database=cohort_metadata_unit;Username=u;Password=p";
+
+    [Fact]
+    public void Tph_base_only_sets_matches_all_rows_and_collects_concrete_discriminators()
+    {
+        using var context = CreateContext<TphBaseOnlyContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TphBaseOnlyRoot));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tph);
+        meta.TptHierarchy.Should().BeNull();
+        meta.PhysicalTables.Should().ContainSingle();
+        meta.PhysicalTables[0].Schema.Should().Be("public");
+        meta.PhysicalTables[0].TableName.Should().Be("tph_base_only");
+        meta.PhysicalTables[0].PrimaryKeyColumns.Select(c => c.ColumnName).Should().Equal("Id");
+        meta.PhysicalTables[0].AnchorColumn!.ColumnName.Should().Be("CreatedAt");
+
+        meta.TphFilter.Should().NotBeNull();
+        meta.TphFilter!.DiscriminatorColumn.ColumnName.Should().Be("kind");
+        meta.TphFilter.MatchesAllRows.Should().BeTrue();
+        meta.TphFilter.IncludedDiscriminatorValues.Should()
+            .BeEquivalentTo(["root", "child_a", "child_b"]);
+    }
+
+    [Fact]
+    public void Tph_subtype_only_filters_to_subtype_and_unannotated_descendants()
+    {
+        using var context = CreateContext<TphSubtypeOnlyContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TphSubOnlyChild));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tph);
+        meta.PhysicalTables.Should().ContainSingle();
+        meta.PhysicalTables[0].TableName.Should().Be("tph_sub_only");
+
+        meta.TphFilter.Should().NotBeNull();
+        meta.TphFilter!.DiscriminatorColumn.ColumnName.Should().Be("Discriminator");
+        meta.TphFilter.MatchesAllRows.Should().BeFalse();
+        meta.TphFilter.IncludedDiscriminatorValues.Should().BeEquivalentTo([2, 3]);
+    }
+
+    [Fact]
+    public void Tph_dual_marked_isolates_nearest_retain_owner_and_handles_abstract_base_with_zero_owned_subtypes()
+    {
+        using var context = CreateContext<TphDualContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var baseMeta = registry.Entities.Single(e => e.EntityType == typeof(TphDualBase));
+        baseMeta.TphFilter.Should().NotBeNull();
+        baseMeta.TphFilter!.MatchesAllRows.Should().BeFalse();
+        baseMeta.TphFilter.IncludedDiscriminatorValues.Should().Equal("base", "unmarked_leaf");
+
+        var markedMeta = registry.Entities.Single(e => e.EntityType == typeof(TphDualMarkedMid));
+        markedMeta.TphFilter.Should().NotBeNull();
+        markedMeta.TphFilter!.MatchesAllRows.Should().BeFalse();
+        markedMeta
+            .TphFilter.IncludedDiscriminatorValues.Should()
+            .Equal("marked_mid", "deep_under_marked");
+
+        using var allMarkedContext = CreateContext<TphAbstractAllMarkedContext>();
+        var allMarkedRegistry = EfRetentionRegistry.Build(
+            allMarkedContext.Model,
+            SingleTenantOptions()
+        );
+        var abstractBase = allMarkedRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TphAbstractAllMarkedBase)
+        );
+        abstractBase.TphFilter.Should().NotBeNull();
+        abstractBase.TphFilter!.MatchesAllRows.Should().BeFalse();
+        abstractBase.TphFilter.IncludedDiscriminatorValues.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Tph_with_has_no_discriminator_leaves_tph_filter_null()
+    {
+        using var context = CreateContext<TphNoDiscriminatorContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TphNoDiscChild));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tph);
+        meta.PhysicalTables.Should().ContainSingle();
+        meta.PhysicalTables[0].TableName.Should().Be("tph_no_disc");
+        meta.TphFilter.Should().BeNull();
+    }
+
+    [Fact]
+    public void Tpt_base_collects_leaf_to_root_descendants_links_and_physical_tables()
+    {
+        using var context = CreateContext<TptBaseHierarchyContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TptDocBase));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tpt);
+        meta.TphFilter.Should().BeNull();
+        meta.TptHierarchy.Should().NotBeNull();
+
+        var hierarchy = meta.TptHierarchy!;
+        hierarchy.AncestorTables.Should().BeEmpty();
+        hierarchy.AnchorTableIndex.Should().Be(-1);
+        hierarchy.TenantTableIndex.Should().BeNull();
+        hierarchy.ExcludedSubtypeTables.Should().BeEmpty();
+
+        // Leaf-to-root: depth 2 before depth 1, then ordinal (Schema, TableName)
+        hierarchy
+            .OwnedDescendantTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_doc_credit_notes", "TptDocMemo", "tpt_doc_invoices");
+
+        hierarchy
+            .InheritanceLinks.Should()
+            .BeEquivalentTo(
+                [
+                    new TptInheritanceLink(
+                        "public",
+                        "TptDocMemo",
+                        ["Id"],
+                        "public",
+                        "tpt_doc_base",
+                        ["Id"]
+                    ),
+                    new TptInheritanceLink(
+                        "public",
+                        "tpt_doc_credit_notes",
+                        ["Id"],
+                        "public",
+                        "tpt_doc_invoices",
+                        ["Id"]
+                    ),
+                    new TptInheritanceLink(
+                        "public",
+                        "tpt_doc_invoices",
+                        ["Id"],
+                        "public",
+                        "tpt_doc_base",
+                        ["Id"]
+                    ),
+                ],
+                o => o.WithStrictOrdering()
+            );
+
+        meta.PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("TptDocMemo", "tpt_doc_base", "tpt_doc_credit_notes", "tpt_doc_invoices");
+    }
+
+    [Fact]
+    public void Tpt_subtype_resolves_anchor_and_tenant_columns_on_ancestor_tables()
+    {
+        using var context = CreateContext<TptSubtypeAncestorContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, MultiTenantOptions("TenantId"));
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TptOakTree));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tpt);
+        meta.AnchorColumn.ColumnName.Should().Be("planted_at");
+        meta.TenantColumn.Should().NotBeNull();
+        meta.TenantColumn!.ColumnName.Should().Be("org_tenant_id");
+
+        var hierarchy = meta.TptHierarchy!;
+        // Child-to-root order: TptTreeBase (index 0) -> TptPlantBase (index 1)
+        hierarchy
+            .AncestorTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_trees", "tpt_plants");
+        hierarchy.AnchorTableIndex.Should().Be(1);
+        hierarchy.TenantTableIndex.Should().Be(0);
+
+        hierarchy.AncestorTables[0].AnchorColumn.Should().BeNull();
+        hierarchy.AncestorTables[0].TenantColumn!.ColumnName.Should().Be("org_tenant_id");
+        hierarchy.AncestorTables[1].AnchorColumn!.ColumnName.Should().Be("planted_at");
+        hierarchy.AncestorTables[1].TenantColumn.Should().BeNull();
+
+        hierarchy.OwnedDescendantTables.Should().BeEmpty();
+        hierarchy.ExcludedSubtypeTables.Should().BeEmpty();
+
+        // Full hierarchy inheritance links include sibling default-named TptMoss too.
+        hierarchy
+            .InheritanceLinks.Select(l => (l.ChildTable, l.ParentTable))
+            .Should()
+            .Equal(
+                ("TptMoss", "tpt_plants"),
+                ("tpt_oak_trees", "tpt_trees"),
+                ("tpt_trees", "tpt_plants")
+            );
+
+        meta.PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_oak_trees", "tpt_plants", "tpt_trees");
+    }
+
+    [Fact]
+    public void Tpt_dual_marked_separates_owned_descendants_and_nearest_excluded_subtypes()
+    {
+        using var context = CreateContext<TptDualContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var baseMeta = registry.Entities.Single(e => e.EntityType == typeof(TptPersonBase));
+        var baseHierarchy = baseMeta.TptHierarchy!;
+        // TptCustomer (default table name) is owned by base; TptEmployee is excluded;
+        // TptExecutive (marked child of TptEmployee) is not duplicated into base's
+        // ExcludedSubtypeTables.
+        baseHierarchy
+            .OwnedDescendantTables.Select(t => t.TableName)
+            .Should()
+            .Equal("TptCustomer");
+        baseHierarchy
+            .ExcludedSubtypeTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_employees");
+        baseMeta
+            .PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("TptCustomer", "tpt_people");
+
+        var empMeta = registry.Entities.Single(e => e.EntityType == typeof(TptEmployee));
+        var empHierarchy = empMeta.TptHierarchy!;
+        empHierarchy.AncestorTables.Select(t => t.TableName).Should().Equal("tpt_people");
+        empHierarchy.OwnedDescendantTables.Should().BeEmpty();
+        empHierarchy
+            .ExcludedSubtypeTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_executives");
+        empMeta
+            .PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_employees", "tpt_people");
+
+        var execMeta = registry.Entities.Single(e => e.EntityType == typeof(TptExecutive));
+        var execHierarchy = execMeta.TptHierarchy!;
+        execHierarchy
+            .AncestorTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_employees", "tpt_people");
+        execHierarchy.OwnedDescendantTables.Should().BeEmpty();
+        execHierarchy.ExcludedSubtypeTables.Should().BeEmpty();
+        execMeta
+            .PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpt_employees", "tpt_executives", "tpt_people");
+    }
+
+    [Fact]
+    public void Tpc_discovers_concrete_tables_for_abstract_base_concrete_base_leaf_and_dual_marked()
+    {
+        using var abstractCtx = CreateContext<TpcAbstractBaseContext>();
+        var abstractRegistry = EfRetentionRegistry.Build(
+            abstractCtx.Model,
+            MultiTenantOptions("TenantId")
+        );
+
+        var abstractMeta = abstractRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TpcAbstractEvent)
+        );
+        abstractMeta.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        abstractMeta.TableName.Should().BeNull();
+        abstractMeta.Schema.Should().BeNull();
+        abstractMeta.TphFilter.Should().BeNull();
+        abstractMeta.TptHierarchy.Should().BeNull();
+        abstractMeta
+            .PhysicalTables.Select(t =>
+                (t.Schema, t.TableName, t.AnchorColumn!.ColumnName, t.TenantColumn!.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("public", "tpc_audit_events", "occurred_at", "tenant_key"),
+                ("public", "tpc_login_events", "OccurredAt", "TenantId")
+            );
+
+        using var concreteAndDualCtx = CreateContext<TpcConcreteAndDualContext>();
+        var concreteRegistry = EfRetentionRegistry.Build(
+            concreteAndDualCtx.Model,
+            SingleTenantOptions()
+        );
+
+        var baseMeta = concreteRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TpcConcreteBase)
+        );
+        // Owns itself + unannotated derived concrete subtype, excludes dual-marked leaf.
+        baseMeta
+            .PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("tpc_concrete_base", "tpc_unmarked_derived");
+
+        var leafMeta = concreteRegistry.Entities.Single(e => e.EntityType == typeof(TpcMarkedLeaf));
+        leafMeta.PhysicalTables.Select(t => t.TableName).Should().Equal("tpc_marked_leaf");
+
+        using var leafOnlyCtx = CreateContext<TpcLeafOnlyContext>();
+        var leafOnlyRegistry = EfRetentionRegistry.Build(leafOnlyCtx.Model, SingleTenantOptions());
+        var singleLeaf = leafOnlyRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TpcSingleLeaf)
+        );
+        singleLeaf.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        singleLeaf.PhysicalTables.Select(t => t.TableName).Should().Equal("tpc_single_leaf");
+    }
+
+    [Fact]
+    public void Table_splitting_populates_single_physical_table_with_no_inheritance_metadata()
+    {
+        using var context = CreateContext<TableSplittingContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(SplitOrder));
+        meta.MappingKind.Should().Be(EntityMappingKind.TableSplitting);
+        meta.TphFilter.Should().BeNull();
+        meta.TptHierarchy.Should().BeNull();
+        meta.PhysicalTables.Should().ContainSingle();
+        meta.PhysicalTables[0].Schema.Should().Be("public");
+        meta.PhysicalTables[0].TableName.Should().Be("split_orders");
+        meta.PhysicalTables[0].PrimaryKeyColumns.Select(c => c.ColumnName).Should().Equal("Id");
+        meta.PhysicalTables[0].AnchorColumn!.ColumnName.Should().Be("OrderedAt");
+        meta.PhysicalTables[0].TenantColumn.Should().BeNull();
+    }
+
+    private static TContext CreateContext<TContext>()
+        where TContext : DbContext
+    {
+        var options = new DbContextOptionsBuilder<TContext>()
+            .UseNpgsql(DummyConnectionString)
+            .Options;
+        return (TContext)Activator.CreateInstance(typeof(TContext), options)!;
+    }
+
+    private static CohortOptions SingleTenantOptions() =>
+        new CohortOptionsBuilder().SingleTenant().Build();
+
+    private static CohortOptions MultiTenantOptions(string tenantProperty) =>
+        new CohortOptionsBuilder().MultiTenant(tenantProperty).Build();
+
+    // --- TPH base-only ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000001")]
+    [Retain("tph-base", nameof(CreatedAt))]
+    private class TphBaseOnlyRoot
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TphBaseOnlyChildA : TphBaseOnlyRoot;
+
+    private sealed class TphBaseOnlyChildB : TphBaseOnlyRoot;
+
+    private sealed class TphBaseOnlyContext(DbContextOptions<TphBaseOnlyContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphBaseOnlyRoot>(e =>
+            {
+                e.ToTable("tph_base_only");
+                e.HasDiscriminator<string>("kind")
+                    .HasValue<TphBaseOnlyRoot>("root")
+                    .HasValue<TphBaseOnlyChildA>("child_a")
+                    .HasValue<TphBaseOnlyChildB>("child_b");
+            });
+        }
+    }
+
+    // --- TPH subtype-only (int discriminator) ---
+    private class TphSubOnlyRoot
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000002")]
+    [Retain("tph-sub", nameof(CreatedAt))]
+    private class TphSubOnlyChild : TphSubOnlyRoot;
+
+    private sealed class TphSubOnlyGrandchild : TphSubOnlyChild;
+
+    private sealed class TphSubtypeOnlyContext(DbContextOptions<TphSubtypeOnlyContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphSubOnlyRoot>(e =>
+            {
+                e.ToTable("tph_sub_only");
+                e.HasDiscriminator<int>("Discriminator")
+                    .HasValue<TphSubOnlyRoot>(1)
+                    .HasValue<TphSubOnlyChild>(2)
+                    .HasValue<TphSubOnlyGrandchild>(3);
+            });
+        }
+    }
+
+    // --- TPH dual-marked ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000003")]
+    [Retain("tph-dual-base", nameof(CreatedAt))]
+    private class TphDualBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TphDualUnmarkedLeaf : TphDualBase;
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000004")]
+    [Retain("tph-dual-mid", nameof(CreatedAt))]
+    private class TphDualMarkedMid : TphDualBase;
+
+    private sealed class TphDualDeepUnderMarked : TphDualMarkedMid;
+
+    private sealed class TphDualContext(DbContextOptions<TphDualContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphDualBase>(e =>
+            {
+                e.ToTable("tph_dual");
+                e.HasDiscriminator<string>("disc")
+                    .HasValue<TphDualBase>("base")
+                    .HasValue<TphDualUnmarkedLeaf>("unmarked_leaf")
+                    .HasValue<TphDualMarkedMid>("marked_mid")
+                    .HasValue<TphDualDeepUnderMarked>("deep_under_marked");
+            });
+        }
+    }
+
+    // --- TPH abstract base where every concrete subtype declares its own [Retain] ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000005")]
+    [Retain("tph-abs-base", nameof(CreatedAt))]
+    private abstract class TphAbstractAllMarkedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000006")]
+    [Retain("tph-abs-child", nameof(CreatedAt))]
+    private sealed class TphAbstractAllMarkedChild : TphAbstractAllMarkedBase;
+
+    private sealed class TphAbstractAllMarkedContext(
+        DbContextOptions<TphAbstractAllMarkedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphAbstractAllMarkedBase>(e =>
+            {
+                e.ToTable("tph_abs_all_marked");
+                e.HasDiscriminator<string>("disc").HasValue<TphAbstractAllMarkedChild>("child");
+            });
+        }
+    }
+
+    // --- TPH with HasNoDiscriminator() (unmapped abstract base + single concrete subtype) ---
+    private abstract class TphNoDiscBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000007")]
+    [Retain("tph-no-disc", nameof(CreatedAt))]
+    private sealed class TphNoDiscChild : TphNoDiscBase;
+
+    private sealed class TphNoDiscriminatorContext(
+        DbContextOptions<TphNoDiscriminatorContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphNoDiscChild>(e => e.ToTable("tph_no_disc"));
+            modelBuilder.Entity<TphNoDiscBase>(e =>
+            {
+                e.ToTable((string?)null);
+                e.HasNoDiscriminator();
+            });
+        }
+    }
+
+    // --- TPT base hierarchy (3-level + default-named subtype) ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000008")]
+    [Retain("tpt-doc", nameof(CreatedAt))]
+    private abstract class TptDocBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private class TptDocInvoice : TptDocBase
+    {
+        public string Number { get; set; } = string.Empty;
+    }
+
+    private sealed class TptDocCreditNote : TptDocInvoice
+    {
+        public string Reason { get; set; } = string.Empty;
+    }
+
+    private sealed class TptDocMemo : TptDocBase
+    {
+        public string Body { get; set; } = string.Empty;
+    }
+
+    private sealed class TptBaseHierarchyContext(DbContextOptions<TptBaseHierarchyContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TptDocBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("tpt_doc_base");
+            });
+            modelBuilder.Entity<TptDocInvoice>(e => e.ToTable("tpt_doc_invoices"));
+            modelBuilder.Entity<TptDocCreditNote>(e => e.ToTable("tpt_doc_credit_notes"));
+            modelBuilder.Entity<TptDocMemo>();
+        }
+    }
+
+    // --- TPT subtype with anchor & tenant on different ancestors ---
+    private abstract class TptPlantBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset PlantedAt { get; set; }
+    }
+
+    private abstract class TptTreeBase : TptPlantBase
+    {
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000009")]
+    [Retain("tpt-oak", nameof(PlantedAt))]
+    private sealed class TptOakTree : TptTreeBase
+    {
+        public int Rings { get; set; }
+    }
+
+    private sealed class TptMoss : TptPlantBase
+    {
+        public string Cushion { get; set; } = string.Empty;
+    }
+
+    private sealed class TptSubtypeAncestorContext(
+        DbContextOptions<TptSubtypeAncestorContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TptPlantBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("tpt_plants");
+                e.Property(x => x.PlantedAt).HasColumnName("planted_at");
+            });
+            modelBuilder.Entity<TptTreeBase>(e =>
+            {
+                e.ToTable("tpt_trees");
+                e.Property(x => x.TenantId).HasColumnName("org_tenant_id");
+            });
+            modelBuilder.Entity<TptOakTree>(e => e.ToTable("tpt_oak_trees"));
+            modelBuilder.Entity<TptMoss>();
+        }
+    }
+
+    // --- TPT dual-marked (3-level) ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000010")]
+    [Retain("tpt-person", nameof(CreatedAt))]
+    private abstract class TptPersonBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TptCustomer : TptPersonBase
+    {
+        public string Account { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000011")]
+    [Retain("tpt-emp", nameof(CreatedAt))]
+    private class TptEmployee : TptPersonBase
+    {
+        public string Badge { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000012")]
+    [Retain("tpt-exec", nameof(CreatedAt))]
+    private sealed class TptExecutive : TptEmployee
+    {
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class TptDualContext(DbContextOptions<TptDualContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TptPersonBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("tpt_people");
+            });
+            modelBuilder.Entity<TptCustomer>();
+            modelBuilder.Entity<TptEmployee>(e => e.ToTable("tpt_employees"));
+            modelBuilder.Entity<TptExecutive>(e => e.ToTable("tpt_executives"));
+        }
+    }
+
+    // --- TPC abstract base ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000013")]
+    [Retain("tpc-event", nameof(OccurredAt))]
+    private abstract class TpcAbstractEvent
+    {
+        public int Id { get; set; }
+        public DateTimeOffset OccurredAt { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcLoginEvent : TpcAbstractEvent;
+
+    private sealed class TpcAuditEvent : TpcAbstractEvent;
+
+    private sealed class TpcAbstractBaseContext(DbContextOptions<TpcAbstractBaseContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TpcAbstractEvent>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<TpcLoginEvent>(e => e.ToTable("tpc_login_events"));
+            modelBuilder.Entity<TpcAuditEvent>(e =>
+            {
+                e.ToTable("tpc_audit_events", tb =>
+                {
+                    tb.Property(x => x.OccurredAt).HasColumnName("occurred_at");
+                    tb.Property(x => x.TenantId).HasColumnName("tenant_key");
+                });
+            });
+        }
+    }
+
+    // --- TPC concrete base + unannotated derived + dual-marked leaf ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000014")]
+    [Retain("tpc-base", nameof(CreatedAt))]
+    private class TpcConcreteBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TpcUnmarkedDerived : TpcConcreteBase;
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000015")]
+    [Retain("tpc-leaf", nameof(CreatedAt))]
+    private sealed class TpcMarkedLeaf : TpcConcreteBase;
+
+    private sealed class TpcConcreteAndDualContext(
+        DbContextOptions<TpcConcreteAndDualContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TpcConcreteBase>(e =>
+            {
+                e.UseTpcMappingStrategy();
+                e.ToTable("tpc_concrete_base");
+            });
+            modelBuilder.Entity<TpcUnmarkedDerived>(e => e.ToTable("tpc_unmarked_derived"));
+            modelBuilder.Entity<TpcMarkedLeaf>(e => e.ToTable("tpc_marked_leaf"));
+        }
+    }
+
+    // --- TPC single concrete leaf ---
+    private abstract class TpcUnmarkedAbstractBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000016")]
+    [Retain("tpc-single-leaf", nameof(CreatedAt))]
+    private sealed class TpcSingleLeaf : TpcUnmarkedAbstractBase;
+
+    private sealed class TpcLeafOnlyContext(DbContextOptions<TpcLeafOnlyContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TpcUnmarkedAbstractBase>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<TpcSingleLeaf>(e => e.ToTable("tpc_single_leaf"));
+        }
+    }
+
+    // --- Table splitting ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000017")]
+    [Retain("split-order", nameof(OrderedAt))]
+    private sealed class SplitOrder
+    {
+        public int Id { get; set; }
+        public DateTimeOffset OrderedAt { get; set; }
+        public SplitOrderDetail? Detail { get; set; }
+    }
+
+    private sealed class SplitOrderDetail
+    {
+        public int Id { get; set; }
+        public string Notes { get; set; } = string.Empty;
+    }
+
+    private sealed class TableSplittingContext(DbContextOptions<TableSplittingContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<SplitOrder>(e =>
+            {
+                e.ToTable("split_orders");
+                e.HasOne(x => x.Detail).WithOne().HasForeignKey<SplitOrderDetail>(x => x.Id);
+            });
+            modelBuilder.Entity<SplitOrderDetail>(e => e.ToTable("split_orders"));
+        }
+    }
+}

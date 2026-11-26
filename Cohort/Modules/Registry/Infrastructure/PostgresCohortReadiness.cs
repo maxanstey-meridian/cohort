@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
+using NpgsqlTypes;
 using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLease;
 
 namespace Cohort.Modules.Registry.Infrastructure;
@@ -158,7 +159,7 @@ internal sealed class PostgresCohortReadiness(
             )
             .ConfigureAwait(false);
 
-        var entitiesNeedingTriggers = await FindEntitiesNeedingTriggersAsync(
+        var checkResult = await FindTargetsNeedingTriggersAsync(
                 npgsqlConnection,
                 existingTransaction,
                 registry.Entities,
@@ -166,9 +167,11 @@ internal sealed class PostgresCohortReadiness(
             )
             .ConfigureAwait(false);
 
-        if (needsFunctions || entitiesNeedingTriggers.Count > 0)
+        var hasPartitionedTables = checkResult.HasPartitionedTables;
+
+        if (needsFunctions || checkResult.TargetsNeedingTriggers.Count > 0)
         {
-            await InstallMissingHoldGuardsAsync(
+            hasPartitionedTables |= await InstallMissingHoldGuardsAsync(
                     dbContext,
                     lease,
                     registry.CohortSchema,
@@ -179,8 +182,9 @@ internal sealed class PostgresCohortReadiness(
         }
 
         // Skip caching when readiness ran inside an active caller transaction so a subsequent
-        // caller rollback cannot leave stale readiness cached in this DI scope.
-        return !hasCallerTransaction;
+        // caller rollback cannot leave stale readiness cached, or when any retained table is
+        // declaratively partitioned so newly attached partitions are auto-guarded on later calls.
+        return !hasCallerTransaction && !hasPartitionedTables;
     }
 
     private static async Task VerifyCohortTablesAsync(
@@ -291,46 +295,48 @@ internal sealed class PostgresCohortReadiness(
         return foundFunctions.Count < _requiredFunctionNames.Length;
     }
 
-    private static async Task<List<RetainedEntityMetadata>> FindEntitiesNeedingTriggersAsync(
+    private static async Task<(
+        List<TriggerTarget> TargetsNeedingTriggers,
+        bool HasPartitionedTables
+    )> FindTargetsNeedingTriggersAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         IReadOnlyList<RetainedEntityMetadata> entities,
         CancellationToken cancellationToken
     )
     {
-        var plainEntities = entities
-            .Where(e =>
-                e.MappingKind == EntityMappingKind.Plain
-                && e.TableName is not null
-                && e.Schema is not null
-            )
-            .ToList();
-
-        if (plainEntities.Count == 0)
+        var targets = new List<TriggerTarget>();
+        foreach (var entity in entities)
         {
-            return [];
+            foreach (var physicalTable in entity.PhysicalTables)
+            {
+                targets.Add(
+                    new TriggerTarget(
+                        physicalTable.Schema,
+                        physicalTable.TableName,
+                        entity.EntityId,
+                        entity.EntityType
+                    )
+                );
+            }
         }
 
-        var schemas = plainEntities
-            .Select(e => e.Schema!)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        var tables = plainEntities
-            .Select(e => e.TableName!)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        if (targets.Count == 0)
+        {
+            return ([], false);
+        }
 
-        var tableInfo = new Dictionary<(string Schema, string Table), TableTriggerState>();
+        var schemas = targets.Select(t => t.Schema).Distinct(StringComparer.Ordinal).ToArray();
+        var tables = targets.Select(t => t.TableName).Distinct(StringComparer.Ordinal).ToArray();
+
+        var tableInfo = new Dictionary<(string Schema, string Table), TableIdentity>();
 
         await using (
             var cmd = new NpgsqlCommand(
                 """
-                SELECT n.nspname, c.relname, c.relkind::text, t.tgname, t.tgenabled::text
+                SELECT c.oid, n.nspname, c.relname, c.relkind::text
                 FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                LEFT JOIN pg_catalog.pg_trigger t
-                    ON t.tgrelid = c.oid
-                   AND NOT t.tgisinternal
                 WHERE n.nspname = ANY(@schemas)
                   AND c.relname = ANY(@tables);
                 """,
@@ -346,59 +352,36 @@ internal sealed class PostgresCohortReadiness(
                 .ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                var key = (reader.GetString(0), reader.GetString(1));
-                var relkind = reader.GetString(2);
-                if (!tableInfo.TryGetValue(key, out var state))
-                {
-                    state = new TableTriggerState(relkind);
-                    tableInfo[key] = state;
-                }
-
-                if (!reader.IsDBNull(3))
-                {
-                    var triggerName = reader.GetString(3);
-                    var enabledState = reader.IsDBNull(4) ? "O" : reader.GetString(4);
-                    state.Triggers[triggerName] = enabledState;
-                }
+                var oid = reader.GetFieldValue<uint>(0);
+                var key = (reader.GetString(1), reader.GetString(2));
+                var relkind = reader.GetString(3);
+                tableInfo[key] = new TableIdentity(oid, relkind);
             }
         }
 
         var missingTables = new List<string>();
-        var missing = new List<RetainedEntityMetadata>();
-        foreach (var entity in plainEntities)
+        var partitionedParentOids = new HashSet<uint>();
+        var nonPartitionedOids = new HashSet<uint>();
+
+        foreach (var target in targets)
         {
-            var key = (entity.Schema!, entity.TableName!);
-            if (!tableInfo.TryGetValue(key, out var state))
+            var key = (target.Schema, target.TableName);
+            if (!tableInfo.TryGetValue(key, out var identity))
             {
                 missingTables.Add(
-                    $"Retained entity '{entity.EntityType.Name}' table '{entity.Schema}.{entity.TableName}' does not exist in PostgreSQL."
+                    $"Retained entity '{target.EntityType.Name}' table '{target.Schema}.{target.TableName}' does not exist in PostgreSQL."
                 );
                 continue;
             }
 
-            // Skip declaratively partitioned tables so Phase 4 sweep-purge boundaries
-            // are not pre-empted by PG 0A000 transition-table restrictions.
-            if (string.Equals(state.RelKind, "p", StringComparison.Ordinal))
+            if (string.Equals(identity.RelKind, "p", StringComparison.Ordinal))
             {
-                continue;
+                partitionedParentOids.Add(identity.Oid);
             }
-
-            var deleteTriggerName = CohortHoldGuardSql.DeleteTriggerName(entity.EntityId);
-            var truncateTriggerName = CohortHoldGuardSql.TruncateTriggerName(entity.EntityId);
-
-            var hasActiveDelete =
-                state.Triggers.TryGetValue(deleteTriggerName, out var deleteEnabled)
-                && !string.Equals(deleteEnabled, "D", StringComparison.Ordinal);
-            var hasActiveTruncate =
-                state.Triggers.TryGetValue(truncateTriggerName, out var truncateEnabled)
-                && !string.Equals(truncateEnabled, "D", StringComparison.Ordinal);
-
-            if (hasActiveDelete && hasActiveTruncate)
+            else
             {
-                continue;
+                nonPartitionedOids.Add(identity.Oid);
             }
-
-            missing.Add(entity);
         }
 
         if (missingTables.Count > 0)
@@ -406,10 +389,191 @@ internal sealed class PostgresCohortReadiness(
             throw new CohortReadinessException(missingTables);
         }
 
-        return missing;
+        var descendantsByParent = new Dictionary<uint, List<PartitionDescendant>>();
+        if (partitionedParentOids.Count > 0)
+        {
+            var parentOidArray = partitionedParentOids.ToArray();
+            await using var descendantCmd = new NpgsqlCommand(
+                """
+                WITH RECURSIVE partition_tree AS (
+                    SELECT i.inhparent AS root_oid, c.oid AS child_oid, c.relkind::text AS relkind
+                    FROM pg_catalog.pg_inherits i
+                    JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+                    WHERE i.inhparent = ANY(@parentOids)
+                    UNION ALL
+                    SELECT pt.root_oid, c.oid AS child_oid, c.relkind::text AS relkind
+                    FROM partition_tree pt
+                    JOIN pg_catalog.pg_inherits i ON i.inhparent = pt.child_oid
+                    JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+                    WHERE pt.relkind = 'p'
+                )
+                SELECT DISTINCT pt.root_oid, pt.child_oid, pt.relkind
+                FROM partition_tree pt
+                WHERE pt.relkind IN ('p', 'r');
+                """,
+                connection,
+                transaction
+            );
+            descendantCmd.Parameters.Add(
+                new NpgsqlParameter("parentOids", NpgsqlDbType.Array | NpgsqlDbType.Oid)
+                {
+                    Value = parentOidArray,
+                }
+            );
+
+            await using var reader = await descendantCmd
+                .ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var rootOid = reader.GetFieldValue<uint>(0);
+                var childOid = reader.GetFieldValue<uint>(1);
+                var childRelKind = reader.GetString(2);
+                if (!descendantsByParent.TryGetValue(rootOid, out var descendants))
+                {
+                    descendants = [];
+                    descendantsByParent[rootOid] = descendants;
+                }
+
+                descendants.Add(new PartitionDescendant(childOid, childRelKind));
+            }
+        }
+
+        var checkedTableOids = new HashSet<uint>(nonPartitionedOids);
+        foreach (var parentOid in partitionedParentOids)
+        {
+            checkedTableOids.Add(parentOid);
+        }
+
+        foreach (var descendants in descendantsByParent.Values)
+        {
+            foreach (var descendant in descendants)
+            {
+                checkedTableOids.Add(descendant.Oid);
+            }
+        }
+
+        var triggersByOid = new Dictionary<uint, Dictionary<string, string>>();
+        if (checkedTableOids.Count > 0)
+        {
+            await using var triggerCmd = new NpgsqlCommand(
+                """
+                SELECT t.tgrelid, t.tgname, t.tgenabled::text
+                FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid = ANY(@tableOids)
+                  AND NOT t.tgisinternal;
+                """,
+                connection,
+                transaction
+            );
+            triggerCmd.Parameters.Add(
+                new NpgsqlParameter("tableOids", NpgsqlDbType.Array | NpgsqlDbType.Oid)
+                {
+                    Value = checkedTableOids.ToArray(),
+                }
+            );
+
+            await using var reader = await triggerCmd
+                .ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var relOid = reader.GetFieldValue<uint>(0);
+                var triggerName = reader.GetString(1);
+                var enabledState = reader.IsDBNull(2) ? "O" : reader.GetString(2);
+                if (!triggersByOid.TryGetValue(relOid, out var triggers))
+                {
+                    triggers = new Dictionary<string, string>(StringComparer.Ordinal);
+                    triggersByOid[relOid] = triggers;
+                }
+
+                triggers[triggerName] = enabledState;
+            }
+        }
+
+        var missing = new List<TriggerTarget>();
+        foreach (var target in targets)
+        {
+            var identity = tableInfo[(target.Schema, target.TableName)];
+            var deleteTriggerName = CohortHoldGuardSql.DeleteTriggerName(target.EntityId);
+            var truncateTriggerName = CohortHoldGuardSql.TruncateTriggerName(target.EntityId);
+
+            if (string.Equals(identity.RelKind, "p", StringComparison.Ordinal))
+            {
+                var needsInstall = !HasActiveTrigger(
+                    triggersByOid,
+                    identity.Oid,
+                    deleteTriggerName
+                );
+
+                if (
+                    !needsInstall
+                    && descendantsByParent.TryGetValue(identity.Oid, out var descendants)
+                )
+                {
+                    foreach (var descendant in descendants)
+                    {
+                        var hasRequiredGuards = string.Equals(
+                            descendant.RelKind,
+                            "r",
+                            StringComparison.Ordinal
+                        )
+                            ? HasActiveGuards(
+                                triggersByOid,
+                                descendant.Oid,
+                                deleteTriggerName,
+                                truncateTriggerName
+                            )
+                            : HasActiveTrigger(triggersByOid, descendant.Oid, deleteTriggerName);
+
+                        if (!hasRequiredGuards)
+                        {
+                            needsInstall = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (needsInstall)
+                {
+                    missing.Add(target);
+                }
+            }
+            else if (
+                !HasActiveGuards(
+                    triggersByOid,
+                    identity.Oid,
+                    deleteTriggerName,
+                    truncateTriggerName
+                )
+            )
+            {
+                missing.Add(target);
+            }
+        }
+
+        return (missing, partitionedParentOids.Count > 0);
     }
 
-    private async Task InstallMissingHoldGuardsAsync(
+    private static bool HasActiveTrigger(
+        Dictionary<uint, Dictionary<string, string>> triggersByOid,
+        uint tableOid,
+        string triggerName
+    ) =>
+        triggersByOid.TryGetValue(tableOid, out var triggers)
+        && triggers.TryGetValue(triggerName, out var enabled)
+        && !string.Equals(enabled, "D", StringComparison.Ordinal);
+
+    private static bool HasActiveGuards(
+        Dictionary<uint, Dictionary<string, string>> triggersByOid,
+        uint tableOid,
+        string deleteTriggerName,
+        string truncateTriggerName
+    ) =>
+        HasActiveTrigger(triggersByOid, tableOid, deleteTriggerName)
+        && HasActiveTrigger(triggersByOid, tableOid, truncateTriggerName);
+
+    private async Task<bool> InstallMissingHoldGuardsAsync(
         DbContext dbContext,
         CohortConnectionLease lease,
         string cohortSchema,
@@ -445,7 +609,7 @@ internal sealed class PostgresCohortReadiness(
                 )
                 .ConfigureAwait(false);
 
-            var entitiesNeedingTriggers = await FindEntitiesNeedingTriggersAsync(
+            var checkResult = await FindTargetsNeedingTriggersAsync(
                     uow.Connection,
                     uow.Transaction,
                     entities,
@@ -453,7 +617,8 @@ internal sealed class PostgresCohortReadiness(
                 )
                 .ConfigureAwait(false);
 
-            entitiesNeedingTriggers.Sort(
+            var targetsNeedingTriggers = checkResult.TargetsNeedingTriggers;
+            targetsNeedingTriggers.Sort(
                 static (a, b) =>
                 {
                     var cmp = StringComparer.Ordinal.Compare(a.Schema, b.Schema);
@@ -490,13 +655,13 @@ internal sealed class PostgresCohortReadiness(
                     .ConfigureAwait(false);
             }
 
-            foreach (var entity in entitiesNeedingTriggers)
+            foreach (var target in targetsNeedingTriggers)
             {
-                currentTarget = $"{entity.Schema}.{entity.TableName}";
+                currentTarget = $"{target.Schema}.{target.TableName}";
                 var triggerSql = CohortHoldGuardSql.BuildGuardHeldRowsSql(
-                    entity.TableName!,
-                    entity.EntityId,
-                    entity.Schema,
+                    target.TableName,
+                    target.EntityId,
+                    target.Schema,
                     cohortSchema
                 );
                 await ExecuteNonQueryAsync(
@@ -509,6 +674,7 @@ internal sealed class PostgresCohortReadiness(
             }
 
             await uow.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return checkResult.HasPartitionedTables;
         }
         catch (PostgresException ex)
         {
@@ -564,10 +730,14 @@ internal sealed class PostgresCohortReadiness(
         string CohortSchema
     );
 
-    private sealed class TableTriggerState(string relKind)
-    {
-        public string RelKind { get; } = relKind;
+    private readonly record struct TriggerTarget(
+        string Schema,
+        string TableName,
+        Guid EntityId,
+        Type EntityType
+    );
 
-        public Dictionary<string, string> Triggers { get; } = new(StringComparer.Ordinal);
-    }
+    private readonly record struct TableIdentity(uint Oid, string RelKind);
+
+    private readonly record struct PartitionDescendant(uint Oid, string RelKind);
 }

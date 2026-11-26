@@ -34,14 +34,8 @@ internal sealed class RetentionHoldsService(
             return PlaceHoldOutcome.RowNotFound;
         }
 
-        if (entity.MappingKind != EntityMappingKind.Plain)
-        {
-            throw new NotImplementedException("Not implemented: slice 'sweep-purge'");
-        }
-
         if (
-            entity.TableName is null
-            || entity.Schema is null
+            entity.PhysicalTables.Count == 0
             || request.Row.KeyValues.Count != entity.PrimaryKeyColumns.Count
         )
         {

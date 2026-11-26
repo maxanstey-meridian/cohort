@@ -153,12 +153,12 @@ rows:
     question: null
   - id: cap_ef_partitioned_table
     where: docs/capabilities.json#efMappings.partitioned-table
-    status: shortfall
+    status: active
     when: "A retained entity is mapped to a PostgreSQL declaratively partitioned table with due rows in more than one partition, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges exactly the due rows wherever they sit across the partitions and leaves every not-due row in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.partitioned-table"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so partitioned tables are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_plain
@@ -173,92 +173,92 @@ rows:
     question: null
   - id: cap_ef_table_splitting
     where: docs/capabilities.json#efMappings.table-splitting
-    status: shortfall
+    status: active
     when: "Two EF Core entity types share one underlying PostgreSQL table via table splitting, retention is declared on the retained one, rows are seeded inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due rows from the shared table with one physical row delete each and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.table-splitting"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so split-table entities are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tpc_abstract_base
     where: docs/capabilities.json#efMappings.tpc-abstract-base
-    status: shortfall
+    status: active
     when: "A table-per-concrete-type hierarchy with an abstract base type is registered with retention declared on the abstract base, its concrete tables are seeded with rows inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due rows in every concrete table of the hierarchy and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tpc-abstract-base"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so TPC hierarchies are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tpc_concrete
     where: docs/capabilities.json#efMappings.tpc-concrete
-    status: shortfall
+    status: active
     when: "A table-per-concrete-type hierarchy has retention declared on one concrete type only, that concrete type and its siblings are seeded with rows inside and outside retention, a Purge rule is resolved for the declared type's category, and the harness runs the sweep."
     expect: "exit 0; the sweep purges only the declared concrete type's due rows and leaves every sibling type's rows untouched."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tpc-concrete"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so single concrete TPC types are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tph_base
     where: docs/capabilities.json#efMappings.tph-base
-    status: shortfall
+    status: active
     when: "A table-per-hierarchy mapping stores base and subtype rows in one table with a discriminator, retention is declared on the base entity type, rows of more than one subtype are seeded inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due rows of every subtype in the hierarchy from the shared table and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tph-base"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so TPH hierarchies declared on the base are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tph_both
     where: docs/capabilities.json#efMappings.tph-both
-    status: shortfall
+    status: active
     when: "A table-per-hierarchy mapping has retention declared on both the base entity type and a concrete subtype with distinct categories, distinct [RetentionEntityId]s, and different Purge retention periods, rows of both base-only and subtype types are seeded between the two cutoffs and past both, and the harness runs the sweep."
     expect: "exit 0; each row is governed by the nearest [Retain] marking at or above its type: subtype rows follow the subtype's period and are recorded under the subtype's entity id, base-only rows follow the base's period and are recorded under the base's entity id, and no row is double-processed."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tph-both"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so dual base-and-subtype declarations are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tph_subtype
     where: docs/capabilities.json#efMappings.tph-subtype
-    status: shortfall
+    status: active
     when: "A table-per-hierarchy mapping has retention declared on one concrete subtype only, that subtype and its siblings are seeded with rows inside and outside retention, a Purge rule is resolved for the subtype's category, and the harness runs the sweep."
     expect: "exit 0; the sweep purges only the declared subtype's due rows, scoped by discriminator, and leaves sibling rows untouched."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tph-subtype"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so subtype-scoped TPH declarations are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tpt_base
     where: docs/capabilities.json#efMappings.tpt-base
-    status: shortfall
+    status: active
     when: "A table-per-type hierarchy maps the base entity to its own table with subtypes in joined tables, retention is declared on the base, rows are seeded inside and outside retention across the hierarchy, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due rows across the whole hierarchy, removing subtype rows from both the base table and their joined tables, and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tpt-base"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so TPT hierarchies declared on the base are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tpt_both
     where: docs/capabilities.json#efMappings.tpt-both
-    status: shortfall
+    status: active
     when: "A table-per-type hierarchy has retention declared on both the base and a derived subtype with distinct categories, distinct [RetentionEntityId]s, and different Purge retention periods, rows of both base-only and subtype types are seeded between the two cutoffs and past both, and the harness runs the sweep."
     expect: "exit 0; each row is governed by the nearest [Retain] marking at or above its type: subtype rows follow the subtype's period (deleted from both base and subtype tables and recorded under the subtype's entity id), base-only rows follow the base's period (recorded under the base's entity id), and no row is double-processed."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tpt-both"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so dual base-and-subtype TPT declarations are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_tpt_subtype
     where: docs/capabilities.json#efMappings.tpt-subtype
-    status: shortfall
+    status: active
     when: "A table-per-type hierarchy has retention declared on one derived subtype table only, that subtype and its siblings are seeded with rows inside and outside retention, a Purge rule is resolved for the subtype's category, and the harness runs the sweep."
     expect: "exit 0; the sweep purges only the declared subtype's due rows, deleting those rows from both the base table and the subtype table, and leaves every other type's rows untouched."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.tpt-subtype"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so subtype-declared TPT hierarchies are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_value_converter

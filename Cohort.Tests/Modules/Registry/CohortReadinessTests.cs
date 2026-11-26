@@ -30,6 +30,30 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         "Host=127.0.0.1;Port=1;Database=cohort_unreachable;Username=probe;Password=probe;Timeout=1";
 
     private static readonly Guid _entityIdA = Guid.Parse("a1000000-0000-0000-0000-000000000001");
+    private static readonly Guid _partitionedEntityId = Guid.Parse(
+        "a1000000-0000-0000-0000-000000000002"
+    );
+    private static readonly Guid _tphBaseReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000001"
+    );
+    private static readonly Guid _tphSubReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000002"
+    );
+    private static readonly Guid _tptBaseReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000003"
+    );
+    private static readonly Guid _tptSubReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000004"
+    );
+    private static readonly Guid _tpcBaseReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000005"
+    );
+    private static readonly Guid _splitReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000006"
+    );
+    private static readonly Guid _subPartitionedReadinessId = Guid.Parse(
+        "e1000000-0000-0000-0000-000000000007"
+    );
 
     [Fact]
     public async Task PreSql_provider_refusal_throws_without_opening_connection()
@@ -427,8 +451,67 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task Happy_path_auto_installs_hold_guards_skips_partitioned_tables_and_caches_per_scope()
+    public async Task Happy_path_auto_installs_hold_guards_on_plain_and_partitioned_tables_and_caches_plain_per_scope()
     {
+        // Part 1: Plain-only context auto-installs guards, caches per scope, and re-enables
+        // disabled triggers.
+        await using (var plainDb = await fixture.CreateDatabaseAsync())
+        {
+            await using (
+                var initContext = new PlainHostContext(
+                    new DbContextOptionsBuilder<PlainHostContext>()
+                        .UseNpgsql(plainDb.MigratorConnectionString)
+                        .Options
+                )
+            )
+            {
+                await initContext.Database.EnsureCreatedAsync();
+            }
+
+            var plainScope = new RecordingExecutionScope();
+            await using var plainContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(plainDb.MigratorConnectionString)
+                    .Options
+            );
+            var plainReadiness = CreateReadiness(plainContext, o => o.SingleTenant(), plainScope);
+
+            var firstRegistry = await plainReadiness.EnsureReadyAsync();
+            var secondRegistry = await plainReadiness.EnsureReadyAsync();
+
+            secondRegistry.Should().BeSameAs(firstRegistry);
+            plainScope.Contexts.Should().ContainSingle();
+
+            await using var verifyPlain = new NpgsqlConnection(plainDb.AdminConnectionString);
+            await verifyPlain.OpenAsync();
+            (await CountActiveGuardTriggersAsync(verifyPlain, "plain_items", _entityIdA))
+                .Should()
+                .Be(2);
+
+            await using (
+                var disable = new NpgsqlCommand(
+                    $"""ALTER TABLE public.plain_items DISABLE TRIGGER "{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}";""",
+                    verifyPlain
+                )
+            )
+            {
+                await disable.ExecuteNonQueryAsync();
+            }
+
+            var freshReadiness = CreateReadiness(
+                plainContext,
+                o => o.SingleTenant(),
+                new RecordingExecutionScope()
+            );
+            await freshReadiness.EnsureReadyAsync();
+
+            (await CountActiveGuardTriggersAsync(verifyPlain, "plain_items", _entityIdA))
+                .Should()
+                .Be(2);
+        }
+
+        // Part 2: Context with a partitioned table auto-installs delete guard on the relkind = 'p'
+        // parent and delete + truncate guards on leaf partitions, bypassing per-scope caching.
         await using var database = await fixture.CreateDatabaseAsync();
         await using (
             var initContext = new PlainAndPartitionedContext(
@@ -441,10 +524,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             await initContext.Database.EnsureCreatedAsync();
         }
 
-        // Replace partitioned_items with a declaratively partitioned table (relkind = 'p').
-        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
+        await using (var migrator = new NpgsqlConnection(database.MigratorConnectionString))
         {
-            await admin.OpenAsync();
+            await migrator.OpenAsync();
             await using var cmd = new NpgsqlCommand(
                 """
                 DROP TABLE public.partitioned_items;
@@ -456,7 +538,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
                 CREATE TABLE public.partitioned_items_2026 PARTITION OF public.partitioned_items
                     FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
                 """,
-                admin
+                migrator
             );
             await cmd.ExecuteNonQueryAsync();
         }
@@ -470,63 +552,468 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
 
-        var firstRegistry = await readiness.EnsureReadyAsync();
-        var secondRegistry = await readiness.EnsureReadyAsync();
+        await readiness.EnsureReadyAsync();
+        await readiness.EnsureReadyAsync();
 
-        secondRegistry.Should().BeSameAs(firstRegistry);
-        scope.Contexts.Should().ContainSingle();
+        scope.Contexts.Should().HaveCount(2);
 
-        // Verify functions and triggers exist on plain_items, and partitioned_items was skipped.
         await using var verify = new NpgsqlConnection(database.AdminConnectionString);
         await verify.OpenAsync();
 
-        var triggerCount = await ExecuteScalarLongAsync(
-            verify,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_trigger t
-            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'public'
-              AND c.relname = 'plain_items'
-              AND t.tgname IN (
-                  '{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}',
-                  '{CohortHoldGuardSql.TruncateTriggerName(_entityIdA)}'
-              )
-              AND t.tgenabled <> 'D';
-            """
-        );
-        triggerCount.Should().Be(2);
+        (await CountActiveGuardTriggersAsync(verify, "plain_items", _entityIdA)).Should().Be(2);
+        (
+            await CountActiveGuardTriggersAsync(
+                verify,
+                "partitioned_items_2026",
+                _partitionedEntityId
+            )
+        )
+            .Should()
+            .Be(2);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "partitioned_items",
+                CohortHoldGuardSql.DeleteTriggerName(_partitionedEntityId)
+            )
+        )
+            .Should()
+            .Be(1);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "partitioned_items",
+                CohortHoldGuardSql.TruncateTriggerName(_partitionedEntityId)
+            )
+        )
+            .Should()
+            .Be(0);
 
-        // Disable one trigger and verify a fresh readiness scope detects and re-enables it.
+        // Disabling the delete trigger on the partitioned parent is detected and restored on the
+        // next call.
         await using (
-            var disable = new NpgsqlCommand(
-                $"""ALTER TABLE public.plain_items DISABLE TRIGGER "{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}";""",
+            var disableParent = new NpgsqlCommand(
+                $"""ALTER TABLE public.partitioned_items DISABLE TRIGGER "{CohortHoldGuardSql.DeleteTriggerName(_partitionedEntityId)}";""",
                 verify
             )
         )
         {
-            await disable.ExecuteNonQueryAsync();
+            await disableParent.ExecuteNonQueryAsync();
         }
 
-        var freshScope = new RecordingExecutionScope();
-        var freshReadiness = CreateReadiness(context, o => o.SingleTenant(), freshScope);
-        await freshReadiness.EnsureReadyAsync();
+        await readiness.EnsureReadyAsync();
 
-        var reenabledCount = await ExecuteScalarLongAsync(
-            verify,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_trigger t
-            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'public'
-              AND c.relname = 'plain_items'
-              AND t.tgname = '{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}'
-              AND t.tgenabled <> 'D';
-            """
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "partitioned_items",
+                CohortHoldGuardSql.DeleteTriggerName(_partitionedEntityId)
+            )
+        )
+            .Should()
+            .Be(1);
+    }
+
+    [Fact]
+    public async Task Auto_installs_hold_guards_for_tph_tpt_tpc_table_splitting_and_subpartitioned_tables()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new ComplexMappingsReadinessContext(
+                new DbContextOptionsBuilder<ComplexMappingsReadinessContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using (var migrator = new NpgsqlConnection(database.MigratorConnectionString))
+        {
+            await migrator.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                DROP TABLE public.subpart_readiness_items;
+                CREATE TABLE public.subpart_readiness_items (
+                    "Id" integer NOT NULL,
+                    "Region" text NOT NULL,
+                    "CreatedAt" timestamptz NOT NULL,
+                    PRIMARY KEY ("Id", "Region", "CreatedAt")
+                ) PARTITION BY RANGE ("CreatedAt");
+                CREATE TABLE public.subpart_readiness_2026 PARTITION OF public.subpart_readiness_items
+                    FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z')
+                    PARTITION BY LIST ("Region");
+                CREATE TABLE public.subpart_readiness_2026_a PARTITION OF public.subpart_readiness_2026
+                    FOR VALUES IN ('a');
+                CREATE TABLE public.subpart_readiness_2026_b PARTITION OF public.subpart_readiness_2026
+                    FOR VALUES IN ('b');
+                """,
+                migrator
+            );
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await using var context = new ComplexMappingsReadinessContext(
+            new DbContextOptionsBuilder<ComplexMappingsReadinessContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
         );
-        reenabledCount.Should().Be(1);
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant(),
+            new RecordingExecutionScope()
+        );
+
+        await readiness.EnsureReadyAsync();
+
+        await using var verify = new NpgsqlConnection(database.AdminConnectionString);
+        await verify.OpenAsync();
+
+        // TPH: both base and subtype triggers on shared table.
+        (await CountActiveGuardTriggersAsync(verify, "tph_readiness_items", _tphBaseReadinessId))
+            .Should()
+            .Be(2);
+        (await CountActiveGuardTriggersAsync(verify, "tph_readiness_items", _tphSubReadinessId))
+            .Should()
+            .Be(2);
+
+        // TPT: base table guarded for both base and subtype; subtype table guarded for subtype.
+        (await CountActiveGuardTriggersAsync(verify, "tpt_readiness_base", _tptBaseReadinessId))
+            .Should()
+            .Be(2);
+        (await CountActiveGuardTriggersAsync(verify, "tpt_readiness_base", _tptSubReadinessId))
+            .Should()
+            .Be(2);
+        (await CountActiveGuardTriggersAsync(verify, "tpt_readiness_sub", _tptSubReadinessId))
+            .Should()
+            .Be(2);
+
+        // TPC: all concrete tables guarded for abstract base entity.
+        (await CountActiveGuardTriggersAsync(verify, "tpc_readiness_a", _tpcBaseReadinessId))
+            .Should()
+            .Be(2);
+        (await CountActiveGuardTriggersAsync(verify, "tpc_readiness_b", _tpcBaseReadinessId))
+            .Should()
+            .Be(2);
+
+        // TableSplitting: shared table guarded.
+        (await CountActiveGuardTriggersAsync(verify, "split_readiness_items", _splitReadinessId))
+            .Should()
+            .Be(2);
+
+        // Sub-partitioned: delete + truncate triggers on leaves; delete trigger only on parent and
+        // intermediate sub-partition.
+        (
+            await CountActiveGuardTriggersAsync(
+                verify,
+                "subpart_readiness_2026_a",
+                _subPartitionedReadinessId
+            )
+        )
+            .Should()
+            .Be(2);
+        (
+            await CountActiveGuardTriggersAsync(
+                verify,
+                "subpart_readiness_2026_b",
+                _subPartitionedReadinessId
+            )
+        )
+            .Should()
+            .Be(2);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "subpart_readiness_items",
+                CohortHoldGuardSql.DeleteTriggerName(_subPartitionedReadinessId)
+            )
+        )
+            .Should()
+            .Be(1);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "subpart_readiness_items",
+                CohortHoldGuardSql.TruncateTriggerName(_subPartitionedReadinessId)
+            )
+        )
+            .Should()
+            .Be(0);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "subpart_readiness_2026",
+                CohortHoldGuardSql.DeleteTriggerName(_subPartitionedReadinessId)
+            )
+        )
+            .Should()
+            .Be(1);
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "subpart_readiness_2026",
+                CohortHoldGuardSql.TruncateTriggerName(_subPartitionedReadinessId)
+            )
+        )
+            .Should()
+            .Be(0);
+
+        // Disabling the delete trigger on the intermediate sub-partition is detected and restored.
+        await using (
+            var disableIntermediate = new NpgsqlCommand(
+                $"""ALTER TABLE public.subpart_readiness_2026 DISABLE TRIGGER "{CohortHoldGuardSql.DeleteTriggerName(_subPartitionedReadinessId)}";""",
+                verify
+            )
+        )
+        {
+            await disableIntermediate.ExecuteNonQueryAsync();
+        }
+
+        await readiness.EnsureReadyAsync();
+
+        (
+            await CountActiveTriggerAsync(
+                verify,
+                "subpart_readiness_2026",
+                CohortHoldGuardSql.DeleteTriggerName(_subPartitionedReadinessId)
+            )
+        )
+            .Should()
+            .Be(1);
+
+        // Seed a held row and verify DELETE via parent, intermediate sub-partition, and leaf all
+        // fail with CH001.
+        await using (
+            var seedCmd = new NpgsqlCommand(
+                """
+                INSERT INTO public.subpart_readiness_items ("Id", "Region", "CreatedAt")
+                VALUES (7, 'a', '2026-06-15T00:00:00Z');
+
+                INSERT INTO public.retention_holds (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
+                VALUES (
+                    @holdId,
+                    @entityId,
+                    public.cohort_key_text(
+                        public.cohort_key_value(7),
+                        public.cohort_key_value('a'::text),
+                        public.cohort_key_value('2026-06-15T00:00:00Z'::timestamptz)
+                    ),
+                    NULL,
+                    'subpart hold',
+                    clock_timestamp(),
+                    NULL,
+                    NULL
+                );
+                """,
+                verify
+            )
+        )
+        {
+            seedCmd.Parameters.AddWithValue("holdId", Guid.NewGuid());
+            seedCmd.Parameters.AddWithValue("entityId", _subPartitionedReadinessId);
+            await seedCmd.ExecuteNonQueryAsync();
+        }
+
+        var parentDeleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.subpart_readiness_items WHERE "Id" = 7;""",
+                    verify
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        parentDeleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var intermediateDeleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.subpart_readiness_2026 WHERE "Id" = 7;""",
+                    verify
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        intermediateDeleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var leafDeleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.subpart_readiness_2026_a WHERE "Id" = 7;""",
+                    verify
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        leafDeleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        // Dropping a non-Plain physical table (TPC concrete table) causes readiness to fail with
+        // its name.
+        await using (var dropCmd = new NpgsqlCommand("DROP TABLE public.tpc_readiness_b;", verify))
+        {
+            await dropCmd.ExecuteNonQueryAsync();
+        }
+
+        var missingEx = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+        missingEx
+            .Errors.Should()
+            .Contain(e => e.Contains("public.tpc_readiness_b", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Newly_attached_leaf_partition_is_auto_guarded_on_next_EnsureReadyAsync_in_same_scope_and_enforces_CH001()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainAndPartitionedContext(
+                new DbContextOptionsBuilder<PlainAndPartitionedContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using var migrator = new NpgsqlConnection(database.MigratorConnectionString);
+        await migrator.OpenAsync();
+        await using (
+            var setupCmd = new NpgsqlCommand(
+                """
+                DROP TABLE public.partitioned_items;
+                CREATE TABLE public.partitioned_items (
+                    "Id" integer NOT NULL,
+                    "CreatedAt" timestamptz NOT NULL,
+                    PRIMARY KEY ("Id", "CreatedAt")
+                ) PARTITION BY RANGE ("CreatedAt");
+                CREATE TABLE public.partitioned_items_2026 PARTITION OF public.partitioned_items
+                    FOR VALUES FROM ('2026-01-01T00:00:00Z') TO ('2027-01-01T00:00:00Z');
+                """,
+                migrator
+            )
+        )
+        {
+            await setupCmd.ExecuteNonQueryAsync();
+        }
+
+        await using var context = new PlainAndPartitionedContext(
+            new DbContextOptionsBuilder<PlainAndPartitionedContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant(),
+            new RecordingExecutionScope()
+        );
+
+        await readiness.EnsureReadyAsync();
+        (
+            await CountActiveGuardTriggersAsync(
+                migrator,
+                "partitioned_items_2026",
+                _partitionedEntityId
+            )
+        )
+            .Should()
+            .Be(2);
+
+        // Attach a new leaf partition after initial readiness succeeded.
+        await using (
+            var attachCmd = new NpgsqlCommand(
+                """
+                CREATE TABLE public.partitioned_items_2027 PARTITION OF public.partitioned_items
+                    FOR VALUES FROM ('2027-01-01T00:00:00Z') TO ('2028-01-01T00:00:00Z');
+                """,
+                migrator
+            )
+        )
+        {
+            await attachCmd.ExecuteNonQueryAsync();
+        }
+
+        // Calling EnsureReadyAsync again in the SAME scope must auto-guard the new partition.
+        await readiness.EnsureReadyAsync();
+        (
+            await CountActiveGuardTriggersAsync(
+                migrator,
+                "partitioned_items_2027",
+                _partitionedEntityId
+            )
+        )
+            .Should()
+            .Be(2);
+
+        // Seed a held row in the newly attached partition and confirm CH001 blocks DELETE.
+        await using (
+            var seedCmd = new NpgsqlCommand(
+                """
+                INSERT INTO public.partitioned_items ("Id", "CreatedAt")
+                VALUES (42, '2027-06-15T00:00:00Z');
+
+                INSERT INTO public.retention_holds (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
+                VALUES (
+                    @holdId,
+                    @entityId,
+                    public.cohort_key_text(
+                        public.cohort_key_value(42),
+                        public.cohort_key_value('2027-06-15T00:00:00Z'::timestamptz)
+                    ),
+                    NULL,
+                    'partition hold',
+                    clock_timestamp(),
+                    NULL,
+                    NULL
+                );
+                """,
+                migrator
+            )
+        )
+        {
+            seedCmd.Parameters.AddWithValue("holdId", Guid.NewGuid());
+            seedCmd.Parameters.AddWithValue("entityId", _partitionedEntityId);
+            await seedCmd.ExecuteNonQueryAsync();
+        }
+
+        var parentDeleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.partitioned_items WHERE "Id" = 42;""",
+                    migrator
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        parentDeleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+
+        var leafDeleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.partitioned_items_2027 WHERE "Id" = 42;""",
+                    migrator
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        leafDeleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
     }
 
     [Fact]
@@ -1425,6 +1912,49 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             """
         );
 
+    private static Task<long> CountActiveGuardTriggersAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        Guid entityId
+    ) =>
+        ExecuteScalarLongAsync(
+            connection,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = '{tableName}'
+              AND t.tgname IN (
+                  '{CohortHoldGuardSql.DeleteTriggerName(entityId)}',
+                  '{CohortHoldGuardSql.TruncateTriggerName(entityId)}'
+              )
+              AND NOT t.tgisinternal
+              AND t.tgenabled <> 'D';
+            """
+        );
+
+    private static Task<long> CountActiveTriggerAsync(
+        NpgsqlConnection connection,
+        string tableName,
+        string triggerName
+    ) =>
+        ExecuteScalarLongAsync(
+            connection,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = '{tableName}'
+              AND t.tgname = '{triggerName}'
+              AND NOT t.tgisinternal
+              AND t.tgenabled <> 'D';
+            """
+        );
+
     private static PostgresCohortReadiness CreateReadiness(
         DbContext dbContext,
         Action<CohortOptionsBuilder> configure,
@@ -2137,6 +2667,137 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             });
             modelBuilder.Entity<TpcAbstractBaseEntity>().UseTpcMappingStrategy();
             modelBuilder.Entity<TpcConcreteSubEntity>().ToTable("hardened_tpc_sub");
+        }
+    }
+
+    [Retain("tph-base", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000001")]
+    private class TphReadinessBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("tph-sub", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000002")]
+    private sealed class TphReadinessSub : TphReadinessBase
+    {
+        public string Note { get; set; } = string.Empty;
+    }
+
+    [Retain("tpt-base", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000003")]
+    private class TptReadinessBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("tpt-sub", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000004")]
+    private sealed class TptReadinessSub : TptReadinessBase
+    {
+        public string Detail { get; set; } = string.Empty;
+    }
+
+    [Retain("tpc-base", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000005")]
+    private abstract class TpcReadinessBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TpcReadinessConcreteA : TpcReadinessBase
+    {
+        public string LabelA { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcReadinessConcreteB : TpcReadinessBase
+    {
+        public string LabelB { get; set; } = string.Empty;
+    }
+
+    [Retain("split-readiness", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000006")]
+    private sealed class SplitReadinessPrincipal
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+
+        public SplitReadinessDependent Dependent { get; set; } = null!;
+    }
+
+    private sealed class SplitReadinessDependent
+    {
+        public int Id { get; set; }
+
+        public string Payload { get; set; } = string.Empty;
+    }
+
+    [Retain("subpart-readiness", "CreatedAt")]
+    [RetentionEntityId("e1000000-0000-0000-0000-000000000007")]
+    private sealed class SubPartitionedReadinessItem
+    {
+        public int Id { get; set; }
+
+        public string Region { get; set; } = string.Empty;
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ComplexMappingsReadinessContext(
+        DbContextOptions<ComplexMappingsReadinessContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+
+            modelBuilder.Entity<TphReadinessBase>(entity =>
+            {
+                entity.ToTable("tph_readiness_items");
+                entity
+                    .HasDiscriminator<string>("Kind")
+                    .HasValue<TphReadinessBase>("base")
+                    .HasValue<TphReadinessSub>("sub");
+            });
+
+            modelBuilder.Entity<TptReadinessBase>(entity =>
+            {
+                entity.UseTptMappingStrategy();
+                entity.ToTable("tpt_readiness_base");
+            });
+            modelBuilder.Entity<TptReadinessSub>().ToTable("tpt_readiness_sub");
+
+            modelBuilder.Entity<TpcReadinessBase>().UseTpcMappingStrategy();
+            modelBuilder.Entity<TpcReadinessConcreteA>().ToTable("tpc_readiness_a");
+            modelBuilder.Entity<TpcReadinessConcreteB>().ToTable("tpc_readiness_b");
+
+            modelBuilder.Entity<SplitReadinessPrincipal>(entity =>
+            {
+                entity.ToTable("split_readiness_items");
+                entity
+                    .HasOne(e => e.Dependent)
+                    .WithOne()
+                    .HasForeignKey<SplitReadinessDependent>(d => d.Id);
+            });
+            modelBuilder.Entity<SplitReadinessDependent>().ToTable("split_readiness_items");
+
+            modelBuilder.Entity<SubPartitionedReadinessItem>(entity =>
+            {
+                entity.ToTable("subpart_readiness_items");
+                entity.HasKey(e => new
+                {
+                    e.Id,
+                    e.Region,
+                    e.CreatedAt,
+                });
+            });
         }
     }
 }

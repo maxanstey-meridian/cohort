@@ -177,17 +177,31 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         return new ReadinessModelSnapshot(schemaAnnotation, mappedTables, entities);
     }
 
-    private static bool IsRetainedInHierarchy(IEntityType entityType)
+    private static bool IsRetainedInHierarchy(IEntityType entityType) =>
+        FindNearestRetainOwner(entityType) is not null;
+
+    private static IEntityType? FindNearestRetainOwner(IEntityType entityType)
     {
         for (var current = entityType; current is not null; current = current.BaseType)
         {
             if (current.ClrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null)
             {
-                return true;
+                return current;
             }
         }
 
-        return false;
+        return null;
+    }
+
+    private static int GetInheritanceDepth(IEntityType entityType)
+    {
+        var depth = 0;
+        for (var current = entityType.BaseType; current is not null; current = current.BaseType)
+        {
+            depth++;
+        }
+
+        return depth;
     }
 
     internal static EfRetentionRegistry Build(IModel model, CohortOptions options)
@@ -236,12 +250,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                 .ToList();
 
             var anchorProperty = entityType.FindProperty(retainAttr.AnchorMember)!;
-            var anchorColumn = CreateColumnMetadata(anchorProperty, storeObject);
-
             var tenantProperty = ResolveTenantProperty(entityType, options, isTenantless);
-            var tenantColumn = tenantProperty is not null
-                ? CreateColumnMetadata(tenantProperty, storeObject)
-                : null;
 
             var mappingKind = ClassifyMappingKind(
                 entityType,
@@ -250,6 +259,85 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                 defaultSchema,
                 nonOwnedEntities
             );
+
+            var anchorStoreObject =
+                mappingKind == EntityMappingKind.Tpt
+                && anchorProperty.DeclaringType is IEntityType anchorDeclaringEntity
+                    ? StoreObjectIdentifier.Create(anchorDeclaringEntity, StoreObjectType.Table)
+                    : storeObject;
+            var anchorColumn = CreateColumnMetadata(anchorProperty, anchorStoreObject);
+
+            var tenantStoreObject =
+                mappingKind == EntityMappingKind.Tpt
+                && tenantProperty?.DeclaringType is IEntityType tenantDeclaringEntity
+                    ? StoreObjectIdentifier.Create(tenantDeclaringEntity, StoreObjectType.Table)
+                    : storeObject;
+            var tenantColumn = tenantProperty is not null
+                ? CreateColumnMetadata(tenantProperty, tenantStoreObject)
+                : null;
+
+            IReadOnlyList<PhysicalTableTarget> physicalTables;
+            TphFilterMetadata? tphFilter = null;
+            TptHierarchyMetadata? tptHierarchy = null;
+
+            switch (mappingKind)
+            {
+                case EntityMappingKind.Tph:
+                    physicalTables =
+                        tableName is not null && resolvedSchema is not null
+                            ?
+                            [
+                                new PhysicalTableTarget(
+                                    resolvedSchema,
+                                    tableName,
+                                    pkColumns,
+                                    anchorColumn,
+                                    tenantColumn
+                                ),
+                            ]
+                            : [];
+                    tphFilter = BuildTphFilter(entityType, storeObject);
+                    break;
+
+                case EntityMappingKind.Tpt:
+                    (tptHierarchy, physicalTables) = BuildTptMetadata(
+                        entityType,
+                        tableName,
+                        resolvedSchema,
+                        defaultSchema,
+                        pkColumns,
+                        anchorProperty,
+                        anchorColumn,
+                        tenantProperty,
+                        tenantColumn
+                    );
+                    break;
+
+                case EntityMappingKind.Tpc:
+                    physicalTables = BuildTpcPhysicalTables(
+                        entityType,
+                        defaultSchema,
+                        retainAttr.AnchorMember,
+                        tenantProperty
+                    );
+                    break;
+
+                default:
+                    physicalTables =
+                        tableName is not null && resolvedSchema is not null
+                            ?
+                            [
+                                new PhysicalTableTarget(
+                                    resolvedSchema,
+                                    tableName,
+                                    pkColumns,
+                                    anchorColumn,
+                                    tenantColumn
+                                ),
+                            ]
+                            : [];
+                    break;
+            }
 
             entities.Add(
                 new RetainedEntityMetadata(
@@ -264,12 +352,347 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     TenantColumn: tenantColumn,
                     IsTenantNullable: tenantProperty?.IsNullable ?? false,
                     IsTenantless: isTenantless,
-                    MappingKind: mappingKind
+                    MappingKind: mappingKind,
+                    PhysicalTables: physicalTables,
+                    TphFilter: tphFilter,
+                    TptHierarchy: tptHierarchy
                 )
             );
         }
 
         return new EfRetentionRegistry(cohortSchema, entities);
+    }
+
+    private static TphFilterMetadata? BuildTphFilter(
+        IEntityType entityType,
+        StoreObjectIdentifier? storeObject
+    )
+    {
+        var rootType = entityType.GetRootType();
+        var discriminatorProperty = rootType.FindDiscriminatorProperty();
+        if (discriminatorProperty is null)
+        {
+            return null;
+        }
+
+        var discriminatorColumn = CreateColumnMetadata(discriminatorProperty, storeObject);
+        var anyDerivedHasRetain = entityType
+            .GetDerivedTypes()
+            .Any(dt => dt.ClrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null);
+        var matchesAllRows = entityType.BaseType is null && !anyDerivedHasRetain;
+
+        var hierarchyTypes = new List<IEntityType> { rootType };
+        hierarchyTypes.AddRange(
+            rootType
+                .GetDerivedTypes()
+                .OrderBy(GetInheritanceDepth)
+                .ThenBy(et => et.Name, StringComparer.Ordinal)
+        );
+
+        var includedValues = new List<object>();
+        var seen = new HashSet<object>();
+        foreach (var candidate in hierarchyTypes)
+        {
+            if (candidate.ClrType.IsAbstract)
+            {
+                continue;
+            }
+
+            if (!ReferenceEquals(FindNearestRetainOwner(candidate), entityType))
+            {
+                continue;
+            }
+
+            var discriminatorValue = candidate.GetDiscriminatorValue();
+            if (discriminatorValue is not null && seen.Add(discriminatorValue))
+            {
+                includedValues.Add(discriminatorValue);
+            }
+        }
+
+        return new TphFilterMetadata(discriminatorColumn, matchesAllRows, includedValues);
+    }
+
+    private static (
+        TptHierarchyMetadata Hierarchy,
+        IReadOnlyList<PhysicalTableTarget> PhysicalTables
+    ) BuildTptMetadata(
+        IEntityType entityType,
+        string? tableName,
+        string? resolvedSchema,
+        string defaultSchema,
+        IReadOnlyList<ColumnMetadata> pkColumns,
+        IProperty anchorProperty,
+        ColumnMetadata anchorColumn,
+        IProperty? tenantProperty,
+        ColumnMetadata? tenantColumn
+    )
+    {
+        var ancestorTypes = new List<IEntityType>();
+        for (var ancestor = entityType.BaseType; ancestor is not null; ancestor = ancestor.BaseType)
+        {
+            if (ancestor.GetTableName() is not null)
+            {
+                ancestorTypes.Add(ancestor);
+            }
+        }
+
+        var anchorTableIndex = ReferenceEquals(anchorProperty.DeclaringType, entityType)
+            ? -1
+            : ancestorTypes.FindIndex(a => ReferenceEquals(a, anchorProperty.DeclaringType));
+        int? tenantTableIndex =
+            tenantProperty is null ? null
+            : ReferenceEquals(tenantProperty.DeclaringType, entityType) ? -1
+            : ancestorTypes.FindIndex(a => ReferenceEquals(a, tenantProperty.DeclaringType));
+
+        var ancestorTables = new List<PhysicalTableTarget>(ancestorTypes.Count);
+        for (var i = 0; i < ancestorTypes.Count; i++)
+        {
+            var ancestor = ancestorTypes[i];
+            ancestorTables.Add(
+                BuildPhysicalTableTarget(
+                    ancestor,
+                    defaultSchema,
+                    anchorColumn: i == anchorTableIndex ? anchorColumn : null,
+                    tenantColumn: i == tenantTableIndex ? tenantColumn : null
+                )
+            );
+        }
+
+        var ownedDescendants = new List<(int Depth, PhysicalTableTarget Target)>();
+        var excludedSubtypes = new List<PhysicalTableTarget>();
+        foreach (var derived in entityType.GetDerivedTypes())
+        {
+            if (derived.GetTableName() is null)
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(FindNearestRetainOwner(derived), entityType))
+            {
+                ownedDescendants.Add(
+                    (
+                        GetInheritanceDepth(derived),
+                        BuildPhysicalTableTarget(
+                            derived,
+                            defaultSchema,
+                            anchorColumn: null,
+                            tenantColumn: null
+                        )
+                    )
+                );
+            }
+            else if (
+                derived.ClrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
+                && derived.BaseType is not null
+                && ReferenceEquals(FindNearestRetainOwner(derived.BaseType), entityType)
+            )
+            {
+                excludedSubtypes.Add(
+                    BuildPhysicalTableTarget(
+                        derived,
+                        defaultSchema,
+                        anchorColumn: null,
+                        tenantColumn: null
+                    )
+                );
+            }
+        }
+
+        var ownedDescendantTables = ownedDescendants
+            .OrderByDescending(x => x.Depth)
+            .ThenBy(x => x.Target.Schema, StringComparer.Ordinal)
+            .ThenBy(x => x.Target.TableName, StringComparer.Ordinal)
+            .Select(x => x.Target)
+            .ToList();
+
+        var excludedSubtypeTables = excludedSubtypes
+            .OrderBy(t => t.Schema, StringComparer.Ordinal)
+            .ThenBy(t => t.TableName, StringComparer.Ordinal)
+            .ToList();
+
+        var inheritanceLinks = new List<TptInheritanceLink>();
+        var rootType = entityType.GetRootType();
+        foreach (var derived in rootType.GetDerivedTypes())
+        {
+            var childTable = derived.GetTableName();
+            var parent = derived.BaseType;
+            var parentTable = parent?.GetTableName();
+            if (childTable is null || parent is null || parentTable is null)
+            {
+                continue;
+            }
+
+            var childSchema = derived.GetSchema() ?? defaultSchema;
+            var parentSchema = parent.GetSchema() ?? defaultSchema;
+            var childStoreObject = StoreObjectIdentifier.Create(derived, StoreObjectType.Table);
+            var parentStoreObject = StoreObjectIdentifier.Create(parent, StoreObjectType.Table);
+
+            var childPkColumns = derived
+                .FindPrimaryKey()!
+                .Properties.Select(p => CreateColumnMetadata(p, childStoreObject).ColumnName)
+                .ToList();
+            var parentPkColumns = parent
+                .FindPrimaryKey()!
+                .Properties.Select(p => CreateColumnMetadata(p, parentStoreObject).ColumnName)
+                .ToList();
+
+            inheritanceLinks.Add(
+                new TptInheritanceLink(
+                    childSchema,
+                    childTable,
+                    childPkColumns,
+                    parentSchema,
+                    parentTable,
+                    parentPkColumns
+                )
+            );
+        }
+
+        inheritanceLinks = inheritanceLinks
+            .OrderBy(l => l.ChildSchema, StringComparer.Ordinal)
+            .ThenBy(l => l.ChildTable, StringComparer.Ordinal)
+            .ThenBy(l => l.ParentSchema, StringComparer.Ordinal)
+            .ThenBy(l => l.ParentTable, StringComparer.Ordinal)
+            .ToList();
+
+        var distinctTables = new Dictionary<(string Schema, string TableName), PhysicalTableTarget>(
+            SchemaTableComparer.Instance
+        );
+        if (tableName is not null && resolvedSchema is not null)
+        {
+            var owningTarget = new PhysicalTableTarget(
+                resolvedSchema,
+                tableName,
+                pkColumns,
+                anchorTableIndex == -1 ? anchorColumn : null,
+                tenantTableIndex == -1 ? tenantColumn : null
+            );
+            distinctTables.TryAdd((owningTarget.Schema, owningTarget.TableName), owningTarget);
+        }
+
+        foreach (var ancestorTable in ancestorTables)
+        {
+            distinctTables.TryAdd((ancestorTable.Schema, ancestorTable.TableName), ancestorTable);
+        }
+
+        foreach (var descendantTable in ownedDescendantTables)
+        {
+            distinctTables.TryAdd(
+                (descendantTable.Schema, descendantTable.TableName),
+                descendantTable
+            );
+        }
+
+        var physicalTables = distinctTables
+            .Values.OrderBy(t => t.Schema, StringComparer.Ordinal)
+            .ThenBy(t => t.TableName, StringComparer.Ordinal)
+            .ToList();
+
+        var hierarchy = new TptHierarchyMetadata(
+            ancestorTables,
+            ownedDescendantTables,
+            excludedSubtypeTables,
+            inheritanceLinks,
+            anchorTableIndex,
+            tenantTableIndex
+        );
+
+        return (hierarchy, physicalTables);
+    }
+
+    private static List<PhysicalTableTarget> BuildTpcPhysicalTables(
+        IEntityType entityType,
+        string defaultSchema,
+        string anchorMemberName,
+        IProperty? tenantProperty
+    )
+    {
+        var candidates = new List<IEntityType> { entityType };
+        candidates.AddRange(entityType.GetDerivedTypes());
+
+        var targets = new List<PhysicalTableTarget>();
+        foreach (var candidate in candidates)
+        {
+            if (candidate.ClrType.IsAbstract)
+            {
+                continue;
+            }
+
+            var candidateTable = candidate.GetTableName();
+            if (candidateTable is null)
+            {
+                continue;
+            }
+
+            if (!ReferenceEquals(FindNearestRetainOwner(candidate), entityType))
+            {
+                continue;
+            }
+
+            var candidateStoreObject = StoreObjectIdentifier.Create(
+                candidate,
+                StoreObjectType.Table
+            );
+            var candidateAnchorProp = candidate.FindProperty(anchorMemberName)!;
+            var candidateAnchor = CreateColumnMetadata(candidateAnchorProp, candidateStoreObject);
+            var candidateTenant =
+                tenantProperty is not null
+                && candidate.FindProperty(tenantProperty.Name) is { } concreteTenantProp
+                    ? CreateColumnMetadata(concreteTenantProp, candidateStoreObject)
+                    : null;
+
+            targets.Add(
+                BuildPhysicalTableTarget(candidate, defaultSchema, candidateAnchor, candidateTenant)
+            );
+        }
+
+        return targets
+            .OrderBy(t => t.Schema, StringComparer.Ordinal)
+            .ThenBy(t => t.TableName, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static PhysicalTableTarget BuildPhysicalTableTarget(
+        IEntityType entityType,
+        string defaultSchema,
+        ColumnMetadata? anchorColumn,
+        ColumnMetadata? tenantColumn
+    )
+    {
+        var tableName = entityType.GetTableName()!;
+        var resolvedSchema = entityType.GetSchema() ?? defaultSchema;
+        var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+        var pkColumns = entityType
+            .FindPrimaryKey()!
+            .Properties.Select(p => CreateColumnMetadata(p, storeObject))
+            .ToList();
+
+        return new PhysicalTableTarget(
+            resolvedSchema,
+            tableName,
+            pkColumns,
+            anchorColumn,
+            tenantColumn
+        );
+    }
+
+    private sealed class SchemaTableComparer : IEqualityComparer<(string Schema, string TableName)>
+    {
+        public static readonly SchemaTableComparer Instance = new();
+
+        public bool Equals(
+            (string Schema, string TableName) x,
+            (string Schema, string TableName) y
+        ) =>
+            string.Equals(x.Schema, y.Schema, StringComparison.Ordinal)
+            && string.Equals(x.TableName, y.TableName, StringComparison.Ordinal);
+
+        public int GetHashCode((string Schema, string TableName) obj) =>
+            HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(obj.Schema),
+                StringComparer.Ordinal.GetHashCode(obj.TableName)
+            );
     }
 
     private static ColumnMetadata CreateColumnMetadata(

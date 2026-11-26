@@ -128,14 +128,6 @@ internal sealed class PostgresHoldStore(
             .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
             .ConfigureAwait(false);
 
-        await EnsureTableIsNotPartitionedAsync(
-                unitOfWork.Connection,
-                unitOfWork.Transaction,
-                entity,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
         var recordKey = await LockRowAndComputeRecordKeyAsync(
                 unitOfWork.Connection,
                 unitOfWork.Transaction,
@@ -174,39 +166,6 @@ internal sealed class PostgresHoldStore(
         return PlaceHoldOutcome.Placed;
     }
 
-    private static async Task EnsureTableIsNotPartitionedAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        RetainedEntityMetadata entity,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var cmd = new NpgsqlCommand(
-            """
-            SELECT c.relkind::text
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = @schema
-              AND c.relname = @table;
-            """,
-            connection,
-            transaction
-        );
-        cmd.Parameters.Add(
-            new NpgsqlParameter("schema", NpgsqlDbType.Text) { Value = entity.Schema! }
-        );
-        cmd.Parameters.Add(
-            new NpgsqlParameter("table", NpgsqlDbType.Text) { Value = entity.TableName! }
-        );
-
-        var relkind =
-            await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
-        if (string.Equals(relkind, "p", StringComparison.Ordinal))
-        {
-            throw new NotImplementedException("Not implemented: slice 'sweep-purge'");
-        }
-    }
-
     private static async Task<string?> LockRowAndComputeRecordKeyAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
@@ -217,27 +176,121 @@ internal sealed class PostgresHoldStore(
         CancellationToken cancellationToken
     )
     {
-        var quotedTableSchema = CohortHoldGuardSql.QuoteIdentifier(entity.Schema!);
-        var quotedTable = CohortHoldGuardSql.QuoteIdentifier(entity.TableName!);
-
-        var quotedPkColumns = new string[entity.PrimaryKeyColumns.Count];
-        var predicates = new List<string>(entity.PrimaryKeyColumns.Count + (isTenanted ? 1 : 0));
-
-        for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
+        switch (entity.MappingKind)
         {
-            var quotedColumn = CohortHoldGuardSql.QuoteIdentifier(
-                entity.PrimaryKeyColumns[i].ColumnName
-            );
+            case EntityMappingKind.Tpc:
+                foreach (var target in entity.PhysicalTables)
+                {
+                    var key = await LockSingleTableRowAsync(
+                            connection,
+                            transaction,
+                            cohortSchema,
+                            target.Schema,
+                            target.TableName,
+                            target.PrimaryKeyColumns,
+                            target.TenantColumn,
+                            tphFilter: null,
+                            row,
+                            isTenanted,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+                    if (key is not null)
+                    {
+                        return key;
+                    }
+                }
+
+                return null;
+
+            case EntityMappingKind.Tpt:
+                return await LockTptRowAsync(
+                        connection,
+                        transaction,
+                        cohortSchema,
+                        entity,
+                        row,
+                        isTenanted,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+
+            default:
+                if (entity.Schema is null || entity.TableName is null)
+                {
+                    return null;
+                }
+
+                return await LockSingleTableRowAsync(
+                        connection,
+                        transaction,
+                        cohortSchema,
+                        entity.Schema,
+                        entity.TableName,
+                        entity.PrimaryKeyColumns,
+                        entity.TenantColumn,
+                        entity.MappingKind == EntityMappingKind.Tph ? entity.TphFilter : null,
+                        row,
+                        isTenanted,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<string?> LockSingleTableRowAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        string schema,
+        string tableName,
+        IReadOnlyList<ColumnMetadata> primaryKeyColumns,
+        ColumnMetadata? tenantColumn,
+        TphFilterMetadata? tphFilter,
+        RetainedRow row,
+        bool isTenanted,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            tphFilter is { MatchesAllRows: false } emptyFilter
+            && emptyFilter.IncludedDiscriminatorValues.Count == 0
+        )
+        {
+            return null;
+        }
+
+        var quotedTableSchema = CohortHoldGuardSql.QuoteIdentifier(schema);
+        var quotedTable = CohortHoldGuardSql.QuoteIdentifier(tableName);
+
+        var quotedPkColumns = new string[primaryKeyColumns.Count];
+        var predicates = new List<string>(primaryKeyColumns.Count + 2);
+
+        for (var i = 0; i < primaryKeyColumns.Count; i++)
+        {
+            var quotedColumn = CohortHoldGuardSql.QuoteIdentifier(primaryKeyColumns[i].ColumnName);
             quotedPkColumns[i] = quotedColumn;
             predicates.Add($"{quotedColumn} = @pk{i.ToString(CultureInfo.InvariantCulture)}");
         }
 
-        if (isTenanted)
+        if (isTenanted && tenantColumn is not null)
         {
-            var quotedTenantColumn = CohortHoldGuardSql.QuoteIdentifier(
-                entity.TenantColumn!.ColumnName
-            );
+            var quotedTenantColumn = CohortHoldGuardSql.QuoteIdentifier(tenantColumn.ColumnName);
             predicates.Add($"{quotedTenantColumn} = @tenantId");
+        }
+
+        if (tphFilter is { MatchesAllRows: false } filter)
+        {
+            var quotedDiscColumn = CohortHoldGuardSql.QuoteIdentifier(
+                filter.DiscriminatorColumn.ColumnName
+            );
+            var discParams = new string[filter.IncludedDiscriminatorValues.Count];
+            for (var i = 0; i < filter.IncludedDiscriminatorValues.Count; i++)
+            {
+                discParams[i] = $"@disc{i.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            predicates.Add($"{quotedDiscColumn} IN ({string.Join(", ", discParams)})");
         }
 
         var keyTextExpr = CohortHoldGuardSql.BuildKeyTextExpression(cohortSchema, quotedPkColumns);
@@ -254,7 +307,175 @@ internal sealed class PostgresHoldStore(
             transaction
         );
 
-        for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
+        for (var i = 0; i < primaryKeyColumns.Count; i++)
+        {
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTypedParameter(
+                    primaryKeyColumns[i],
+                    $"pk{i.ToString(CultureInfo.InvariantCulture)}",
+                    row.KeyValues[i]
+                )
+            );
+        }
+
+        if (isTenanted && tenantColumn is not null)
+        {
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTenantParameter(tenantColumn, row.TenantId!.Value)
+            );
+        }
+
+        if (tphFilter is { MatchesAllRows: false } activeFilter)
+        {
+            for (var i = 0; i < activeFilter.IncludedDiscriminatorValues.Count; i++)
+            {
+                cmd.Parameters.Add(
+                    PostgresParameterBinder.CreateTypedParameter(
+                        activeFilter.DiscriminatorColumn,
+                        $"disc{i.ToString(CultureInfo.InvariantCulture)}",
+                        activeFilter.IncludedDiscriminatorValues[i]
+                    )
+                );
+            }
+        }
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return reader.IsDBNull(0) ? null : reader.GetString(0);
+    }
+
+    private static async Task<string?> LockTptRowAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        RetainedEntityMetadata entity,
+        RetainedRow row,
+        bool isTenanted,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            entity.TptHierarchy is not { } hierarchy
+            || entity.Schema is null
+            || entity.TableName is null
+        )
+        {
+            return null;
+        }
+
+        var quotedOwningSchema = CohortHoldGuardSql.QuoteIdentifier(entity.Schema);
+        var quotedOwningTable = CohortHoldGuardSql.QuoteIdentifier(entity.TableName);
+
+        var pkCount = entity.PrimaryKeyColumns.Count;
+        var quotedOwningPkColumns = new string[pkCount];
+        var predicates = new List<string>(
+            pkCount + (isTenanted ? 1 : 0) + hierarchy.ExcludedSubtypeTables.Count
+        );
+
+        for (var i = 0; i < pkCount; i++)
+        {
+            var qualifiedPk =
+                $"t.{CohortHoldGuardSql.QuoteIdentifier(entity.PrimaryKeyColumns[i].ColumnName)}";
+            quotedOwningPkColumns[i] = qualifiedPk;
+            predicates.Add($"{qualifiedPk} = @pk{i.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        var joins = new List<string>(hierarchy.AncestorTables.Count);
+        var lockTargets = new List<string>(1 + hierarchy.AncestorTables.Count) { "t" };
+
+        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
+        {
+            var ancestor = hierarchy.AncestorTables[i];
+            var alias = $"a{i.ToString(CultureInfo.InvariantCulture)}";
+            lockTargets.Add(alias);
+
+            var joinConditions = new string[pkCount];
+            for (var k = 0; k < pkCount; k++)
+            {
+                var ancestorPk = CohortHoldGuardSql.QuoteIdentifier(
+                    ancestor.PrimaryKeyColumns[k].ColumnName
+                );
+                joinConditions[k] = $"{alias}.{ancestorPk} = {quotedOwningPkColumns[k]}";
+            }
+
+            var quotedAncestorSchema = CohortHoldGuardSql.QuoteIdentifier(ancestor.Schema);
+            var quotedAncestorTable = CohortHoldGuardSql.QuoteIdentifier(ancestor.TableName);
+            joins.Add(
+                $"JOIN {quotedAncestorSchema}.{quotedAncestorTable} {alias} ON {string.Join(" AND ", joinConditions)}"
+            );
+        }
+
+        ColumnMetadata? boundTenantColumn = null;
+        if (isTenanted)
+        {
+            string tenantAlias;
+            if (hierarchy.TenantTableIndex is { } tenantIdx and >= 0)
+            {
+                tenantAlias = $"a{tenantIdx.ToString(CultureInfo.InvariantCulture)}";
+                boundTenantColumn = hierarchy.AncestorTables[tenantIdx].TenantColumn
+                    ?? entity.TenantColumn;
+            }
+            else
+            {
+                tenantAlias = "t";
+                boundTenantColumn = entity.TenantColumn;
+            }
+
+            if (boundTenantColumn is not null)
+            {
+                var quotedTenantColumn = CohortHoldGuardSql.QuoteIdentifier(
+                    boundTenantColumn.ColumnName
+                );
+                predicates.Add($"{tenantAlias}.{quotedTenantColumn} = @tenantId");
+            }
+        }
+
+        for (var j = 0; j < hierarchy.ExcludedSubtypeTables.Count; j++)
+        {
+            var excluded = hierarchy.ExcludedSubtypeTables[j];
+            var exAlias = $"ex{j.ToString(CultureInfo.InvariantCulture)}";
+
+            var exConditions = new string[pkCount];
+            for (var k = 0; k < pkCount; k++)
+            {
+                var excludedPk = CohortHoldGuardSql.QuoteIdentifier(
+                    excluded.PrimaryKeyColumns[k].ColumnName
+                );
+                exConditions[k] = $"{exAlias}.{excludedPk} = {quotedOwningPkColumns[k]}";
+            }
+
+            var quotedExcludedSchema = CohortHoldGuardSql.QuoteIdentifier(excluded.Schema);
+            var quotedExcludedTable = CohortHoldGuardSql.QuoteIdentifier(excluded.TableName);
+            predicates.Add(
+                $"NOT EXISTS (SELECT 1 FROM {quotedExcludedSchema}.{quotedExcludedTable} {exAlias} WHERE {string.Join(" AND ", exConditions)})"
+            );
+        }
+
+        var keyTextExpr = CohortHoldGuardSql.BuildKeyTextExpression(
+            cohortSchema,
+            quotedOwningPkColumns
+        );
+        var joinClause = joins.Count > 0 ? "\n" + string.Join("\n", joins) : string.Empty;
+        var whereClause = string.Join(" AND ", predicates);
+        var forUpdateClause = $"FOR UPDATE OF {string.Join(", ", lockTargets)}";
+
+        await using var cmd = new NpgsqlCommand(
+            $"""
+            SELECT {keyTextExpr}
+            FROM {quotedOwningSchema}.{quotedOwningTable} t{joinClause}
+            WHERE {whereClause}
+            {forUpdateClause};
+            """,
+            connection,
+            transaction
+        );
+
+        for (var i = 0; i < pkCount; i++)
         {
             cmd.Parameters.Add(
                 PostgresParameterBinder.CreateTypedParameter(
@@ -265,11 +486,11 @@ internal sealed class PostgresHoldStore(
             );
         }
 
-        if (isTenanted)
+        if (isTenanted && boundTenantColumn is not null)
         {
             cmd.Parameters.Add(
                 PostgresParameterBinder.CreateTenantParameter(
-                    entity.TenantColumn!,
+                    boundTenantColumn,
                     row.TenantId!.Value
                 )
             );

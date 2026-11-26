@@ -201,26 +201,121 @@ internal static class CohortHoldGuardSql
         var resolvedTableSchema = CohortTableSchema.NormalizeSchema(schema, nameof(schema));
         ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
 
-        var quotedTableSchema = QuoteIdentifier(resolvedTableSchema);
-        var quotedTable = QuoteIdentifier(table);
-        var quotedCohortSchema = QuoteIdentifier(cohortSchema);
-        var quotedDeleteTrigger = QuoteIdentifier(DeleteTriggerName(entityId));
-        var quotedTruncateTrigger = QuoteIdentifier(TruncateTriggerName(entityId));
+        var tableSchemaLiteral = QuoteLiteral(resolvedTableSchema);
+        var tableLiteral = QuoteLiteral(table);
+        var cohortSchemaLiteral = QuoteLiteral(cohortSchema);
+        var deleteTriggerLiteral = QuoteLiteral(DeleteTriggerName(entityId));
+        var truncateTriggerLiteral = QuoteLiteral(TruncateTriggerName(entityId));
         var entityIdLiteral = QuoteLiteral(entityId.ToString("D", CultureInfo.InvariantCulture));
 
         return $"""
-            DROP TRIGGER IF EXISTS {quotedDeleteTrigger} ON {quotedTableSchema}.{quotedTable};
-            CREATE TRIGGER {quotedDeleteTrigger}
-                AFTER DELETE ON {quotedTableSchema}.{quotedTable}
-                REFERENCING OLD TABLE AS old_rows
-                FOR EACH STATEMENT
-                EXECUTE FUNCTION {quotedCohortSchema}.{DeleteGuardFunctionName}({entityIdLiteral});
+            DO $cohort_guard$
+            DECLARE
+                target_oid oid;
+                target_relkind text;
+                part record;
+                target_schema text := {tableSchemaLiteral};
+                target_table text := {tableLiteral};
+                cohort_schema_name text := {cohortSchemaLiteral};
+                delete_trigger text := {deleteTriggerLiteral};
+                truncate_trigger text := {truncateTriggerLiteral};
+                entity_id_literal text := {entityIdLiteral};
+            BEGIN
+                SELECT c.oid, c.relkind::text
+                INTO target_oid, target_relkind
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = target_schema
+                  AND c.relname = target_table;
 
-            DROP TRIGGER IF EXISTS {quotedTruncateTrigger} ON {quotedTableSchema}.{quotedTable};
-            CREATE TRIGGER {quotedTruncateTrigger}
-                BEFORE TRUNCATE ON {quotedTableSchema}.{quotedTable}
-                FOR EACH STATEMENT
-                EXECUTE FUNCTION {quotedCohortSchema}.{TruncateGuardFunctionName}({entityIdLiteral});
+                IF target_oid IS NULL THEN
+                    RAISE EXCEPTION 'Target table %.% does not exist.', target_schema, target_table
+                        USING ERRCODE = '42P01';
+                END IF;
+
+                IF target_relkind = 'p' THEN
+                    FOR part IN
+                        WITH RECURSIVE partition_tree AS (
+                            SELECT c.oid, c.relkind::text AS relkind, n.nspname, c.relname
+                            FROM pg_catalog.pg_class c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                            WHERE c.oid = target_oid
+                            UNION ALL
+                            SELECT c.oid, c.relkind::text AS relkind, n.nspname, c.relname
+                            FROM partition_tree pt
+                            JOIN pg_catalog.pg_inherits i ON i.inhparent = pt.oid
+                            JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                            WHERE pt.relkind = 'p'
+                        )
+                        SELECT DISTINCT pt.nspname, pt.relname, pt.relkind
+                        FROM partition_tree pt
+                        WHERE pt.relkind IN ('p', 'r')
+                        ORDER BY pt.nspname, pt.relname
+                    LOOP
+                        EXECUTE format(
+                            'DROP TRIGGER IF EXISTS %I ON %I.%I',
+                            delete_trigger,
+                            part.nspname,
+                            part.relname
+                        );
+                        EXECUTE format(
+                            'CREATE TRIGGER %I AFTER DELETE ON %I.%I REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION %I.{DeleteGuardFunctionName}(%L)',
+                            delete_trigger,
+                            part.nspname,
+                            part.relname,
+                            cohort_schema_name,
+                            entity_id_literal
+                        );
+                        IF part.relkind = 'r' THEN
+                            EXECUTE format(
+                                'DROP TRIGGER IF EXISTS %I ON %I.%I',
+                                truncate_trigger,
+                                part.nspname,
+                                part.relname
+                            );
+                            EXECUTE format(
+                                'CREATE TRIGGER %I BEFORE TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION %I.{TruncateGuardFunctionName}(%L)',
+                                truncate_trigger,
+                                part.nspname,
+                                part.relname,
+                                cohort_schema_name,
+                                entity_id_literal
+                            );
+                        END IF;
+                    END LOOP;
+                ELSE
+                    EXECUTE format(
+                        'DROP TRIGGER IF EXISTS %I ON %I.%I',
+                        delete_trigger,
+                        target_schema,
+                        target_table
+                    );
+                    EXECUTE format(
+                        'CREATE TRIGGER %I AFTER DELETE ON %I.%I REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION %I.{DeleteGuardFunctionName}(%L)',
+                        delete_trigger,
+                        target_schema,
+                        target_table,
+                        cohort_schema_name,
+                        entity_id_literal
+                    );
+                    EXECUTE format(
+                        'DROP TRIGGER IF EXISTS %I ON %I.%I',
+                        truncate_trigger,
+                        target_schema,
+                        target_table
+                    );
+                    EXECUTE format(
+                        'CREATE TRIGGER %I BEFORE TRUNCATE ON %I.%I FOR EACH STATEMENT EXECUTE FUNCTION %I.{TruncateGuardFunctionName}(%L)',
+                        truncate_trigger,
+                        target_schema,
+                        target_table,
+                        cohort_schema_name,
+                        entity_id_literal
+                    );
+                END IF;
+            END;
+            $cohort_guard$;
             """;
     }
 }

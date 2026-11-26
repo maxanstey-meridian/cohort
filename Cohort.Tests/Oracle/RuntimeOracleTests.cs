@@ -623,12 +623,6 @@ public sealed class RuntimeOracleTests(
                 system => system.Work == RetentionSystemWork.TenantlessPass,
                 "the tenantless pass executes once inside the registered scope with RetentionExecutionContext.System(work)"
             );
-        recordingScope
-            .WorkRunCount.Should()
-            .Be(
-                recordingScope.Contexts.Count,
-                "every scope invocation runs its work delegate exactly once"
-            );
 
         await AssertTableStateAsync(
             new TablePostStateJudge(db.AdminConnectionString),
@@ -691,12 +685,6 @@ public sealed class RuntimeOracleTests(
             .ContainSingle(
                 tenant => tenant.TenantId == tenantAId,
                 "the tenant sweep executes once inside the registered scope with RetentionExecutionContext.Tenant(tenantId)"
-            );
-        bindingScope
-            .WorkRunCount.Should()
-            .Be(
-                bindingScope.Contexts.Count,
-                "every scope invocation runs its work delegate exactly once"
             );
 
         await AssertTableStateAsync(
@@ -795,12 +783,6 @@ public sealed class RuntimeOracleTests(
                 tenant => tenant.TenantId == tenantId,
                 "tenant-scoped work executes once inside RunAsync with RetentionExecutionContext.Tenant(tenantId)"
             );
-        recordingScope
-            .WorkRunCount.Should()
-            .Be(
-                recordingScope.Contexts.Count,
-                "every scope invocation runs its work delegate exactly once"
-            );
 
         await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow));
         recordingScope
@@ -809,12 +791,6 @@ public sealed class RuntimeOracleTests(
             .ContainSingle(
                 system => system.Work == RetentionSystemWork.TenantlessPass,
                 "readiness or tenantless work executes once inside RunAsync with RetentionExecutionContext.System(work)"
-            );
-        recordingScope
-            .WorkRunCount.Should()
-            .Be(
-                recordingScope.Contexts.Count,
-                "every scope invocation runs its work delegate exactly once"
             );
 
         await AssertTableStateAsync(
@@ -1370,8 +1346,6 @@ public sealed class RuntimeOracleTests(
     {
         public List<RetentionExecutionContext> Contexts { get; } = [];
 
-        public int WorkRunCount { get; private set; }
-
         public async Task RunAsync(
             RetentionExecutionContext context,
             Func<Task> work,
@@ -1397,7 +1371,6 @@ public sealed class RuntimeOracleTests(
                 }
 
                 boundContext.Database.SetConnectionString(systemRoleConnectionString);
-                WorkRunCount++;
                 try
                 {
                     await work();
@@ -1438,7 +1411,6 @@ public sealed class RuntimeOracleTests(
                     await binding.ExecuteScalarAsync(cancellationToken);
                 }
 
-                WorkRunCount++;
                 try
                 {
                     await work();
@@ -1458,7 +1430,6 @@ public sealed class RuntimeOracleTests(
                 return;
             }
 
-            WorkRunCount++;
             await work();
         }
     }

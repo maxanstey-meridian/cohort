@@ -18,10 +18,9 @@ invariants:
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_EvaluateDate_for_DateOnly_anchors
   - id: RET-002
     title: Sweeps resolve rules in scope, run two-statement lock-then-hold-check Purge batches across all five mapping shapes with (tableoid, ctid) identity, and mark failed runs explicitly
-    rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF ... SKIP LOCKED (accounting window_count - locked_count in SkippedCount, advancing keyset pagination to the window's MAX(pk), and identifying non-TPT tuples by (tableoid, ctid)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld rows (filtering TPH by nearest-[Retain] discriminator values, deleting TPT sequentially leaf-to-root by parameterized VALUES PK joins while excluding only exact TPT inheritance-link FKs from the fk-graph guard, and aggregating TPC concrete tables into one EntitySweepCount and summary row), and insert deleted record keys into retention_run_rows.
+    rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF ... SKIP LOCKED (accounting window_count - locked_count in SkippedCount, advancing keyset pagination to the window's MAX(pk), and identifying non-TPT tuples by (tableoid, ctid)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld and unblocked rows (filtering TPH by nearest-[Retain] discriminator values, deleting TPT sequentially leaf-to-root by parameterized VALUES PK joins, and aggregating TPC concrete tables into one EntitySweepCount and summary row), and insert deleted record keys into retention_run_rows.
     why: Locking in Statement 1 before checking holds in Statement 2 eliminates the READ COMMITTED PlaceHold race that raised unhandled CH001 while keeping unlocked rows retiring and locked rows accounted without infinite loops, (tableoid, ctid) prevents cross-partition ctid collisions on partitioned tables, leaf-to-root TPT deletes honour RESTRICT/NO ACTION FKs without CTE ordering hazards, in-scope rule resolution exposes active RLS context to tenant rule providers, and explicit failure marking prevents orphaned running rows in retention_runs.
     owner:
-      - PostgresPurgeBatchStore.EnsureTablesSupportedAsync
       - PostgresPurgeBatchStore.ExecuteEntityAsync
       - RetentionSweepService.ExecuteAsync
       - PostgresRetentionRunLedger.FailRunAsync
@@ -39,9 +38,33 @@ invariants:
       - PurgeSqlParityTests.Tpt_dual_marked_sweep_respects_holds_on_base_and_subtype_and_deletes_leaf_to_root
       - PurgeSqlParityTests.Tph_abstract_base_with_all_concrete_subtypes_separately_retained_sweeps_with_zero_counts
       - PurgeSqlParityTests.Tph_dual_marked_sweep_isolates_counts_holds_and_deletes_by_discriminator
-      - PurgeSqlParityTests.Incoming_fk_tables_including_tpt_external_and_non_inheritance_fks_throw_NotImplementedException_before_creating_run
       - SweepPurgeOracleTests.Cap_Ef_Tph_Both
       - SweepPurgeOracleTests.Cap_Ef_Table_Splitting
       - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
     related:
+      - HOLD-001
+  - id: RET-003
+    title: Purge sweeps order entities child-first and enforce post-lock foreign-key blocking before DELETE
+    rule: RetentionSweepService reads the live foreign-key graph per run and orders Purge work items child-first; inside each batch's PostgresUnitOfWork transaction, PostgresPurgeBatchStore locks referenced parent rows, referenced TPT owned descendant rows, and multi-hop cascade intermediate tables with FOR UPDATE before Statement 2's fresh READ COMMITTED snapshot evaluates ForeignKeyBlockingSql predicates across direct and transitive ON DELETE CASCADE chains onto retained rows (with TPH discriminator precision), RESTRICT and NO ACTION edges (including DEFERRABLE INITIALLY DEFERRED), and self-references (clearing one leaf level per run), leaving SET NULL and SET NULL (column_list) non-blocking and giving active holds (HeldCount) precedence over BlockedCount.
+    why: Locking the full referenced footprint with FOR UPDATE before Statement 2's fresh snapshot prevents concurrent child or grandchild INSERT/UPDATE operations from slipping between the blocking check and DELETE, evaluating blocking before DELETE avoids unhandled 23503 errors on RESTRICT and deferred NO ACTION constraints, and blocking retained cascades ensures no retained row is wiped out by a database CASCADE without its own retirement decision.
+    owner:
+      - RetentionSweepService.ExecuteAsync
+      - PostgresPurgeBatchStore.ExecuteEntityAsync
+      - ForeignKeyBlockingSql.BuildPredicate
+      - ForeignKeyBlockingSql.BuildIntermediateLockStatements
+    proof:
+      - PurgeSqlParityTests.Fk_blocking_protects_plain_tpt_external_descendant_association_and_partitioned_leaf_parents
+      - PurgeSqlParityTests.Transitive_cascade_through_unmarked_middle_blocks_until_retained_leaf_purges_child_first
+      - PurgeSqlParityTests.Live_fk_reread_observes_schema_change_from_RESTRICT_to_CASCADE_in_same_host
+      - PurgeSqlParityTests.Composite_non_pk_unique_fk_honours_MATCH_SIMPLE_nulls_and_blocks_full_match
+      - PurgeSqlParityTests.Partial_tph_cascade_child_with_empty_abstract_base_cascades_unmarked_sibling_and_blocks_retained_sibling
+      - PurgeSqlParityTests.Held_and_blocked_parent_counts_in_HeldCount_not_BlockedCount_for_plain_and_tpt
+      - PurgeSqlParityTests.Concurrent_child_insert_and_parent_purge_under_read_committed_never_cascades_over_committed_retained_child
+      - PurgeSqlParityTests.Tpc_entity_fk_blocking_accumulates_BlockedCount_across_concrete_tables
+      - PurgeSqlParityTests.Tpt_ancestor_table_fk_blocking_protects_derived_subtype_and_records_BlockedCount
+      - PurgeSqlParityTests.Pre_statement_2_for_update_locks_guard_multi_hop_intermediates_and_tpt_owned_descendants
+      - PurgeSqlParityTests.Concurrent_grandchild_insert_and_parent_purge_through_unmarked_middle_never_cascades_over_committed_retained_leaf
+      - FkGraphOracleTests
+    related:
+      - REG-004
       - HOLD-001

@@ -1,0 +1,818 @@
+using Cohort.Modules.Registry.Domain;
+using FluentAssertions;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Registry;
+
+public sealed class ForeignKeyGraphPlannerTests
+{
+    private static readonly Guid _idA = Guid.Parse("10000000-0000-0000-0000-000000000001");
+    private static readonly Guid _idB = Guid.Parse("10000000-0000-0000-0000-000000000002");
+    private static readonly Guid _idC = Guid.Parse("10000000-0000-0000-0000-000000000003");
+    private static readonly Guid _idD = Guid.Parse("10000000-0000-0000-0000-000000000004");
+
+    [Fact]
+    public void Empty_inputs_produce_empty_order_and_plans()
+    {
+        var graph = ForeignKeyGraphPlanner.Build([], []);
+
+        graph.ChildFirstEntityOrder.Should().BeEmpty();
+        graph.EntityPlans.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Linear_chain_orders_grandchild_then_child_then_parent()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var child = Entity(_idB, "public", "children");
+        var grandChild = Entity(_idC, "public", "grandchildren");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_parent",
+                "public",
+                "children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_grandchild_child",
+                "public",
+                "grandchildren",
+                ["child_id"],
+                "public",
+                "children",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, child, grandChild], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
+
+        graph
+            .EntityPlans[_idA]
+            .BlockingPaths.Should()
+            .ContainSingle(p =>
+                p.TargetSchema == "public"
+                && p.TargetTable == "parents"
+                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.Hops.Count == 1
+                && p.Hops[0].ChildTable == "children"
+                && p.LeafMatchesAllRows
+            );
+        graph
+            .EntityPlans[_idB]
+            .BlockingPaths.Should()
+            .ContainSingle(p =>
+                p.TargetTable == "children"
+                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.Hops.Count == 1
+                && p.Hops[0].ChildTable == "grandchildren"
+            );
+        graph.EntityPlans[_idC].BlockingPaths.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Diamond_graph_uses_deterministic_tie_breaker_regardless_of_input_order()
+    {
+        var root = Entity(_idA, "public", "roots");
+        var left = Entity(_idB, "public", "alpha_mid");
+        var right = Entity(_idC, "public", "zeta_mid");
+        var bottom = Entity(_idD, "public", "leaves");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_left_root",
+                "public",
+                "alpha_mid",
+                ["root_id"],
+                "public",
+                "roots",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                2,
+                "fk_right_root",
+                "public",
+                "zeta_mid",
+                ["root_id"],
+                "public",
+                "roots",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                3,
+                "fk_bottom_left",
+                "public",
+                "leaves",
+                ["left_id"],
+                "public",
+                "alpha_mid",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                4,
+                "fk_bottom_right",
+                "public",
+                "leaves",
+                ["right_id"],
+                "public",
+                "zeta_mid",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+        };
+
+        var graph1 = ForeignKeyGraphPlanner.Build([root, right, left, bottom], edges);
+        var graph2 = ForeignKeyGraphPlanner.Build([bottom, left, right, root], edges);
+
+        graph1.ChildFirstEntityOrder.Should().Equal(_idD, _idB, _idC, _idA);
+        graph2.ChildFirstEntityOrder.Should().Equal(_idD, _idB, _idC, _idA);
+    }
+
+    [Fact]
+    public void Transitive_unmarked_intermediate_orders_leaf_before_parent_and_emits_two_hop_cascade_path()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var leaf = Entity(_idB, "public", "retained_leaves");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_mid_parent",
+                "public",
+                "unmarked_mid",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_leaf_mid",
+                "public",
+                "retained_leaves",
+                ["mid_id"],
+                "public",
+                "unmarked_mid",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, leaf], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idB, _idA);
+
+        var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
+        path.TargetSchema.Should().Be("public");
+        path.TargetTable.Should().Be("parents");
+        path.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        path.LeafMatchesAllRows.Should().BeTrue();
+        path.LeafPartialTphEntityIds.Should().BeEmpty();
+        path.Hops.Should().HaveCount(2);
+        path.Hops[0].ChildTable.Should().Be("unmarked_mid");
+        path.Hops[0].ParentTable.Should().Be("parents");
+        path.Hops[1].ChildTable.Should().Be("retained_leaves");
+        path.Hops[1].ParentTable.Should().Be("unmarked_mid");
+    }
+
+    [Fact]
+    public void Unmarked_cascade_child_without_retained_descendant_or_restrict_does_not_block()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_unmarked_parent",
+                "public",
+                "unmarked_child",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent], edges);
+
+        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Transitive_cascade_to_restrict_and_no_action_emit_terminal_blocking_paths()
+    {
+        var parent = Entity(_idA, "public", "parents");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_mid_parent",
+                "public",
+                "unmarked_mid",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_r_mid",
+                "public",
+                "restrict_child",
+                ["mid_id"],
+                "public",
+                "unmarked_mid",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                3,
+                "fk_na_mid",
+                "public",
+                "no_action_child",
+                ["mid_id"],
+                "public",
+                "unmarked_mid",
+                ["id"],
+                DomainForeignKeyDeleteAction.NoAction
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent], edges);
+
+        graph.EntityPlans[_idA].BlockingPaths.Should().HaveCount(2);
+
+        var noActionPath = graph.EntityPlans[_idA].BlockingPaths[0];
+        noActionPath.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.NoAction);
+        noActionPath.LeafMatchesAllRows.Should().BeTrue();
+        noActionPath.Hops.Should().HaveCount(2);
+        noActionPath.Hops[1].ChildTable.Should().Be("no_action_child");
+
+        var restrictPath = graph.EntityPlans[_idA].BlockingPaths[1];
+        restrictPath.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        restrictPath.LeafMatchesAllRows.Should().BeTrue();
+        restrictPath.Hops.Should().HaveCount(2);
+        restrictPath.Hops[1].ChildTable.Should().Be("restrict_child");
+    }
+
+    [Fact]
+    public void Partial_tph_leaf_collects_filter_ids_and_continues_walking_for_unmarked_siblings()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var tphSubtype = Entity(_idB, "public", "tph_items", matchesAllRows: false);
+        var grandChild = Entity(_idC, "public", "retained_grandchildren");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tph_parent",
+                "public",
+                "tph_items",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_gc_tph",
+                "public",
+                "retained_grandchildren",
+                ["item_id"],
+                "public",
+                "tph_items",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_restrict_tph",
+                "public",
+                "unmarked_blocker",
+                ["item_id"],
+                "public",
+                "tph_items",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, tphSubtype, grandChild], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
+
+        var paths = graph.EntityPlans[_idA].BlockingPaths;
+        paths.Should().HaveCount(3);
+
+        // 1-hop partial TPH blocking path
+        paths[0].Hops.Should().HaveCount(1);
+        paths[0].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        paths[0].LeafMatchesAllRows.Should().BeFalse();
+        paths[0].LeafPartialTphEntityIds.Should().Equal(_idB);
+
+        // 2-hop continuation through unmarked siblings in tph_items -> retained_grandchildren
+        paths[1].Hops.Should().HaveCount(2);
+        paths[1].Hops[1].ChildTable.Should().Be("retained_grandchildren");
+        paths[1].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        paths[1].LeafMatchesAllRows.Should().BeTrue();
+
+        // 2-hop continuation through unmarked siblings in tph_items -> unmarked_blocker (RESTRICT)
+        paths[2].Hops.Should().HaveCount(2);
+        paths[2].Hops[1].ChildTable.Should().Be("unmarked_blocker");
+        paths[2].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        paths[2].LeafMatchesAllRows.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Full_table_owner_alongside_partial_tph_owner_sets_LeafMatchesAllRows_and_stops_walk()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var tphBase = Entity(_idB, "public", "tph_items", matchesAllRows: true);
+        var tphSub = Entity(_idC, "public", "tph_items", matchesAllRows: false);
+        var grandChild = Entity(_idD, "public", "retained_grandchildren");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tph_parent",
+                "public",
+                "tph_items",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_gc_tph",
+                "public",
+                "retained_grandchildren",
+                ["item_id"],
+                "public",
+                "tph_items",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, tphBase, tphSub, grandChild], edges);
+
+        var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
+        path.Hops.Should().HaveCount(1);
+        path.LeafMatchesAllRows.Should().BeTrue();
+        path.LeafPartialTphEntityIds.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Intra_entity_tpt_inheritance_link_is_excluded_while_external_fks_and_other_entity_transitives_are_preserved()
+    {
+        var tptLink = new DomainTptInheritanceLink(
+            "public",
+            "tpt_sub",
+            ["id"],
+            "public",
+            "tpt_base",
+            ["id"]
+        );
+
+        var tptEntity = new RetainedEntityGraphInput(
+            _idA,
+            "public",
+            "tpt_sub",
+            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_sub")],
+            MatchesAllRowsInPhysicalTable: true,
+            TptHierarchyLinks: [tptLink]
+        );
+        var externalParent = Entity(_idB, "public", "external_parents");
+
+        var edges = new[]
+        {
+            // Intra-entity TPT inheritance link
+            Edge(
+                1,
+                "fk_tpt_sub_base",
+                "public",
+                "tpt_sub",
+                ["id"],
+                "public",
+                "tpt_base",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            // External FK referencing TPT base
+            Edge(
+                2,
+                "fk_ext_base",
+                "public",
+                "ext_ref_base",
+                ["base_id"],
+                "public",
+                "tpt_base",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            // External FK referencing TPT derived
+            Edge(
+                3,
+                "fk_ext_sub",
+                "public",
+                "ext_ref_sub",
+                ["sub_id"],
+                "public",
+                "tpt_sub",
+                ["id"],
+                DomainForeignKeyDeleteAction.NoAction
+            ),
+            // External parent cascading into TPT base (kept for externalParent)
+            Edge(
+                4,
+                "fk_base_extparent",
+                "public",
+                "tpt_base",
+                ["parent_id"],
+                "public",
+                "external_parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([tptEntity, externalParent], edges);
+
+        // tptEntity runs before externalParent because tpt_base references external_parents
+        graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
+
+        // tptEntity excludes fk_tpt_sub_base, keeps fk_ext_base and fk_ext_sub
+        var tptPaths = graph.EntityPlans[_idA].BlockingPaths;
+        tptPaths.Should().HaveCount(2);
+        tptPaths[0].TargetTable.Should().Be("tpt_base");
+        tptPaths[0].Hops[0].ChildTable.Should().Be("ext_ref_base");
+        tptPaths[0].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        tptPaths[1].TargetTable.Should().Be("tpt_sub");
+        tptPaths[1].Hops[0].ChildTable.Should().Be("ext_ref_sub");
+        tptPaths[1].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.NoAction);
+
+        // externalParent is blocked by cascade into retained tpt_base
+        var extParentPaths = graph.EntityPlans[_idB].BlockingPaths;
+        extParentPaths
+            .Should()
+            .ContainSingle(p =>
+                p.TargetTable == "external_parents"
+                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.Hops.Count == 1
+                && p.Hops[0].ChildTable == "tpt_base"
+            );
+    }
+
+    [Fact]
+    public void Unmarked_tpt_base_preserves_transitive_cascade_to_retained_subtype()
+    {
+        // Premise: externalParent <-(CASCADE)- unmarked_tpt_base <-(CASCADE)- retained_tpt_sub
+        var tptLink = new DomainTptInheritanceLink(
+            "public",
+            "tpt_sub",
+            ["id"],
+            "public",
+            "tpt_base",
+            ["id"]
+        );
+        var retainedSub = new RetainedEntityGraphInput(
+            _idA,
+            "public",
+            "tpt_sub",
+            [new DomainTableRef("public", "tpt_sub")],
+            MatchesAllRowsInPhysicalTable: true,
+            TptHierarchyLinks: [tptLink]
+        );
+        var externalParent = Entity(_idB, "public", "external_parents");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_base_parent",
+                "public",
+                "tpt_base",
+                ["parent_id"],
+                "public",
+                "external_parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_sub_base",
+                "public",
+                "tpt_sub",
+                ["id"],
+                "public",
+                "tpt_base",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([retainedSub, externalParent], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
+        var path = graph.EntityPlans[_idB].BlockingPaths.Should().ContainSingle().Subject;
+        path.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        path.Hops.Should().HaveCount(2);
+        path.Hops[0].ChildTable.Should().Be("tpt_base");
+        path.Hops[1].ChildTable.Should().Be("tpt_sub");
+    }
+
+    [Fact]
+    public void Self_reference_flags_IsSelfReference_terminates_after_one_hop_and_does_not_create_ordering_cycle()
+    {
+        var node = Entity(_idA, "public", "nodes");
+        var root = Entity(_idB, "public", "roots");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_node_self_cascade",
+                "public",
+                "nodes",
+                ["parent_node_id"],
+                "public",
+                "nodes",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_node_self_restrict",
+                "public",
+                "nodes",
+                ["owner_node_id"],
+                "public",
+                "nodes",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                3,
+                "fk_node_root",
+                "public",
+                "nodes",
+                ["root_id"],
+                "public",
+                "roots",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([root, node], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
+
+        var nodePaths = graph.EntityPlans[_idA].BlockingPaths;
+        nodePaths.Should().HaveCount(2);
+        nodePaths.Should().OnlyContain(p => p.Hops.Count == 1 && p.Hops[0].IsSelfReference);
+        nodePaths
+            .Select(p => p.TriggeringAction)
+            .Should()
+            .Contain([DomainForeignKeyDeleteAction.Cascade, DomainForeignKeyDeleteAction.Restrict]);
+    }
+
+    [Fact]
+    public void Unmarked_cascade_cycle_terminates_without_infinite_loop()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_u1_parent",
+                "public",
+                "u1",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_u2_u1",
+                "public",
+                "u2",
+                ["u1_id"],
+                "public",
+                "u1",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_u1_u2",
+                "public",
+                "u1",
+                ["u2_id"],
+                "public",
+                "u2",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent], edges);
+
+        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Multi_entity_cycle_breaks_deterministically_and_emits_every_entity_once()
+    {
+        var alpha = Entity(_idA, "public", "alpha");
+        var beta = Entity(_idB, "public", "beta");
+        var gamma = Entity(_idC, "public", "gamma");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_alpha_beta",
+                "public",
+                "alpha",
+                ["beta_id"],
+                "public",
+                "beta",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                2,
+                "fk_beta_gamma",
+                "public",
+                "beta",
+                ["gamma_id"],
+                "public",
+                "gamma",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                3,
+                "fk_gamma_alpha",
+                "public",
+                "gamma",
+                ["alpha_id"],
+                "public",
+                "alpha",
+                ["id"],
+                DomainForeignKeyDeleteAction.Restrict
+            ),
+        };
+
+        var graph1 = ForeignKeyGraphPlanner.Build([gamma, beta, alpha], edges);
+        var graph2 = ForeignKeyGraphPlanner.Build([alpha, gamma, beta], edges);
+
+        // Cycle breaks at smallest remaining (public, alpha), dropping beta then gamma to 0.
+        graph1.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC);
+        graph2.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC);
+    }
+
+    [Fact]
+    public void Multiple_distinct_fks_between_same_tables_produce_distinct_ordered_blocking_paths()
+    {
+        var parent = Entity(_idA, "public", "users");
+        var child = Entity(_idB, "public", "audit_entries");
+
+        var edges = new[]
+        {
+            Edge(
+                2,
+                "fk_updated_by",
+                "public",
+                "audit_entries",
+                ["updated_by_id"],
+                "public",
+                "users",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                1,
+                "fk_created_by",
+                "public",
+                "audit_entries",
+                ["created_by_id"],
+                "public",
+                "users",
+                ["id"],
+                DomainForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, child], edges);
+
+        var paths = graph.EntityPlans[_idA].BlockingPaths;
+        paths.Should().HaveCount(2);
+        paths[0].Hops[0].ChildColumns.Should().Equal("created_by_id");
+        paths[1].Hops[0].ChildColumns.Should().Equal("updated_by_id");
+    }
+
+    [Fact]
+    public void SetNull_and_SetDefault_order_child_first_without_emitting_blocking_paths()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var setNullChild = Entity(_idB, "public", "set_null_children");
+        var setDefaultChild = Entity(_idC, "public", "set_default_children");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_sn",
+                "public",
+                "set_null_children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.SetNull
+            ),
+            Edge(
+                2,
+                "fk_sd",
+                "public",
+                "set_default_children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                DomainForeignKeyDeleteAction.SetDefault
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, setNullChild, setDefaultChild], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
+        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+    }
+
+    private static RetainedEntityGraphInput Entity(
+        Guid id,
+        string schema,
+        string table,
+        bool matchesAllRows = true
+    ) => new(id, schema, table, [new DomainTableRef(schema, table)], matchesAllRows, []);
+
+    private static RawForeignKeyEdge Edge(
+        uint oid,
+        string name,
+        string childSchema,
+        string childTable,
+        IReadOnlyList<string> childColumns,
+        string parentSchema,
+        string parentTable,
+        IReadOnlyList<string> parentColumns,
+        DomainForeignKeyDeleteAction action
+    ) =>
+        new(
+            oid,
+            name,
+            childSchema,
+            childTable,
+            childSchema,
+            childTable,
+            childColumns,
+            parentSchema,
+            parentTable,
+            parentSchema,
+            parentTable,
+            parentColumns,
+            action,
+            IsDeferrable: false,
+            InitiallyDeferred: false,
+            SetNullColumns: null
+        );
+}

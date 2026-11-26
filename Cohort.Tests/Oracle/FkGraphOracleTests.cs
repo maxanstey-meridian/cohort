@@ -13,11 +13,10 @@ using static Cohort.Tests.Support.TestSqlHelpers;
 namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/fk-graph.oracle.yaml (Decision D1). All five rows are
-// shortfall (Decision D3): each carries [Trait("OracleStatus", "shortfall")], asserts the locked
-// expect, and fails plainly against today's StubRetentionSweep. Test method names normalise
-// (lowercase, alphanumeric only) to their row ids (Decision D4). Every scenario wires
-// ConfigureCohortTables("cohort") into its host model so the cohort ledger and hold tables exist
-// for the sweep and the hold port (Decision D2: the locked oracle files are never edited).
+// active: each asserts the locked expect against the real PostgreSQL FK-graph Purge sweep. Test
+// method names normalise (lowercase, alphanumeric only) to their row ids (Decision D4). Every
+// scenario wires ConfigureCohortTables("cohort") into its host model so the cohort ledger and
+// hold tables exist for the sweep and the hold port.
 [Collection(PostgresCollection.Name)]
 public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
 {
@@ -28,10 +27,9 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     private const string CascadeParentEntityId = "30000000-0000-0000-0000-000000000031";
     private const string CascadeChildEntityId = "30000000-0000-0000-0000-000000000032";
 
-    // --- Shortfall rows: locked expects that today's Phase 0 stub does not deliver yet. ---
+    // --- Active rows: locked expects verified against live PostgreSQL FK-graph sweeps. ---
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_Cascade()
     {
         // Parent 1 is referenced by a not-due retained child, parent 2 by a held retained child,
@@ -207,7 +205,6 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_No_Action()
     {
         // Parent 1 is due while its non-deferrable referencing child row is not; parent 2 is due
@@ -348,7 +345,6 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_Restrict()
     {
         // Parent 1 is due while its referencing child rows are not being retired, so the
@@ -474,7 +470,6 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_Set_Null()
     {
         // Parent 1 is due with child rows referencing it; parent 2 is not due and its child
@@ -562,7 +557,6 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_Set_Null_Cols()
     {
         // The column-list foreign key names only ("OwnerId") of the child's referencing

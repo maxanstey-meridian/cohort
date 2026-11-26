@@ -7,16 +7,12 @@ internal sealed record PurgeEntityWorkItem(
     RetainedEntityMetadata Entity,
     RetentionRule Rule,
     DateTimeOffset EffectiveCutoffUtc,
-    DateOnly EffectiveCutoffDate
+    DateOnly EffectiveCutoffDate,
+    IReadOnlyList<BlockingForeignKeyPath> BlockingPaths
 );
 
 internal interface IPurgeBatchStore
 {
-    public Task EnsureTablesSupportedAsync(
-        IReadOnlyList<RetainedEntityMetadata> entities,
-        CancellationToken cancellationToken = default
-    );
-
     public Task<EntitySweepCount> ExecuteEntityAsync(
         string cohortSchema,
         Guid runId,

@@ -9,6 +9,7 @@ namespace Cohort.Modules.Retention.Application;
 
 internal sealed class RetentionSweepService(
     ICohortReadiness readiness,
+    IForeignKeyGraphReader foreignKeyGraphReader,
     IRetentionRunLedger ledger,
     IPurgeBatchStore purgeBatchStore,
     IRetentionExecutionScope executionScope,
@@ -99,17 +100,46 @@ internal sealed class RetentionSweepService(
                                 entity,
                                 rule,
                                 effectiveCutoffUtc,
-                                effectiveCutoffDate
+                                effectiveCutoffDate,
+                                BlockingPaths: []
                             )
                         );
                     }
 
-                    await purgeBatchStore
-                        .EnsureTablesSupportedAsync(
-                            workItems.Select(w => w.Entity).ToList(),
-                            cancellationToken
-                        )
+                    var fkGraph = await foreignKeyGraphReader
+                        .ReadAsync(registry, cancellationToken)
                         .ConfigureAwait(false);
+
+                    var workItemsByEntityId = new Dictionary<Guid, PurgeEntityWorkItem>(
+                        workItems.Count
+                    );
+                    foreach (var workItem in workItems)
+                    {
+                        var blockingPaths = fkGraph.EntityPlans.TryGetValue(
+                            workItem.Entity.EntityId,
+                            out var entityPlan
+                        )
+                            ? entityPlan.BlockingPaths
+                            : [];
+                        workItemsByEntityId[workItem.Entity.EntityId] = workItem with
+                        {
+                            BlockingPaths = blockingPaths,
+                        };
+                    }
+
+                    var orderedWorkItems = new List<PurgeEntityWorkItem>(workItems.Count);
+                    foreach (var entityId in fkGraph.ChildFirstEntityOrder)
+                    {
+                        if (workItemsByEntityId.Remove(entityId, out var orderedItem))
+                        {
+                            orderedWorkItems.Add(orderedItem);
+                        }
+                    }
+
+                    foreach (var remaining in workItemsByEntityId.Values)
+                    {
+                        orderedWorkItems.Add(remaining);
+                    }
 
                     startedAt = timeProvider.GetUtcNow().ToUniversalTime();
                     runId = await ledger
@@ -124,7 +154,7 @@ internal sealed class RetentionSweepService(
 
                     try
                     {
-                        foreach (var item in workItems)
+                        foreach (var item in orderedWorkItems)
                         {
                             var count = await purgeBatchStore
                                 .ExecuteEntityAsync(

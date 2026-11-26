@@ -204,9 +204,25 @@ internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbC
                 );
             }
 
+            List<DomainTableRef> ownedTables;
             var tptLinks = new List<DomainTptInheritanceLink>();
             if (entity.TptHierarchy is not null)
             {
+                ownedTables = new List<DomainTableRef>(
+                    1 + entity.TptHierarchy.OwnedDescendantTables.Count
+                );
+                if (entity.Schema is not null && entity.TableName is not null)
+                {
+                    ownedTables.Add(new DomainTableRef(entity.Schema, entity.TableName));
+                }
+
+                foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
+                {
+                    ownedTables.Add(
+                        new DomainTableRef(ownedDescendant.Schema, ownedDescendant.TableName)
+                    );
+                }
+
                 foreach (var link in entity.TptHierarchy.InheritanceLinks)
                 {
                     tptLinks.Add(
@@ -221,6 +237,10 @@ internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbC
                     );
                 }
             }
+            else
+            {
+                ownedTables = physicalTables;
+            }
 
             var matchesAllRows = entity.TphFilter is null || entity.TphFilter.MatchesAllRows;
             if (!matchesAllRows && entity.TphFilter is not null)
@@ -234,6 +254,7 @@ internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbC
                     entity.Schema,
                     entity.TableName,
                     physicalTables,
+                    ownedTables,
                     matchesAllRows,
                     tptLinks
                 )

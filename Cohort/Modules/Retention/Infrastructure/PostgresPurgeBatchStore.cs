@@ -1082,22 +1082,33 @@ internal sealed class PostgresPurgeBatchStore(
         var preClassifyLockSqls = new List<string>();
         if (hasBlockingCheck)
         {
-            foreach (var descIdx in referencedDescendants)
+            if (referencedDescendants.Count > 0)
             {
-                var desc = hierarchy.OwnedDescendantTables[descIdx];
-                var descJoin = BuildTptPkJoin("d", desc.PrimaryKeyColumns, plan.QuotedPkOnT);
-                preClassifyLockSqls.Add(
-                    $"""
-                    SELECT 1
-                    FROM unnest(@lockedTableOids, @lockedCtids) AS u(row_tableoid, row_ctid)
-                    JOIN {plan.QualifiedOwningTable} t
-                      ON t.tableoid = u.row_tableoid::oid
-                     AND t.ctid = u.row_ctid::tid
-                    JOIN {QualifyTable(desc.Schema, desc.TableName)} d
-                      ON {descJoin}
-                    FOR UPDATE OF d;
-                    """
+                // OwnedDescendantTables is ordered deepest-first for leaf-to-root deletion;
+                // pre-classify FOR UPDATE locking must include every intermediate unmarked
+                // owned descendant between the owning table and any targeted descendant, and
+                // acquire locks root-to-leaf (ascending inheritance depth).
+                var descendantsToLock = ExpandOwnedDescendantsToLock(
+                    hierarchy,
+                    referencedDescendants
                 );
+                foreach (var descIdx in descendantsToLock.Reverse())
+                {
+                    var desc = hierarchy.OwnedDescendantTables[descIdx];
+                    var descJoin = BuildTptPkJoin("d", desc.PrimaryKeyColumns, plan.QuotedPkOnT);
+                    preClassifyLockSqls.Add(
+                        $"""
+                        SELECT 1
+                        FROM unnest(@lockedTableOids, @lockedCtids) AS u(row_tableoid, row_ctid)
+                        JOIN {plan.QualifiedOwningTable} t
+                          ON t.tableoid = u.row_tableoid::oid
+                         AND t.ctid = u.row_ctid::tid
+                        JOIN {QualifyTable(desc.Schema, desc.TableName)} d
+                          ON {descJoin}
+                        FOR UPDATE OF d;
+                        """
+                    );
+                }
             }
 
             var quotedPkOnP = new string[pkCount];
@@ -1964,6 +1975,59 @@ internal sealed class PostgresPurgeBatchStore(
             DeferredCount: totals.Deferred,
             BlockedCount: totals.Blocked
         );
+
+    private static SortedSet<int> ExpandOwnedDescendantsToLock(
+        TptHierarchyMetadata hierarchy,
+        SortedSet<int> referencedDescendants
+    )
+    {
+        var result = new SortedSet<int>(referencedDescendants);
+        var queue = new Queue<(string Schema, string Table)>();
+        foreach (var idx in referencedDescendants)
+        {
+            var desc = hierarchy.OwnedDescendantTables[idx];
+            queue.Enqueue((desc.Schema, desc.TableName));
+        }
+
+        while (queue.Count > 0)
+        {
+            var (childSchema, childTable) = queue.Dequeue();
+            for (var i = 0; i < hierarchy.InheritanceLinks.Count; i++)
+            {
+                var link = hierarchy.InheritanceLinks[i];
+                if (
+                    !string.Equals(link.ChildSchema, childSchema, StringComparison.Ordinal)
+                    || !string.Equals(link.ChildTable, childTable, StringComparison.Ordinal)
+                )
+                {
+                    continue;
+                }
+
+                for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
+                {
+                    var candidate = hierarchy.OwnedDescendantTables[j];
+                    if (
+                        string.Equals(candidate.Schema, link.ParentSchema, StringComparison.Ordinal)
+                        && string.Equals(
+                            candidate.TableName,
+                            link.ParentTable,
+                            StringComparison.Ordinal
+                        )
+                    )
+                    {
+                        if (result.Add(j))
+                        {
+                            queue.Enqueue((candidate.Schema, candidate.TableName));
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
 
     private static string QualifyTable(string schema, string table) =>
         $"{CohortHoldGuardSql.QuoteIdentifier(schema)}.{CohortHoldGuardSql.QuoteIdentifier(table)}";

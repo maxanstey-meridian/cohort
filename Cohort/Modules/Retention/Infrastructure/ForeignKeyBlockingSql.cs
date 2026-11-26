@@ -80,6 +80,7 @@ internal static class ForeignKeyBlockingSql
             for (var h = 1; h < path.Hops.Count; h++)
             {
                 var hop = path.Hops[h];
+                var prevHop = path.Hops[h - 1];
                 var hopAlias = $"fk_p{pathId}_h{h.ToString(CultureInfo.InvariantCulture)}";
                 var prevAlias = $"fk_p{pathId}_h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
 
@@ -95,6 +96,23 @@ internal static class ForeignKeyBlockingSql
                     prevAlias,
                     hop.ParentColumns
                 );
+
+                if (
+                    !SchemaTableEquals(
+                        hop.ParentSchema,
+                        hop.ParentTable,
+                        prevHop.ChildSchema,
+                        prevHop.ChildTable
+                    )
+                )
+                {
+                    AppendPartitionSubtreeFilter(
+                        fromBuilder,
+                        prevAlias,
+                        hop.ParentSchema,
+                        hop.ParentTable
+                    );
+                }
 
                 if (hop.IsSelfReference)
                 {
@@ -118,6 +136,23 @@ internal static class ForeignKeyBlockingSql
                 parentAlias,
                 hop0.ParentColumns
             );
+
+            if (
+                !SchemaTableEquals(
+                    hop0.ParentSchema,
+                    hop0.ParentTable,
+                    path.TargetSchema,
+                    path.TargetTable
+                )
+            )
+            {
+                AppendPartitionSubtreeFilter(
+                    whereBuilder,
+                    parentAlias,
+                    hop0.ParentSchema,
+                    hop0.ParentTable
+                );
+            }
 
             if (hop0.IsSelfReference)
             {
@@ -272,6 +307,27 @@ internal static class ForeignKeyBlockingSql
                     sql.Append(" ON ");
                     AppendColumnJoin(sql, hopAlias, hop.ChildColumns, prevAlias, hop.ParentColumns);
 
+                    var expectedParentSchema =
+                        h == 0 ? path.TargetSchema : path.Hops[h - 1].ChildSchema;
+                    var expectedParentTable =
+                        h == 0 ? path.TargetTable : path.Hops[h - 1].ChildTable;
+                    if (
+                        !SchemaTableEquals(
+                            hop.ParentSchema,
+                            hop.ParentTable,
+                            expectedParentSchema,
+                            expectedParentTable
+                        )
+                    )
+                    {
+                        AppendPartitionSubtreeFilter(
+                            sql,
+                            prevAlias,
+                            hop.ParentSchema,
+                            hop.ParentTable
+                        );
+                    }
+
                     if (hop.IsSelfReference)
                     {
                         sql.Append(" AND (");
@@ -342,6 +398,33 @@ internal static class ForeignKeyBlockingSql
             builder.Append('.');
             builder.Append(CohortHoldGuardSql.QuoteIdentifier(parentColumns[c]));
         }
+    }
+
+    private static bool SchemaTableEquals(
+        string schemaA,
+        string tableA,
+        string schemaB,
+        string tableB
+    ) =>
+        string.Equals(schemaA, schemaB, StringComparison.Ordinal)
+        && string.Equals(tableA, tableB, StringComparison.Ordinal);
+
+    private static void AppendPartitionSubtreeFilter(
+        StringBuilder builder,
+        string targetAlias,
+        string targetSchema,
+        string targetTable
+    )
+    {
+        var escapedRegclass = QualifyTable(targetSchema, targetTable)
+            .Replace("'", "''", StringComparison.Ordinal);
+        builder.Append(" AND ");
+        builder.Append(targetAlias);
+        builder.Append(".tableoid IN (WITH RECURSIVE __cohort_part_tree(oid) AS (SELECT '");
+        builder.Append(escapedRegclass);
+        builder.Append(
+            "'::regclass::oid UNION ALL SELECT inh.inhrelid FROM pg_catalog.pg_inherits inh JOIN __cohort_part_tree pt ON inh.inhparent = pt.oid) SELECT oid FROM __cohort_part_tree)"
+        );
     }
 
     private static string QualifyTable(string schema, string table) =>

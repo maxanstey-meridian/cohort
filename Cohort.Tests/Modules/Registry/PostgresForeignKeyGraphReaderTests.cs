@@ -23,6 +23,17 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
     private static readonly Guid _partitionedParentId = Guid.Parse(
         "f1000000-0000-0000-0000-000000000003"
     );
+    private static readonly Guid _partitionedChildId = Guid.Parse(
+        "f1000000-0000-0000-0000-000000000004"
+    );
+    private static readonly Guid _partitionedLeafTargetId = Guid.Parse(
+        "f1000000-0000-0000-0000-000000000005"
+    );
+    private static readonly Guid _tptAlphaParentId = Guid.Parse(
+        "f1000000-0000-0000-0000-000000000006"
+    );
+    private static readonly Guid _tptSubAId = Guid.Parse("f1000000-0000-0000-0000-000000000007");
+    private static readonly Guid _tptSubBId = Guid.Parse("f1000000-0000-0000-0000-000000000008");
 
     [Fact]
     public async Task Reads_all_delete_actions_deferrable_and_confdelsetcols_via_DI()
@@ -185,10 +196,17 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
             CREATE TABLE part_parents_p1 PARTITION OF part_parents FOR VALUES IN (1);
             CREATE TABLE part_parents_p2 PARTITION OF part_parents FOR VALUES IN (2);
 
+            CREATE TABLE alpha_part_leaf_targets (
+                id uuid PRIMARY KEY,
+                created_at timestamptz NOT NULL
+            );
+
             CREATE TABLE part_children (
                 id uuid NOT NULL,
                 parent_id uuid NOT NULL,
+                leaf_target_id uuid NULL,
                 bucket int NOT NULL,
+                created_at timestamptz NOT NULL,
                 PRIMARY KEY (id, bucket),
                 CONSTRAINT fk_part_child_parent FOREIGN KEY (parent_id, bucket)
                     REFERENCES part_parents (id, bucket) ON DELETE RESTRICT
@@ -196,6 +214,10 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
 
             CREATE TABLE part_children_p1 PARTITION OF part_children FOR VALUES IN (1);
             CREATE TABLE part_children_p2 PARTITION OF part_children FOR VALUES IN (2);
+
+            ALTER TABLE part_children_p1
+                ADD CONSTRAINT fk_leaf_child_to_target FOREIGN KEY (leaf_target_id)
+                REFERENCES alpha_part_leaf_targets (id) ON DELETE CASCADE;
 
             CREATE TABLE leaf_ref_children (
                 id uuid PRIMARY KEY,
@@ -219,8 +241,8 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         var graph = await reader.ReadAsync(registry);
 
         // Cloned partition constraints on part_children_p1 / part_children_p2 (conparentid != 0)
-        // are excluded.
-        graph.Edges.Should().HaveCount(2);
+        // are excluded; direct leaf-partition FK fk_leaf_child_to_target (conparentid == 0) stays.
+        graph.Edges.Should().HaveCount(3);
 
         var rootEdge = graph
             .Edges.Should()
@@ -231,20 +253,112 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         rootEdge.ParentTable.Should().Be("part_parents");
         rootEdge.ParentRootTable.Should().Be("part_parents");
 
-        var leafEdge = graph
+        var leafParentEdge = graph
             .Edges.Should()
             .ContainSingle(e => e.ConstraintName == "fk_leaf_target")
             .Subject;
-        leafEdge.ChildTable.Should().Be("leaf_ref_children");
-        leafEdge.ParentTable.Should().Be("part_parents_p1");
-        leafEdge.ParentRootTable.Should().Be("part_parents");
+        leafParentEdge.ChildTable.Should().Be("leaf_ref_children");
+        leafParentEdge.ChildRootTable.Should().Be("leaf_ref_children");
+        leafParentEdge.ParentTable.Should().Be("part_parents_p1");
+        leafParentEdge.ParentRootTable.Should().Be("part_parents");
 
-        // Both edges map onto the partitioned parent entity's blocking plan.
-        var plan = graph.EntityPlans[_partitionedParentId];
-        plan.BlockingPaths.Should().HaveCount(2);
-        plan.BlockingPaths.Select(p => p.Hops[0].ChildTable)
+        var leafChildEdge = graph
+            .Edges.Should()
+            .ContainSingle(e => e.ConstraintName == "fk_leaf_child_to_target")
+            .Subject;
+        leafChildEdge.ChildTable.Should().Be("part_children_p1");
+        leafChildEdge.ChildRootTable.Should().Be("part_children");
+        leafChildEdge.ParentTable.Should().Be("alpha_part_leaf_targets");
+        leafChildEdge.ParentRootTable.Should().Be("alpha_part_leaf_targets");
+
+        // Child root resolution orders part_children before alpha_part_leaf_targets (despite
+        // alphabetical order) and before part_parents.
+        graph
+            .ChildFirstEntityOrder.Should()
+            .Equal(_partitionedChildId, _partitionedLeafTargetId, _partitionedParentId);
+
+        // Both parent-side edges map onto the partitioned parent entity's blocking plan.
+        var parentPlan = graph.EntityPlans[_partitionedParentId];
+        parentPlan.BlockingPaths.Should().HaveCount(2);
+        parentPlan
+            .BlockingPaths.Select(p => p.Hops[0].ChildTable)
             .Should()
             .Equal("leaf_ref_children", "part_children");
+
+        // Child root resolution maps part_children_p1 CASCADE onto alpha_part_leaf_targets' plan.
+        var leafTargetPlan = graph.EntityPlans[_partitionedLeafTargetId];
+        var leafTargetPath = leafTargetPlan.BlockingPaths.Should().ContainSingle().Subject;
+        leafTargetPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
+        leafTargetPath.LeafMatchesAllRows.Should().BeTrue();
+        leafTargetPath.Hops.Should().ContainSingle();
+        leafTargetPath.Hops[0].ChildTable.Should().Be("part_children_p1");
+        leafTargetPath.Hops[0].ParentTable.Should().Be("alpha_part_leaf_targets");
+    }
+
+    [Fact]
+    public async Task Reads_tpt_hierarchy_with_unmarked_base_and_two_retained_subtypes_without_false_cycles_or_base_ownership()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+
+        await ExecuteSqlAsync(
+            database.MigratorConnectionString,
+            """
+            CREATE TABLE alpha_ext_parents (
+                id uuid PRIMARY KEY,
+                created_at timestamptz NOT NULL
+            );
+
+            CREATE TABLE tpt_bases (
+                id uuid PRIMARY KEY,
+                parent_id uuid NOT NULL,
+                created_at timestamptz NOT NULL,
+                CONSTRAINT fk_tpt_base_parent FOREIGN KEY (parent_id)
+                    REFERENCES alpha_ext_parents (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE tpt_sub_a (
+                id uuid PRIMARY KEY,
+                CONSTRAINT fk_tpt_sub_a_base FOREIGN KEY (id)
+                    REFERENCES tpt_bases (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE tpt_sub_b (
+                id uuid PRIMARY KEY,
+                CONSTRAINT fk_tpt_sub_b_base FOREIGN KEY (id)
+                    REFERENCES tpt_bases (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE tpt_sub_unmarked (
+                id uuid PRIMARY KEY,
+                CONSTRAINT fk_tpt_sub_unmarked_base FOREIGN KEY (id)
+                    REFERENCES tpt_bases (id) ON DELETE CASCADE
+            );
+            """
+        );
+
+        await using var provider = BuildServiceProvider<TptFkReaderDbContext>(
+            database.MigratorConnectionString
+        );
+        await using var scope = provider.CreateAsyncScope();
+        var reader = scope.ServiceProvider.GetRequiredService<IForeignKeyGraphReader>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<TptFkReaderDbContext>();
+        var options = scope.ServiceProvider.GetRequiredService<CohortOptions>();
+        var registry = EfRetentionRegistry.Build(dbContext.Model, options);
+
+        var graph = await reader.ReadAsync(registry);
+
+        // Both retained subtypes run before alpha_ext_parents without a false TPT cycle.
+        graph.ChildFirstEntityOrder.Should().Equal(_tptSubAId, _tptSubBId, _tptAlphaParentId);
+
+        // Unmarked tpt_bases is not treated as a full-table owner: alpha_ext_parents gets two
+        // 2-hop CASCADE paths (tpt_bases -> tpt_sub_a and tpt_bases -> tpt_sub_b) and no 1-hop.
+        var parentPaths = graph.EntityPlans[_tptAlphaParentId].BlockingPaths;
+        parentPaths.Should().HaveCount(2);
+        parentPaths[0].Hops.Select(h => h.ChildTable).Should().Equal("tpt_bases", "tpt_sub_a");
+        parentPaths[1].Hops.Select(h => h.ChildTable).Should().Equal("tpt_bases", "tpt_sub_b");
+
+        graph.EntityPlans[_tptSubAId].BlockingPaths.Should().BeEmpty();
+        graph.EntityPlans[_tptSubBId].BlockingPaths.Should().BeEmpty();
     }
 
     [Fact]
@@ -377,6 +491,30 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         public DateTimeOffset CreatedAt { get; set; }
     }
 
+    [Retain("part-child", nameof(PartitionedChildEntity.CreatedAt))]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000004")]
+    private sealed class PartitionedChildEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid ParentId { get; set; }
+
+        public Guid? LeafTargetId { get; set; }
+
+        public int Bucket { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("part-leaf-target", nameof(PartitionedLeafTargetEntity.CreatedAt))]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000005")]
+    private sealed class PartitionedLeafTargetEntity
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
     private sealed class PartitionedFkReaderDbContext(
         DbContextOptions<PartitionedFkReaderDbContext> options
     ) : DbContext(options)
@@ -391,6 +529,82 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
                 b.Property(e => e.Bucket).HasColumnName("bucket");
                 b.Property(e => e.CreatedAt).HasColumnName("created_at");
             });
+
+            modelBuilder.Entity<PartitionedChildEntity>(b =>
+            {
+                b.ToTable("part_children");
+                b.HasKey(e => new { e.Id, e.Bucket });
+                b.Property(e => e.Id).HasColumnName("id");
+                b.Property(e => e.ParentId).HasColumnName("parent_id");
+                b.Property(e => e.LeafTargetId).HasColumnName("leaf_target_id");
+                b.Property(e => e.Bucket).HasColumnName("bucket");
+                b.Property(e => e.CreatedAt).HasColumnName("created_at");
+            });
+
+            modelBuilder.Entity<PartitionedLeafTargetEntity>(b =>
+            {
+                b.ToTable("alpha_part_leaf_targets");
+                b.HasKey(e => e.Id);
+                b.Property(e => e.Id).HasColumnName("id");
+                b.Property(e => e.CreatedAt).HasColumnName("created_at");
+            });
+        }
+    }
+
+    [Retain("tpt-alpha-parent", nameof(TptAlphaParentEntity.CreatedAt))]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000006")]
+    private sealed class TptAlphaParentEntity
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private abstract class TptUnmarkedBaseEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid ParentId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("tpt-sub-a", nameof(TptUnmarkedBaseEntity.CreatedAt))]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000007")]
+    private sealed class TptSubAEntity : TptUnmarkedBaseEntity;
+
+    [Retain("tpt-sub-b", nameof(TptUnmarkedBaseEntity.CreatedAt))]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000008")]
+    private sealed class TptSubBEntity : TptUnmarkedBaseEntity;
+
+    private sealed class TptSubUnmarkedEntity : TptUnmarkedBaseEntity;
+
+    private sealed class TptFkReaderDbContext(DbContextOptions<TptFkReaderDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptAlphaParentEntity>(b =>
+            {
+                b.ToTable("alpha_ext_parents");
+                b.HasKey(e => e.Id);
+                b.Property(e => e.Id).HasColumnName("id");
+                b.Property(e => e.CreatedAt).HasColumnName("created_at");
+            });
+
+            modelBuilder.Entity<TptUnmarkedBaseEntity>(b =>
+            {
+                b.UseTptMappingStrategy();
+                b.ToTable("tpt_bases");
+                b.HasKey(e => e.Id);
+                b.Property(e => e.Id).HasColumnName("id");
+                b.Property(e => e.ParentId).HasColumnName("parent_id");
+                b.Property(e => e.CreatedAt).HasColumnName("created_at");
+            });
+
+            modelBuilder.Entity<TptSubAEntity>(b => b.ToTable("tpt_sub_a"));
+            modelBuilder.Entity<TptSubBEntity>(b => b.ToTable("tpt_sub_b"));
+            modelBuilder.Entity<TptSubUnmarkedEntity>(b => b.ToTable("tpt_sub_unmarked"));
         }
     }
 }

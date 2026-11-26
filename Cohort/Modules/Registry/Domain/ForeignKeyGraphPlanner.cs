@@ -25,6 +25,7 @@ internal sealed record RetainedEntityGraphInput(
     string? Schema,
     string? TableName,
     IReadOnlyList<DomainTableRef> PhysicalTables,
+    IReadOnlyList<DomainTableRef> OwnedTables,
     bool MatchesAllRowsInPhysicalTable,
     IReadOnlyList<DomainTptInheritanceLink> TptHierarchyLinks
 );
@@ -115,9 +116,9 @@ internal static class ForeignKeyGraphPlanner
         var map = new Dictionary<TableKey, TableOwnership>();
         foreach (var entity in entities)
         {
-            foreach (var physicalTable in entity.PhysicalTables)
+            foreach (var ownedTable in entity.OwnedTables)
             {
-                var key = new TableKey(physicalTable.Schema, physicalTable.TableName);
+                var key = new TableKey(ownedTable.Schema, ownedTable.TableName);
                 if (!map.TryGetValue(key, out var ownership))
                 {
                     ownership = new TableOwnership();
@@ -131,6 +132,35 @@ internal static class ForeignKeyGraphPlanner
         foreach (var ownership in map.Values)
         {
             ownership.SortPartialTphIds();
+        }
+
+        return map;
+    }
+
+    private static Dictionary<TableKey, List<RetainedEntityGraphInput>> BuildTableUserMap(
+        IReadOnlyList<RetainedEntityGraphInput> entities
+    )
+    {
+        var map = new Dictionary<TableKey, List<RetainedEntityGraphInput>>();
+        foreach (var entity in entities)
+        {
+            var seenForEntity = new HashSet<TableKey>();
+            foreach (var physicalTable in entity.PhysicalTables)
+            {
+                var key = new TableKey(physicalTable.Schema, physicalTable.TableName);
+                if (!seenForEntity.Add(key))
+                {
+                    continue;
+                }
+
+                if (!map.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    map[key] = list;
+                }
+
+                list.Add(entity);
+            }
         }
 
         return map;
@@ -337,6 +367,7 @@ internal static class ForeignKeyGraphPlanner
             return [];
         }
 
+        var tableUsers = BuildTableUserMap(entities);
         var entityById = new Dictionary<Guid, RetainedEntityGraphInput>(entities.Count);
         var outgoing = new Dictionary<Guid, HashSet<Guid>>(entities.Count);
         var inDegree = new Dictionary<Guid, int>(entities.Count);
@@ -374,16 +405,20 @@ internal static class ForeignKeyGraphPlanner
 
                 foreach (var edge in incomingEdges)
                 {
+                    if (MatchesAnyTptInheritanceLink(parentEntity.TptHierarchyLinks, edge))
+                    {
+                        continue;
+                    }
+
                     var childRoot = new TableKey(edge.ChildRootSchema, edge.ChildRootTable);
                     if (childRoot == currentTable)
                     {
                         continue;
                     }
 
-                    var isRetained = tableOwners.TryGetValue(childRoot, out var childOwnership);
-                    if (isRetained && childOwnership is not null)
+                    if (tableUsers.TryGetValue(childRoot, out var childUsers))
                     {
-                        foreach (var childEntity in childOwnership.Entities)
+                        foreach (var childEntity in childUsers)
                         {
                             if (
                                 childEntity.EntityId != parentEntity.EntityId
@@ -395,10 +430,12 @@ internal static class ForeignKeyGraphPlanner
                         }
                     }
 
+                    var isOwned = tableOwners.TryGetValue(childRoot, out var childOwnership);
+
                     // Continue walking through unmarked/exempt tables and partial-TPH tables so
                     // transitive chains through them still order retained descendants first.
                     if (
-                        (!isRetained || childOwnership is { HasFullTableOwner: false })
+                        (!isOwned || childOwnership is { HasFullTableOwner: false })
                         && visitedTables.Add(childRoot)
                     )
                     {
@@ -414,26 +451,22 @@ internal static class ForeignKeyGraphPlanner
         while (remaining.Count > 0)
         {
             RetainedEntityGraphInput? bestZero = null;
-            RetainedEntityGraphInput? bestAny = null;
 
             foreach (var id in remaining)
             {
-                var candidate = entityById[id];
-                if (bestAny is null || CompareEntityOrder(candidate, bestAny) < 0)
+                if (inDegree[id] != 0)
                 {
-                    bestAny = candidate;
+                    continue;
                 }
 
-                if (
-                    inDegree[id] == 0
-                    && (bestZero is null || CompareEntityOrder(candidate, bestZero) < 0)
-                )
+                var candidate = entityById[id];
+                if (bestZero is null || CompareEntityOrder(candidate, bestZero) < 0)
                 {
                     bestZero = candidate;
                 }
             }
 
-            var chosen = bestZero ?? bestAny!;
+            var chosen = bestZero ?? SelectCycleBreakCandidate(remaining, entityById, outgoing);
             ordered.Add(chosen.EntityId);
             remaining.Remove(chosen.EntityId);
 
@@ -447,6 +480,109 @@ internal static class ForeignKeyGraphPlanner
         }
 
         return ordered;
+    }
+
+    private static RetainedEntityGraphInput SelectCycleBreakCandidate(
+        HashSet<Guid> remaining,
+        Dictionary<Guid, RetainedEntityGraphInput> entityById,
+        Dictionary<Guid, HashSet<Guid>> outgoing
+    )
+    {
+        // Restrict cycle breaking to source SCCs (zero incoming edges from other remaining
+        // SCCs) so acyclic downstream parents are never swept before a cycle referencing them.
+        var index = 0;
+        var indices = new Dictionary<Guid, int>(remaining.Count);
+        var lowlink = new Dictionary<Guid, int>(remaining.Count);
+        var onStack = new HashSet<Guid>(remaining.Count);
+        var stack = new Stack<Guid>(remaining.Count);
+        var sccByNode = new Dictionary<Guid, int>(remaining.Count);
+        var sccCount = 0;
+
+        void StrongConnect(Guid v)
+        {
+            indices[v] = index;
+            lowlink[v] = index;
+            index++;
+            stack.Push(v);
+            onStack.Add(v);
+
+            foreach (var w in outgoing[v])
+            {
+                if (!remaining.Contains(w))
+                {
+                    continue;
+                }
+
+                if (!indices.TryGetValue(w, out var wIndex))
+                {
+                    StrongConnect(w);
+                    lowlink[v] = Math.Min(lowlink[v], lowlink[w]);
+                }
+                else if (onStack.Contains(w))
+                {
+                    lowlink[v] = Math.Min(lowlink[v], wIndex);
+                }
+            }
+
+            if (lowlink[v] == indices[v])
+            {
+                var currentScc = sccCount++;
+                while (true)
+                {
+                    var w = stack.Pop();
+                    onStack.Remove(w);
+                    sccByNode[w] = currentScc;
+                    if (w == v)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        foreach (var id in remaining)
+        {
+            if (!indices.ContainsKey(id))
+            {
+                StrongConnect(id);
+            }
+        }
+
+        var hasIncomingFromOtherScc = new bool[sccCount];
+        foreach (var v in remaining)
+        {
+            var fromScc = sccByNode[v];
+            foreach (var w in outgoing[v])
+            {
+                if (!remaining.Contains(w))
+                {
+                    continue;
+                }
+
+                var toScc = sccByNode[w];
+                if (fromScc != toScc)
+                {
+                    hasIncomingFromOtherScc[toScc] = true;
+                }
+            }
+        }
+
+        RetainedEntityGraphInput? best = null;
+        foreach (var id in remaining)
+        {
+            if (hasIncomingFromOtherScc[sccByNode[id]])
+            {
+                continue;
+            }
+
+            var candidate = entityById[id];
+            if (best is null || CompareEntityOrder(candidate, best) < 0)
+            {
+                best = candidate;
+            }
+        }
+
+        return best!;
     }
 
     private static PlannedCascadeHop CreateHop(RawForeignKeyEdge edge)

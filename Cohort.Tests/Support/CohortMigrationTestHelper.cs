@@ -1,3 +1,4 @@
+using System.Data;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -22,24 +23,50 @@ public static class CohortMigrationTestHelper
         ArgumentNullException.ThrowIfNull(database);
         ArgumentNullException.ThrowIfNull(operations);
 
+        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await ApplyMigrationOperationsAsync(connection, operations, cancellationToken);
+    }
+
+    public static async Task ApplyMigrationOperationsAsync(
+        NpgsqlConnection connection,
+        IReadOnlyList<MigrationOperation> operations,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(operations);
+
         operations.Should().NotBeEmpty("the migration extension must append migration operations");
 
         var services = new ServiceCollection();
-        services.AddDbContext<SqlGenerationDbContext>(options =>
-            options.UseNpgsql(database.AdminConnectionString)
-        );
+        services.AddDbContext<SqlGenerationDbContext>(options => options.UseNpgsql(connection));
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
         var context = scope.ServiceProvider.GetRequiredService<SqlGenerationDbContext>();
         var commands = context.GetService<IMigrationsSqlGenerator>().Generate(operations);
 
-        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        foreach (var command in commands)
+        var openedHere = connection.State != ConnectionState.Open;
+        if (openedHere)
         {
-            await using var dbCommand = connection.CreateCommand();
-            dbCommand.CommandText = command.CommandText;
-            await dbCommand.ExecuteNonQueryAsync(cancellationToken);
+            await connection.OpenAsync(cancellationToken);
+        }
+
+        try
+        {
+            foreach (var command in commands)
+            {
+                await using var dbCommand = connection.CreateCommand();
+                dbCommand.CommandText = command.CommandText;
+                await dbCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+        finally
+        {
+            if (openedHere)
+            {
+                await connection.CloseAsync();
+            }
         }
     }
 

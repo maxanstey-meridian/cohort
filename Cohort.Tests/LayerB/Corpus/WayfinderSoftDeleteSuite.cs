@@ -6,6 +6,7 @@ using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
@@ -69,6 +70,31 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             {
                 await using var command = new NpgsqlCommand(_schemaDdl, connection);
                 await command.ExecuteNonQueryAsync(cancellationToken);
+
+                var migrationBuilder = new MigrationBuilder(
+                    CohortMigrationTestHelper.NpgsqlProviderName
+                );
+                migrationBuilder.CreateCohortHoldGuard("public");
+                migrationBuilder.GuardHeldRows(
+                    "users",
+                    Guid.Parse(UsersEntityId),
+                    schema: "public"
+                );
+                migrationBuilder.GuardHeldRows(
+                    "projects",
+                    Guid.Parse(ProjectsEntityId),
+                    schema: "public"
+                );
+                migrationBuilder.GuardHeldRows(
+                    "events",
+                    Guid.Parse(EventsEntityId),
+                    schema: "public"
+                );
+                await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+                    connection,
+                    migrationBuilder.Operations,
+                    cancellationToken
+                );
             },
             cancellationToken
         );

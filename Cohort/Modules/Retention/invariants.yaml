@@ -1,0 +1,31 @@
+invariants:
+  - id: RET-001
+    title: CalendarCutoff and RetirementDecision define retirement eligibility in one place and are pinned to PostgreSQL Purge SQL
+    rule: Calendar-accurate cutoff arithmetic (years, months with month-end clamping, days, DST invalid/ambiguous resolution, and LegalMin precedence) and retirement eligibility live in CalendarCutoff and RetirementDecision, and Purge SQL candidate selection is verified against them over the same rows.
+    why: Keeping eligibility rules in one pure domain boundary and pinning the SQL projection to it prevents silent drift on DST transitions, inclusive cutoffs, LegalMin protection, DateOnly anchors, and NULL anchors.
+    owner:
+      - CalendarCutoff.Compute
+      - CalendarCutoff.ComputeEffectiveCutoff
+      - CalendarCutoff.ComputeEffectiveCutoffDate
+      - RetirementDecision.Evaluate
+      - RetirementDecision.EvaluateDate
+      - RetentionSweepService.ExecuteAsync
+      - PostgresPurgeBatchStore.ExecuteAsync
+    proof:
+      - CalendarCutoffTests
+      - RetirementDecisionTests
+      - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches
+      - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_EvaluateDate_for_DateOnly_anchors
+  - id: RET-002
+    title: Purge batches lock candidates, re-check active holds, delete unheld rows, and record retention_run_rows in one transaction
+    rule: Each Purge batch runs in a READ COMMITTED transaction with SET LOCAL lock_timeout, selects PK-ordered candidates with FOR UPDATE SKIP LOCKED, evaluates active holds via HoldSqlContract.ActiveHoldExistsPredicate, deletes only unheld rows, and inserts every deleted record_key into retention_run_rows atomically.
+    why: Combining row locking, active-hold filtering, deletion, and ledger recording in one transactional statement prevents unlogged deletes, avoids infinite loops over held batches, and keeps hold enforcement consistent with Holds.
+    owner:
+      - PostgresPurgeBatchStore.ExecuteAsync
+      - HoldSqlContract.ActiveHoldExistsPredicate
+    proof:
+      - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches
+      - PurgeSqlParityTests.Multi_tenant_sweep_scopes_tenanted_and_tenantless_passes_and_execution_contexts
+      - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
+    related:
+      - HOLD-001

@@ -1,0 +1,29 @@
+invariants:
+  - id: HOLD-001
+    title: PostgreSQL CH001 triggers block DELETE and TRUNCATE on rows with active holds regardless of caller
+    rule: Statement-level AFTER DELETE and BEFORE TRUNCATE triggers on guarded tables raise SQLSTATE CH001 whenever any targeted row has an active hold (removed_at IS NULL and expires_at IS NULL or in the future) in retention_holds.
+    why: Enforcing holds inside PostgreSQL guarantees that direct SQL, host deletes, and Cohort sweeps cannot delete held rows even if application code is bypassed.
+    owner:
+      - CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql
+      - CohortHoldGuardSql.BuildGuardHeldRowsSql
+      - cohort_guard_delete
+      - cohort_guard_truncate
+    proof:
+      - CohortHoldGuardSqlTests.GuardHeldRows_blocks_delete_and_truncate_with_CH001_and_allows_unheld_expired_and_removed
+      - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Create_Cohort_Hold_Guard
+      - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Guard_Held_Rows
+      - HoldsOracleTests.Api_Port_Retention_Holds_Remove_Async
+    related:
+      - RET-002
+  - id: HOLD-002
+    title: Hold placement locks the target row with SELECT FOR UPDATE and arbitrates duplicate hold IDs with ON CONFLICT DO NOTHING
+    rule: Placing a hold validates tenant compatibility, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside a transaction or caller savepoint, and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse.
+    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, while ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary.
+    owner:
+      - RetentionHoldsService.PlaceAsync
+      - PostgresHoldStore.PlaceAsync
+    proof:
+      - RetentionHoldsTests.PlaceAsync_locks_with_for_update_without_firing_update_triggers_or_touching_identity_columns
+      - RetentionHoldsTests.PlaceAsync_inside_caller_transaction_uses_savepoints_for_commit_and_rollback
+      - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use
+      - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Row_Not_Found

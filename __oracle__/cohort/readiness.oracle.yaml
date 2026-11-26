@@ -80,22 +80,22 @@ rows:
     question: null
   - id: api_ext_cohort_model_builder_extensions_configure_cohort_tables
     where: Cohort/Migrations/CohortModelBuilderExtensions.cs
-    status: shortfall
+    status: active
     when: "The host calls ModelBuilder.ConfigureCohortTables() (optionally naming a schema) on its EF Core model."
     expect: "ConfigureCohortTables configures Cohort's internal tables on the host model for the optional schema and returns the ModelBuilder."
     source: written
     sourceRef: docs/public-api.md
-    shortfall: "Today the method throws NotImplementedException (\"Not implemented: slice 'readiness'\") and configures nothing."
+    shortfall: null
     reason: null
     question: null
   - id: api_ext_retention_entity_ids_of
     where: Cohort/Abstractions/RetentionEntityIds.cs
-    status: shortfall
+    status: active
     when: "RetentionEntityIds.Of<TEntity>() is called for an entity type annotated with [RetentionEntityId]."
     expect: "The method returns the entity's parsed [RetentionEntityId] Guid."
     source: written
     sourceRef: docs/public-api.md
-    shortfall: "Today the method throws NotImplementedException (\"Not implemented: slice 'readiness'\") and never resolves the attribute."
+    shortfall: null
     reason: null
     question: null
   - id: api_ext_service_collection_extensions_add_cohort
@@ -224,172 +224,172 @@ rows:
     question: null
   - id: cap_readiness_ambiguous_shared_table
     where: docs/capabilities.json#readinessRefusals.ambiguous-shared-table
-    status: shortfall
+    status: active
     when: "Multiple retained entity types share one database table without an unambiguous discriminator or ownership boundary, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the ambiguously shared table."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.ambiguous-shared-table
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing an ambiguously shared table with CohortReadinessException."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_conflicting_retain_and_exempt
     where: docs/capabilities.json#readinessRefusals.conflicting-retain-and-exempt
-    status: shortfall
+    status: active
     when: "An entity class carries both [Retain] and [ExemptFromRetention], and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the entity carrying both [Retain] and [ExemptFromRetention]."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.conflicting-retain-and-exempt
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing an entity with both [Retain] and [ExemptFromRetention]."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_duplicate_entity_id
     where: docs/capabilities.json#readinessRefusals.duplicate-entity-id
-    status: shortfall
+    status: active
     when: "Two distinct retained entity types declare the same [RetentionEntityId] GUID, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the duplicated entity id."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.duplicate-entity-id
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing duplicate [RetentionEntityId] GUIDs."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_empty_erasure_subject_kind
     where: docs/capabilities.json#readinessRefusals.empty-erasure-subject-kind
-    status: shortfall
+    status: active
     when: "An [ErasureSubject] attribute carries a null, empty, or whitespace-only kind, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the entity with the empty erasure subject kind, while the attribute constructor itself still stores the kind verbatim without throwing."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.empty-erasure-subject-kind
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing an empty or whitespace-only [ErasureSubject] kind."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_erasure_subject_on_non_retained
     where: docs/capabilities.json#readinessRefusals.erasure-subject-on-non-retained
-    status: shortfall
+    status: active
     when: "An entity class carries [ErasureSubject] without [Retain], and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the entity carrying [ErasureSubject] without [Retain]."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.erasure-subject-on-non-retained
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing [ErasureSubject] on a non-retained entity."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_insufficient_trigger_privileges
     where: docs/capabilities.json#readinessRefusals.insufficient-trigger-privileges
-    status: shortfall
+    status: active
     when: "The database role lacks the privileges required to read or invoke Cohort hold-guard functions and triggers, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness)."
     expect: "Asynchronous readiness validation runs inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness) and refuses the host by throwing CohortReadinessException naming the missing privileges."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.insufficient-trigger-privileges
-    shortfall: "Today no readiness check exists: hold-guard privileges are never inspected and ConfigureCohortTables/StubRetentionSweep throw NotImplementedException."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_invalid_anonymise_attribute
     where: docs/capabilities.json#readinessRefusals.invalid-anonymise-attribute
-    status: shortfall
+    status: active
     when: "A retained entity carries [Anonymise(AnonymiseMethod.FixedLiteral)] with literal: null or [AnonymiseWith] whose FactoryType does not implement IAnonymiseValueFactory, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the offending entity and invalid anonymise attribute."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.invalid-anonymise-attribute
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing invalid [Anonymise] or [AnonymiseWith] attributes."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_invalid_options
     where: docs/capabilities.json#readinessRefusals.invalid-options
-    status: shortfall
+    status: active
     when: "CohortOptions has BatchSize <= 0, LockTimeout < TimeSpan.Zero, or an empty or whitespace MultiTenant, Schedule, TimeZone, or Anonymise property name, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming each invalid option."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.invalid-options
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing invalid CohortOptions values."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_missing_configure_cohort_tables
     where: docs/capabilities.json#readinessRefusals.missing-configure-cohort-tables
-    status: shortfall
+    status: active
     when: "The host's EF model has not had ConfigureCohortTables applied (or the database is missing Cohort's required internal tables), and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the missing Cohort table configuration."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.missing-configure-cohort-tables
-    shortfall: "Today ConfigureCohortTables throws NotImplementedException and no readiness check verifies Cohort's tables when a Cohort port executes."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_missing_or_invalid_entity_id
     where: docs/capabilities.json#readinessRefusals.missing-or-invalid-entity-id
-    status: shortfall
+    status: active
     when: "A retained entity lacks [RetentionEntityId], or its attribute supplies Guid.Empty or an empty or malformed GUID string, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming each entity whose retention entity id is missing, empty, or malformed."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.missing-or-invalid-entity-id
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing missing, empty, or malformed [RetentionEntityId] values."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_missing_tenancy_config
     where: docs/capabilities.json#readinessRefusals.missing-tenancy-config
-    status: shortfall
+    status: active
     when: "AddCohort is configured without calling SingleTenant() or MultiTenant(tenantPropertyName), leaving TenancyMode.Unconfigured, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the missing tenancy configuration."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.missing-tenancy-config
-    shortfall: "Today AddCohort registers TenancyMode.Unconfigured and invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of throwing CohortReadinessException."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_missing_tenant_column
     where: docs/capabilities.json#readinessRefusals.missing-tenant-column
-    status: shortfall
+    status: active
     when: "A retained entity in a multi-tenant host has neither the configured tenant property (or [RetentionTenant]) nor [RetentionTenantless], and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the entity that lacks tenant configuration."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.missing-tenant-column
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing an unmarked entity in a multi-tenant host."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_no_primary_key
     where: docs/capabilities.json#readinessRefusals.no-primary-key
-    status: shortfall
+    status: active
     when: "A retained entity is mapped as keyless with no primary key, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the keyless retained entity."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.no-primary-key
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing a keyless retained entity."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_non_datetime_anchor
     where: docs/capabilities.json#readinessRefusals.non-datetime-anchor
-    status: shortfall
+    status: active
     when: "The [Retain] anchor member named by AnchorMember does not exist on the entity or is not a supported date/time column type, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the missing or non-datetime anchor member."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.non-datetime-anchor
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing a missing or non-datetime anchor."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_non_postgresql_provider
     where: docs/capabilities.json#readinessRefusals.non-postgresql-provider
-    status: shortfall
+    status: active
     when: "A Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope against a DbContext configured with a database provider other than Npgsql PostgreSQL (for example SQLite or EF InMemory)."
     expect: "Asynchronous readiness validation refuses the host by throwing CohortReadinessException naming the unsupported provider, before any Cohort work runs."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.non-postgresql-provider
-    shortfall: "Today no readiness check exists: invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing a non-PostgreSQL provider."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_postgresql_below_15
     where: docs/capabilities.json#readinessRefusals.postgresql-below-15
-    status: shortfall
+    status: active
     when: "A Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness) against a PostgreSQL server older than major version 15."
     expect: "Asynchronous readiness validation runs inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness) and refuses the host by throwing CohortReadinessException naming the server version below the PostgreSQL 15 minimum."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.postgresql-below-15
-    shortfall: "Today no readiness check exists: nothing inspects the PostgreSQL server version and ConfigureCohortTables/StubRetentionSweep throw NotImplementedException."
+    shortfall: null
     reason: null
     question: null
   - id: cap_readiness_renamed_cohort_column
     where: docs/capabilities.json#readinessRefusals.renamed-cohort-column
-    status: shortfall
+    status: active
     when: "A Cohort internal table column has been renamed or altered from the schema ConfigureCohortTables created, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness)."
     expect: "Asynchronous readiness validation runs inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness) and refuses the host by throwing CohortReadinessException naming the altered Cohort column."
     source: written
     sourceRef: docs/capabilities.json#readinessRefusals.renamed-cohort-column
-    shortfall: "Today no readiness check exists: nothing inspects Cohort's internal table schema and ConfigureCohortTables/StubRetentionSweep throw NotImplementedException."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_api_baseline
@@ -414,11 +414,11 @@ rows:
     question: null
   - id: ruling_tenancy_config
     where: docs/rulings.json#ruling-tenancy-config
-    status: shortfall
+    status: active
     when: "A host calls AddCohort<TContext> without declaring SingleTenant() or MultiTenant(tenantPropertyName), or declares a retained entity in multi-tenant mode without a tenant property (or [RetentionTenant]) or [RetentionTenantless], and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "AddCohort never assumes a default tenant column name; asynchronous readiness validation refuses a host with TenancyMode.Unconfigured and refuses any retained entity in a multi-tenant host that lacks both the configured tenant property (or [RetentionTenant]) and [RetentionTenantless]."
     source: ruling
     sourceRef: docs/rulings.json#ruling-tenancy-config
-    shortfall: "Today AddCohort registers TenancyMode.Unconfigured without refusing, and invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing unconfigured tenancy or unmarked retained entities."
+    shortfall: null
     reason: null
     question: null

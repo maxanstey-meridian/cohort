@@ -13,12 +13,12 @@ rows:
     question: null
   - id: api_port_retention_sweep_execute_async
     where: Cohort/Abstractions/IRetentionSweep.cs
-    status: shortfall
+    status: active
     when: "AddCohort<TestDbContext> is configured and the harness resolves IRetentionSweep from the container and calls ExecuteAsync with RetentionSweepRequest.Untenanted() against the prepared PostgreSQL database whose retained entities have no due rows."
     expect: "exit 0; ExecuteAsync returns a RetentionSweepResult with a non-empty SweepId, StartedAt and CompletedAt populated with CompletedAt at or after StartedAt, and no EntityFailures entries."
     source: written
     sourceRef: "docs/public-api.md:48"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException with message \"Not implemented: slice 'sweep-purge'\" for every request, so no sweep result is ever produced."
+    shortfall: null
     reason: null
     question: null
   - id: api_type_retention_period_from_days
@@ -103,52 +103,52 @@ rows:
     question: null
   - id: cap_ef_composite_pk
     where: docs/capabilities.json#efMappings.composite-pk
-    status: shortfall
+    status: active
     when: "A retained entity with a multi-column composite primary key is registered and seeded with rows inside and outside retention, a Purge rule is resolved for its category, and the harness runs the sweep."
     expect: "exit 0; the sweep hard-deletes exactly the rows whose anchor is at or before the cutoff, matching them by their composite key as encoded natively in cohort_key_text, and leaves every not-due row in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.composite-pk"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so no sweep executes over a composite-key entity."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_global_query_filter
     where: docs/capabilities.json#efMappings.global-query-filter
-    status: shortfall
+    status: active
     when: "A retained entity carries an EF Core HasQueryFilter (such as a tenant or soft-delete filter) that would exclude some seeded rows from ordinary EF queries, rows are due both inside and outside the filtered set, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; Cohort's own SQL evaluates the physical rows and purges every due row whether or not the host's query filter would hide it, and no due row is skipped because of the filter."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.global-query-filter"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so filtered entities are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_non_public_schema
     where: docs/capabilities.json#efMappings.non-public-schema
-    status: shortfall
+    status: active
     when: "A retained entity is mapped to a PostgreSQL schema other than public, seeded with rows inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due rows from the entity's own schema-qualified table, leaves the not-due rows, and does not touch same-named tables in other schemas."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.non-public-schema"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so entities in non-public schemas are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_owned_inline
     where: docs/capabilities.json#efMappings.owned-inline
-    status: shortfall
+    status: active
     when: "A retained entity owns an EF Core owned type stored as inline columns on the owner's table, is seeded with rows inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due owner rows, deleting each whole row including the owned type's inline columns, and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.owned-inline"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so entities with inline owned types are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_owned_json
     where: docs/capabilities.json#efMappings.owned-json
-    status: shortfall
+    status: active
     when: "A retained entity owns an EF Core owned type mapped to a PostgreSQL jsonb column, is seeded with rows inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges the due owner rows, deleting each row together with its jsonb document, and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.owned-json"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so entities with jsonb owned types are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_partitioned_table
@@ -163,12 +163,12 @@ rows:
     question: null
   - id: cap_ef_plain
     where: docs/capabilities.json#efMappings.plain
-    status: shortfall
+    status: active
     when: "A standard EF Core entity mapped one-to-one to a single PostgreSQL table is registered and seeded with rows inside and outside retention, a Purge rule is resolved for its category, and the harness runs the sweep."
     expect: "exit 0; the sweep hard-deletes exactly the rows whose anchor is at or before the cutoff and leaves the not-due rows, with the entity's EntitySweepCount.Affected equal to the number of purged rows."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.plain"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so plain mapped entities are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_ef_table_splitting
@@ -263,61 +263,61 @@ rows:
     question: null
   - id: cap_ef_value_converter
     where: docs/capabilities.json#efMappings.value-converter
-    status: shortfall
+    status: active
     when: "A retained entity uses an EF Core ValueConverter on a mapped column (primary key, anchor, tenant, erasure subject, or anonymised marker), is seeded with rows inside and outside retention, a Purge rule is resolved, and the harness runs the sweep."
     expect: "exit 0; the sweep purges exactly the due rows despite the converted column and leaves the not-due rows in place."
     source: written
     sourceRef: "docs/capabilities.json#efMappings.value-converter"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so converted columns are never swept."
+    shortfall: null
     reason: null
     question: null
   - id: cap_strategy_no_rule
     where: docs/capabilities.json#strategies.no-rule
-    status: shortfall
+    status: active
     when: "The host's IRetentionRuleProvider.ResolveAsync returns null for one registered entity's category while another registered entity has a rule, and the harness runs the sweep."
     expect: "exit 0; the sweep completes and records the unruled entity in EntityFailures with zero rows touched for it, while the ruled entity is processed normally."
     source: written
     sourceRef: "docs/capabilities.json#strategies.no-rule"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so a missing rule never becomes an entity failure."
+    shortfall: null
     reason: null
     question: null
   - id: cap_strategy_purge
     where: docs/capabilities.json#strategies.purge
-    status: shortfall
+    status: active
     when: "A retained entity's resolved rule is a Purge rule with a retention period and a LegalMin, and the table is seeded with rows past both cutoffs, past the period only, and past neither, then the harness runs the sweep."
     expect: "exit 0; the sweep hard-deletes from the retained table exactly the rows whose anchor is at or before both the period cutoff and the legal-minimum cutoff, leaves the other rows in place, and reports the deleted count in EntitySweepCount.Affected."
     source: written
     sourceRef: "docs/capabilities.json#strategies.purge"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so no due row is ever hard-deleted."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_calendar_boundary
     where: docs/rulings.json#ruling-calendar-boundary
-    status: shortfall
+    status: active
     when: "The harness runs sweeps at fixed asOf instants in UTC (asOf 2025-03-31T00:00:00Z and 2024-03-31T00:00:00Z with a one-month period, asOf 2026-01-10T00:00:00Z with a 10-day period, any asOf with a zero period, and a rule pairing a period with a LegalMin) and in a non-UTC time zone (CohortOptions.TimeZone = \"Europe/London\") across a BST/GMT DST boundary where the local calendar date differs from UTC."
     expect: "exit 0; a row is purged exactly when anchor <= asOf - period, inclusive, computed in CohortOptions.TimeZone with months clamped to the target month's last day: in UTC, the one-month boundary of 2025-03-31T00:00:00Z is 2025-02-28T00:00:00Z (and 2025-03-01T00:00:00Z survives), the one-month boundary of 2024-03-31T00:00:00Z is 2024-02-29T00:00:00Z (leap day), the 10-day boundary of 2026-01-10T00:00:00Z is 2025-12-31T00:00:00Z, a zero period purges a row anchored at asOf, and a LegalMin requires anchor <= asOf - legalMin; in Europe/London across a DST boundary where the local calendar date is one day ahead of UTC, the cutoff uses the Europe/London local calendar date rather than UTC."
     source: ruling
     sourceRef: "docs/rulings.json#ruling-calendar-boundary"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so no boundary instant is ever evaluated."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_missing_rule_and_anchor
     where: docs/rulings.json#ruling-missing-rule-and-anchor
-    status: shortfall
+    status: active
     when: "The harness runs a sweep where the provider returns null for one registered entity's category, and a second registered entity with a rule has a row whose nullable anchor column is NULL alongside normally anchored rows."
     expect: "exit 0; the unruled entity gets an EntityFailures entry with zero rows touched for it, while the second entity's NULL-anchor row is treated as not due and skipped with NullAnchorCount incremented, no EntityFailures entry for that entity, and its normally anchored due rows still purged."
     source: ruling
     sourceRef: "docs/rulings.json#ruling-missing-rule-and-anchor"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so neither the missing-rule failure nor the null-anchor skip ever happens."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_owned_entity_types
     where: docs/rulings.json#ruling-owned-entity-types
-    status: shortfall
+    status: active
     when: "The host model registers two retained entities with Purge rules, one owning an EF Core owned type mapped to inline columns and one owning an owned type mapped to a PostgreSQL jsonb column, each seeded with rows inside and outside retention, and the harness runs the sweep."
     expect: "exit 0; both entities' due owner rows are purged with their owned data deleted along with the row, the not-due rows survive, and counts are reported for both entities."
     source: ruling
     sourceRef: "docs/rulings.json#ruling-owned-entity-types"
-    shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so entities with owned types are never swept."
+    shortfall: null
     reason: null
     question: null

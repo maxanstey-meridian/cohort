@@ -9,6 +9,7 @@ using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
@@ -183,6 +184,42 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
                 {
                     await using var command = new NpgsqlCommand(_templateSchemaSql, connection);
                     await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+                    var migrationBuilder = new MigrationBuilder(
+                        CohortMigrationTestHelper.NpgsqlProviderName
+                    );
+                    migrationBuilder.CreateCohortHoldGuard(SchemaName);
+                    migrationBuilder.GuardHeldRows(
+                        "cases",
+                        Guid.Parse(CaseEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    migrationBuilder.GuardHeldRows(
+                        "case_notes",
+                        Guid.Parse(CaseNoteEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    migrationBuilder.GuardHeldRows(
+                        "payment_records",
+                        _paymentRecordEntityId,
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    migrationBuilder.GuardHeldRows(
+                        "system_audit_entries",
+                        Guid.Parse(SystemAuditEntryEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    await CohortMigrationTestHelper
+                        .ApplyMigrationOperationsAsync(
+                            connection,
+                            migrationBuilder.Operations,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
                 },
                 cancellationToken
             )

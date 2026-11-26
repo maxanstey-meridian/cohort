@@ -202,6 +202,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
 
                     await CreateCellSchemaAndSeedAsync(
                         runContext.Database.MigratorConnectionString,
+                        runContext.HoldGuardState,
                         schemaName,
                         cell,
                         cancellationToken
@@ -430,14 +431,6 @@ public sealed class FkMatrixSuite : ILayerBSuite
 
         if (cell.ChildState == FkChildState.Held)
         {
-            await InstallHoldGuardTriggersAsync(
-                runContext.Database,
-                runContext.HoldGuardState,
-                schemaName,
-                cell,
-                cancellationToken
-            );
-
             var holds = serviceProvider.GetRequiredService<IRetentionHolds>();
             var childEntityId = GetRetainedEntityId(cell.ChildRole, isParent: false);
             foreach (var rowId in rowIds)
@@ -606,7 +599,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
     }
 
     private static async Task InstallHoldGuardTriggersAsync(
-        TestPostgresDatabase database,
+        NpgsqlConnection connection,
         DatabaseHoldGuardState holdGuardState,
         string schemaName,
         FkMatrixCell cell,
@@ -618,9 +611,9 @@ public sealed class FkMatrixSuite : ILayerBSuite
             var functionBuilder = new MigrationBuilder(
                 CohortMigrationTestHelper.NpgsqlProviderName
             );
-            functionBuilder.CreateCohortHoldGuard();
+            functionBuilder.CreateCohortHoldGuard("public");
             await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-                database,
+                connection,
                 functionBuilder.Operations,
                 cancellationToken
             );
@@ -628,11 +621,14 @@ public sealed class FkMatrixSuite : ILayerBSuite
         }
 
         var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
-        migrationBuilder.GuardHeldRows(
-            "children",
-            GetRetainedEntityId(cell.ChildRole, isParent: false),
-            schema: schemaName
-        );
+        if (FkMatrixExpectedOutcome.IsRetained(cell.ChildRole))
+        {
+            migrationBuilder.GuardHeldRows(
+                "children",
+                GetRetainedEntityId(cell.ChildRole, isParent: false),
+                schema: schemaName
+            );
+        }
 
         if (FkMatrixExpectedOutcome.IsRetained(cell.ParentRole))
         {
@@ -643,15 +639,19 @@ public sealed class FkMatrixSuite : ILayerBSuite
             );
         }
 
-        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-            database,
-            migrationBuilder.Operations,
-            cancellationToken
-        );
+        if (migrationBuilder.Operations.Count > 0)
+        {
+            await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+                connection,
+                migrationBuilder.Operations,
+                cancellationToken
+            );
+        }
     }
 
     private static async Task CreateCellSchemaAndSeedAsync(
         string migratorConnectionString,
+        DatabaseHoldGuardState holdGuardState,
         string schemaName,
         FkMatrixCell cell,
         CancellationToken cancellationToken
@@ -720,6 +720,14 @@ public sealed class FkMatrixSuite : ILayerBSuite
 
         await using var connection = new NpgsqlConnection(migratorConnectionString);
         await connection.OpenAsync(cancellationToken);
+
+        await InstallHoldGuardTriggersAsync(
+            connection,
+            holdGuardState,
+            schemaName,
+            cell,
+            cancellationToken
+        );
 
         for (var id = 1; id <= seedRowCount; id++)
         {

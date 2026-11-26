@@ -7,6 +7,7 @@ using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -136,6 +137,36 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                 {
                     await using var command = new NpgsqlCommand(_templateSchemaSql, connection);
                     await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+                    var migrationBuilder = new MigrationBuilder(
+                        CohortMigrationTestHelper.NpgsqlProviderName
+                    );
+                    migrationBuilder.CreateCohortHoldGuard(SchemaName);
+                    migrationBuilder.GuardHeldRows(
+                        "buyers",
+                        Guid.Parse(BuyerEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    migrationBuilder.GuardHeldRows(
+                        "paymentmethods",
+                        Guid.Parse(PaymentMethodEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    migrationBuilder.GuardHeldRows(
+                        "orders",
+                        Guid.Parse(OrderEntityIdText),
+                        schema: SchemaName,
+                        cohortSchema: SchemaName
+                    );
+                    await CohortMigrationTestHelper
+                        .ApplyMigrationOperationsAsync(
+                            connection,
+                            migrationBuilder.Operations,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
                 },
                 cancellationToken
             )

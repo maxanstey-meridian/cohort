@@ -1,0 +1,1179 @@
+using System.Data;
+using System.Data.Common;
+using System.Text.RegularExpressions;
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Registry.Infrastructure;
+using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Testcontainers.PostgreSql;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Registry;
+
+[Collection(PostgresCollection.Name)]
+public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
+{
+    private const string UnreachableConnectionString =
+        "Host=127.0.0.1;Port=1;Database=cohort_unreachable;Username=probe;Password=probe;Timeout=1";
+
+    private static readonly Guid _entityIdA = Guid.Parse("a1000000-0000-0000-0000-000000000001");
+
+    [Fact]
+    public async Task PreSql_provider_refusal_throws_without_opening_connection()
+    {
+        var scope = new RecordingExecutionScope();
+        var probeOptions = new DbContextOptionsBuilder<OtherProviderContext>()
+            .UseOtherProviderProbe()
+            .Options;
+
+        var readiness = new PostgresCohortReadiness(
+            new OptionsOnlyDbContextAccessor(probeOptions),
+            BuildOptions(o => o.SingleTenant()),
+            scope
+        );
+
+        var act = () => readiness.EnsureReadyAsync();
+        var ex = (await act.Should().ThrowAsync<CohortReadinessException>()).Which;
+
+        ex.Errors.Should()
+            .Contain(e => Regex.IsMatch(e, "sqlite|npgsql|provider", RegexOptions.IgnoreCase));
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PreSql_options_refusals_throw_without_opening_connection()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .AddInterceptors(interceptor)
+                .Options
+        );
+
+        var readiness = CreateReadiness(
+            context,
+            o =>
+                o.SingleTenant()
+                    .BatchSize(0)
+                    .LockTimeout(TimeSpan.FromMilliseconds(-1))
+                    .Schedule("  ")
+                    .TimeZone("Not/A_Real_Zone")
+                    .Anonymise("   "),
+            scope
+        );
+
+        var act = () => readiness.EnsureReadyAsync();
+        var ex = (await act.Should().ThrowAsync<CohortReadinessException>()).Which;
+
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "batch.?size", RegexOptions.IgnoreCase));
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "lock.?timeout", RegexOptions.IgnoreCase));
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "schedule", RegexOptions.IgnoreCase));
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "time.?zone", RegexOptions.IgnoreCase));
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "anonymis", RegexOptions.IgnoreCase));
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+
+        var unconfiguredReadiness = CreateReadiness(context, _ => { }, scope);
+        var unconfiguredEx = (
+            await unconfiguredReadiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+        unconfiguredEx
+            .Errors.Should()
+            .Contain(e => Regex.IsMatch(e, "tenanc|unconfigured", RegexOptions.IgnoreCase));
+
+        var blankMultiTenantReadiness = CreateReadiness(context, o => o.MultiTenant("   "), scope);
+        var blankTenantEx = (
+            await blankMultiTenantReadiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+        blankTenantEx
+            .Errors.Should()
+            .Contain(e =>
+                Regex.IsMatch(e, "multi.?tenant|tenant.?property", RegexOptions.IgnoreCase)
+            );
+        interceptor.OpeningCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task PreSql_model_refusals_collect_all_errors_without_opening_connection()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+        await using var context = new InvalidModelContext(
+            new DbContextOptionsBuilder<InvalidModelContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .AddInterceptors(interceptor)
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.MultiTenant("TenantId"), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e => e.Contains("ConfigureCohortTables", StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(ConflictingEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(EmptySubjectEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(NonRetainedSubjectEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(NullLiteralAnonymiseEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(InvalidFactoryEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(MissingIdEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(MalformedIdEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(EmptyGuidIdEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(_entityIdA.ToString("D"), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(KeylessEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(BadAnchorEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(MissingAnchorEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains(nameof(MissingTenantEntity), StringComparison.Ordinal));
+        ex.Errors.Should()
+            .Contain(e => e.Contains("ambiguous_shared_tbl", StringComparison.Ordinal));
+
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PreSql_altered_or_missing_cohort_tables_in_model_refuses_without_opening_connection()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+        await using var context = new AlteredCohortTablesModelContext(
+            new DbContextOptionsBuilder<AlteredCohortTablesModelContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .AddInterceptors(interceptor)
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(CohortTableSchema.RetentionRunRowsTable, StringComparison.Ordinal)
+                && e.Contains("missing", StringComparison.OrdinalIgnoreCase)
+            );
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(CohortTableSchema.RetentionHoldsTable, StringComparison.Ordinal)
+                && e.Contains("reason", StringComparison.Ordinal)
+            );
+
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void EfRetentionRegistry_classifies_plain_owned_converter_and_inheritance_mappings()
+    {
+        var options = BuildOptions(o => o.MultiTenant("TenantId"));
+        using var context = new MappingClassificationContext(
+            new DbContextOptionsBuilder<MappingClassificationContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .Options
+        );
+
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+
+        registry.CohortSchema.Should().Be("cohort_meta");
+
+        registry.TryGetByEntityId(_entityIdA, out var plain).Should().BeTrue();
+        plain!.MappingKind.Should().Be(EntityMappingKind.Plain);
+        plain.TableName.Should().Be("plain_with_owned_and_converter");
+        plain.Schema.Should().Be("public");
+        plain.PrimaryKeyColumns.Should().ContainSingle();
+        plain.PrimaryKeyColumns[0].ValueConverter.Should().NotBeNull();
+        plain.AnchorColumn.ColumnName.Should().Be("CreatedOn");
+        plain.IsAnchorNullable.Should().BeTrue();
+        plain.TenantColumn.Should().NotBeNull();
+        plain.TenantColumn!.ColumnName.Should().Be("OrgId");
+        plain.IsTenantless.Should().BeFalse();
+
+        registry
+            .Entities.Single(e => e.EntityType == typeof(TenantlessDateOnlyEntity))
+            .Should()
+            .Match<RetainedEntityMetadata>(m =>
+                m.MappingKind == EntityMappingKind.Plain && m.IsTenantless && m.TenantColumn == null
+            );
+
+        registry
+            .Entities.Single(e => e.EntityType == typeof(TphBaseEntity))
+            .MappingKind.Should()
+            .Be(EntityMappingKind.Tph);
+
+        registry
+            .Entities.Single(e => e.EntityType == typeof(TptBaseEntity))
+            .MappingKind.Should()
+            .Be(EntityMappingKind.Tpt);
+
+        var tpcBase = registry.Entities.Single(e => e.EntityType == typeof(TpcAbstractBaseEntity));
+        tpcBase.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        tpcBase.TableName.Should().BeNull();
+        tpcBase.Schema.Should().BeNull();
+
+        registry
+            .Entities.Single(e => e.EntityType == typeof(SplitPrincipalEntity))
+            .MappingKind.Should()
+            .Be(EntityMappingKind.TableSplitting);
+
+        registry.TryGetByEntityId(Guid.NewGuid(), out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Postgres_below_15_refuses_inside_readiness_scope()
+    {
+        await using var pg14 = new PostgreSqlBuilder("postgres:14-alpine").Build();
+        await pg14.StartAsync();
+
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(pg14.GetConnectionString())
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        NpgsqlConnection.ClearAllPools();
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(pg14.GetConnectionString())
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e => Regex.IsMatch(e, "15|postgres|version", RegexOptions.IgnoreCase));
+        scope
+            .Contexts.Should()
+            .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
+    }
+
+    [Fact]
+    public async Task Renamed_cohort_column_refuses_inside_readiness_scope()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var rename = new NpgsqlCommand(
+                "ALTER TABLE public.retention_holds RENAME COLUMN reason TO reason_renamed;",
+                admin
+            );
+            await rename.ExecuteNonQueryAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should().Contain(e => e.Contains("reason", StringComparison.Ordinal));
+        ex.Errors.Should().Contain(e => Regex.IsMatch(e, "column", RegexOptions.IgnoreCase));
+        scope
+            .Contexts.Should()
+            .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
+    }
+
+    [Fact]
+    public async Task Insufficient_trigger_privileges_refuses_with_privilege_error()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        var roleName = $"cohort_ro_{Guid.NewGuid():N}";
+        var rolePassword = Guid.NewGuid().ToString("N");
+        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                $"""
+                CREATE ROLE "{roleName}" LOGIN PASSWORD '{rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+                GRANT CONNECT ON DATABASE "{database.DatabaseName}" TO "{roleName}";
+                """,
+                admin
+            );
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            var roleConnString = new NpgsqlConnectionStringBuilder(database.AdminConnectionString)
+            {
+                Database = database.DatabaseName,
+                Username = roleName,
+                Password = rolePassword,
+            }.ConnectionString;
+
+            var scope = new RecordingExecutionScope();
+            await using var context = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>().UseNpgsql(roleConnString).Options
+            );
+
+            var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should().Contain(e => Regex.IsMatch(e, "privileg", RegexOptions.IgnoreCase));
+            scope
+                .Contexts.Should()
+                .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
+        }
+        finally
+        {
+            await using var admin = new NpgsqlConnection(database.AdminConnectionString);
+            await admin.OpenAsync();
+            await using var drop = new NpgsqlCommand(
+                $"""
+                REVOKE ALL PRIVILEGES ON DATABASE "{database.DatabaseName}" FROM "{roleName}";
+                DROP ROLE IF EXISTS "{roleName}";
+                """,
+                admin
+            );
+            await drop.ExecuteNonQueryAsync();
+            NpgsqlConnection.ClearAllPools();
+        }
+    }
+
+    [Fact]
+    public async Task Happy_path_auto_installs_hold_guards_skips_partitioned_tables_and_caches_per_scope()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainAndPartitionedContext(
+                new DbContextOptionsBuilder<PlainAndPartitionedContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        // Replace partitioned_items with a declaratively partitioned table (relkind = 'p').
+        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                DROP TABLE public.partitioned_items;
+                CREATE TABLE public.partitioned_items (
+                    "Id" integer NOT NULL,
+                    "CreatedAt" timestamptz NOT NULL,
+                    PRIMARY KEY ("Id", "CreatedAt")
+                ) PARTITION BY RANGE ("CreatedAt");
+                CREATE TABLE public.partitioned_items_2026 PARTITION OF public.partitioned_items
+                    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+                """,
+                admin
+            );
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainAndPartitionedContext(
+            new DbContextOptionsBuilder<PlainAndPartitionedContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var firstRegistry = await readiness.EnsureReadyAsync();
+        var secondRegistry = await readiness.EnsureReadyAsync();
+
+        secondRegistry.Should().BeSameAs(firstRegistry);
+        scope.Contexts.Should().ContainSingle();
+
+        // Verify functions and triggers exist on plain_items, and partitioned_items was skipped.
+        await using var verify = new NpgsqlConnection(database.AdminConnectionString);
+        await verify.OpenAsync();
+
+        var triggerCount = await ExecuteScalarLongAsync(
+            verify,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = 'plain_items'
+              AND t.tgname IN (
+                  '{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}',
+                  '{CohortHoldGuardSql.TruncateTriggerName(_entityIdA)}'
+              )
+              AND t.tgenabled <> 'D';
+            """
+        );
+        triggerCount.Should().Be(2);
+
+        // Disable one trigger and verify a fresh readiness scope detects and re-enables it.
+        await using (
+            var disable = new NpgsqlCommand(
+                $"""ALTER TABLE public.plain_items DISABLE TRIGGER "{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}";""",
+                verify
+            )
+        )
+        {
+            await disable.ExecuteNonQueryAsync();
+        }
+
+        var freshScope = new RecordingExecutionScope();
+        var freshReadiness = CreateReadiness(context, o => o.SingleTenant(), freshScope);
+        await freshReadiness.EnsureReadyAsync();
+
+        var reenabledCount = await ExecuteScalarLongAsync(
+            verify,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_trigger t
+            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = 'plain_items'
+              AND t.tgname = '{CohortHoldGuardSql.DeleteTriggerName(_entityIdA)}'
+              AND t.tgenabled <> 'D';
+            """
+        );
+        reenabledCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task CohortConnectionLease_fires_DbConnectionInterceptor_and_preserves_caller_open_connection()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        var interceptor = new RecordingConnectionInterceptor();
+
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .AddInterceptors(interceptor)
+                .Options
+        );
+
+        // When connection starts closed, Cohort opens and closes it via EF Database APIs.
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeTrue();
+            lease.Connection.State.Should().Be(ConnectionState.Open);
+            interceptor.OpeningCount.Should().Be(1);
+            interceptor.ClosingCount.Should().Be(0);
+        }
+
+        interceptor.ClosingCount.Should().Be(1);
+        context.Database.GetDbConnection().State.Should().Be(ConnectionState.Closed);
+
+        // When caller already opened the connection, Cohort does not close it on dispose.
+        await context.Database.OpenConnectionAsync();
+        interceptor.OpeningCount.Should().Be(2);
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeFalse();
+            lease.Connection.State.Should().Be(ConnectionState.Open);
+        }
+
+        interceptor.ClosingCount.Should().Be(1);
+        context.Database.GetDbConnection().State.Should().Be(ConnectionState.Open);
+
+        await context.Database.CloseConnectionAsync();
+        interceptor.ClosingCount.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Lock_contention_during_trigger_install_times_out_and_rolls_back_atomically()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
+        await blocker.OpenAsync();
+        await using var blockerTx = await blocker.BeginTransactionAsync();
+        await using (
+            var lockCmd = new NpgsqlCommand(
+                "LOCK TABLE public.plain_items IN ACCESS EXCLUSIVE MODE;",
+                blocker,
+                blockerTx
+            )
+        )
+        {
+            await lockCmd.ExecuteNonQueryAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(50)),
+            scope
+        );
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync(cts.Token))
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains("lock_timeout", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("public.plain_items", StringComparison.Ordinal)
+            );
+        scope
+            .Contexts.Should()
+            .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
+
+        await blockerTx.RollbackAsync();
+
+        var installedFunctions = await ExecuteScalarLongAsync(
+            blocker,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
+            """
+        );
+        installedFunctions.Should().Be(0);
+    }
+
+    private static PostgresCohortReadiness CreateReadiness(
+        DbContext dbContext,
+        Action<CohortOptionsBuilder> configure,
+        IRetentionExecutionScope executionScope
+    ) => new(new FixedDbContextAccessor(dbContext), BuildOptions(configure), executionScope);
+
+    private static CohortOptions BuildOptions(Action<CohortOptionsBuilder> configure)
+    {
+        var builder = new CohortOptionsBuilder();
+        configure(builder);
+        return builder.Build();
+    }
+
+    private static async Task<long> ExecuteScalarLongAsync(NpgsqlConnection connection, string sql)
+    {
+        await using var cmd = new NpgsqlCommand(sql, connection);
+        return Convert.ToInt64(
+            await cmd.ExecuteScalarAsync(),
+            System.Globalization.CultureInfo.InvariantCulture
+        );
+    }
+
+    private sealed class FixedDbContextAccessor(DbContext dbContext) : ICohortDbContextAccessor
+    {
+        public DbContext GetRequiredDbContext() => dbContext;
+    }
+
+    private sealed class OptionsOnlyDbContextAccessor(IDbContextOptions contextOptions)
+        : ICohortDbContextAccessor
+    {
+        public DbContext GetRequiredDbContext() =>
+            throw new InvalidOperationException(
+                "DbContext must not be constructed for non-Npgsql provider."
+            );
+
+        public IDbContextOptions GetDbContextOptions() => contextOptions;
+    }
+
+    private sealed class RecordingExecutionScope : IRetentionExecutionScope
+    {
+        private readonly List<RetentionExecutionContext> _contexts = [];
+
+        public IReadOnlyList<RetentionExecutionContext> Contexts => _contexts;
+
+        public Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            _contexts.Add(context);
+            return work();
+        }
+    }
+
+    private sealed class RecordingConnectionInterceptor : DbConnectionInterceptor
+    {
+        public int OpeningCount { get; private set; }
+
+        public int ClosingCount { get; private set; }
+
+        public override InterceptionResult ConnectionOpening(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            OpeningCount++;
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            OpeningCount++;
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult ConnectionClosing(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            ClosingCount++;
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult> ConnectionClosingAsync(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            ClosingCount++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Retain("items", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000001")]
+    private sealed class PlainItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("partitioned", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000002")]
+    private sealed class PartitionedItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class PlainHostContext(DbContextOptions<PlainHostContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PlainItem>().ToTable("plain_items");
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private sealed class AlteredCohortTablesModelContext(
+        DbContextOptions<AlteredCohortTablesModelContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PlainItem>().ToTable("plain_items");
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder
+                .Entity<CohortTableSchema.CohortRetentionHoldRecord>()
+                .Property<string>("reason")
+                .HasColumnName("reason_altered");
+            modelBuilder.Ignore<CohortTableSchema.CohortRetentionRunRowRecord>();
+        }
+    }
+
+    private sealed class PlainAndPartitionedContext(
+        DbContextOptions<PlainAndPartitionedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PlainItem>().ToTable("plain_items");
+            modelBuilder.Entity<PartitionedItem>(entity =>
+            {
+                entity.ToTable("partitioned_items");
+                entity.HasKey(e => new { e.Id, e.CreatedAt });
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private sealed class OtherProviderContext(DbContextOptions<OtherProviderContext> options)
+        : DbContext(options);
+
+    [Retain("a", "CreatedAt")]
+    [ExemptFromRetention("conflict")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000001")]
+    private sealed class ConflictingEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000002")]
+    private sealed class EmptySubjectEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+
+        [ErasureSubject("  ")]
+        public string Subject { get; set; } = string.Empty;
+    }
+
+    private sealed class NonRetainedSubjectEntity
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("email")]
+        public string Email { get; set; } = string.Empty;
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000003")]
+    private sealed class NullLiteralAnonymiseEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral)]
+        public string? Secret { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000004")]
+    private sealed class InvalidFactoryEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+
+        [AnonymiseWith(typeof(string))]
+        public string? Secret { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    private sealed class MissingIdEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("not-a-guid")]
+    private sealed class MalformedIdEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("00000000-0000-0000-0000-000000000000")]
+    private sealed class EmptyGuidIdEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000001")]
+    private sealed class DuplicateIdEntityA
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000001")]
+    private sealed class DuplicateIdEntityB
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000005")]
+    private sealed class KeylessEntity
+    {
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "BadAnchor")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000006")]
+    private sealed class BadAnchorEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public int BadAnchor { get; set; }
+    }
+
+    [Retain("a", "NoSuchAnchor")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000007")]
+    private sealed class MissingAnchorEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000008")]
+    private sealed class MissingTenantEntity
+    {
+        public int Id { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000009")]
+    private sealed class SharedTableEntityA
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000010")]
+    private sealed class SharedTableEntityB
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    private sealed class InvalidModelContext(DbContextOptions<InvalidModelContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<ConflictingEntity>();
+            modelBuilder.Entity<EmptySubjectEntity>();
+            modelBuilder.Entity<NonRetainedSubjectEntity>();
+            modelBuilder.Entity<NullLiteralAnonymiseEntity>();
+            modelBuilder.Entity<InvalidFactoryEntity>();
+            modelBuilder.Entity<MissingIdEntity>();
+            modelBuilder.Entity<MalformedIdEntity>();
+            modelBuilder.Entity<EmptyGuidIdEntity>();
+            modelBuilder.Entity<DuplicateIdEntityA>();
+            modelBuilder.Entity<DuplicateIdEntityB>();
+            modelBuilder.Entity<KeylessEntity>().HasNoKey();
+            modelBuilder.Entity<BadAnchorEntity>();
+            modelBuilder.Entity<MissingAnchorEntity>();
+            modelBuilder.Entity<MissingTenantEntity>();
+            modelBuilder.Entity<SharedTableEntityA>(e =>
+            {
+                e.ToTable("ambiguous_shared_tbl");
+                e.Property(x => x.CreatedAt).HasColumnName("created_a");
+                e.Property(x => x.TenantId).HasColumnName("tenant_a");
+            });
+            modelBuilder.Entity<SharedTableEntityB>(e =>
+            {
+                e.ToTable("ambiguous_shared_tbl");
+                e.Property(x => x.CreatedAt).HasColumnName("created_b");
+                e.Property(x => x.TenantId).HasColumnName("tenant_b");
+                e.HasOne<SharedTableEntityA>()
+                    .WithOne()
+                    .HasForeignKey<SharedTableEntityB>(x => x.Id);
+            });
+        }
+    }
+
+    private readonly record struct CustomKey(string Value);
+
+    private sealed class OwnedDetails
+    {
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class OwnedJsonPayload
+    {
+        public string Tag { get; set; } = string.Empty;
+    }
+
+    [Retain("plain", "CreatedOn")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000001")]
+    private sealed class PlainWithOwnedAndConverterEntity
+    {
+        public CustomKey Key { get; set; }
+
+        public DateTimeOffset? CreatedOn { get; set; }
+
+        [RetentionTenant]
+        public Guid OrgId { get; set; }
+
+        public OwnedDetails Details { get; set; } = new();
+
+        public OwnedJsonPayload Payload { get; set; } = new();
+    }
+
+    [Retain("tenantless", "BusinessDate")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000002")]
+    [RetentionTenantless]
+    private sealed class TenantlessDateOnlyEntity
+    {
+        public int Id { get; set; }
+
+        public DateOnly BusinessDate { get; set; }
+    }
+
+    [Retain("tph", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000003")]
+    private abstract class TphBaseEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TphSubEntity : TphBaseEntity
+    {
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    [Retain("tpt", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000004")]
+    private abstract class TptBaseEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TptSubEntity : TptBaseEntity
+    {
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    [Retain("tpc", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000005")]
+    private abstract class TpcAbstractBaseEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class TpcConcreteSubEntity : TpcAbstractBaseEntity
+    {
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    [Retain("split", "CreatedAt")]
+    [RetentionEntityId("a1000000-0000-0000-0000-000000000006")]
+    private sealed class SplitPrincipalEntity
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+        public SplitDependentEntity Dependent { get; set; } = null!;
+    }
+
+    private sealed class SplitDependentEntity
+    {
+        public int Id { get; set; }
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    private sealed class MappingClassificationContext(
+        DbContextOptions<MappingClassificationContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables("cohort_meta");
+
+            modelBuilder.Entity<PlainWithOwnedAndConverterEntity>(entity =>
+            {
+                entity.ToTable("plain_with_owned_and_converter");
+                entity.HasKey(e => e.Key);
+                entity.Property(e => e.Key).HasConversion(k => k.Value, v => new CustomKey(v));
+                entity.OwnsOne(e => e.Details);
+                entity.OwnsOne(e => e.Payload, owned => owned.ToJson());
+            });
+
+            modelBuilder.Entity<TenantlessDateOnlyEntity>().ToTable("tenantless_dates");
+
+            modelBuilder.Entity<TphBaseEntity>(entity =>
+            {
+                entity.ToTable("tph_items");
+                entity.HasDiscriminator<string>("Kind").HasValue<TphSubEntity>("sub");
+            });
+
+            modelBuilder.Entity<TptBaseEntity>(entity =>
+            {
+                entity.UseTptMappingStrategy();
+                entity.ToTable("tpt_base");
+            });
+            modelBuilder.Entity<TptSubEntity>().ToTable("tpt_sub");
+
+            modelBuilder.Entity<TpcAbstractBaseEntity>().UseTpcMappingStrategy();
+            modelBuilder.Entity<TpcConcreteSubEntity>().ToTable("tpc_sub");
+
+            modelBuilder.Entity<SplitPrincipalEntity>(entity =>
+            {
+                entity.ToTable("split_items");
+                entity
+                    .HasOne(e => e.Dependent)
+                    .WithOne()
+                    .HasForeignKey<SplitDependentEntity>(d => d.Id);
+            });
+            modelBuilder.Entity<SplitDependentEntity>().ToTable("split_items");
+        }
+    }
+}
+
+file static class OtherProviderExtensions
+{
+    public static DbContextOptionsBuilder<TContext> UseOtherProviderProbe<TContext>(
+        this DbContextOptionsBuilder<TContext> builder
+    )
+        where TContext : DbContext
+    {
+        ((IDbContextOptionsBuilderInfrastructure)builder).AddOrUpdateExtension(
+            new FakeOtherProviderExtension()
+        );
+        return builder;
+    }
+
+    private sealed class FakeOtherProviderExtension : IDbContextOptionsExtension
+    {
+        public DbContextOptionsExtensionInfo Info => new ExtensionInfo(this);
+
+        public void ApplyServices(IServiceCollection services) { }
+
+        public void Validate(IDbContextOptions options) { }
+
+        private sealed class ExtensionInfo(FakeOtherProviderExtension extension)
+            : DbContextOptionsExtensionInfo(extension)
+        {
+            public override bool IsDatabaseProvider => true;
+
+            public override string LogFragment => "sqlite (unit probe)";
+
+            public override int GetServiceProviderHashCode() => 0;
+
+            public override bool ShouldUseSameServiceProvider(
+                DbContextOptionsExtensionInfo other
+            ) => other is ExtensionInfo;
+
+            public override void PopulateDebugInfo(IDictionary<string, string> debugInfo) =>
+                debugInfo["ProbeProvider"] = "sqlite";
+        }
+    }
+}

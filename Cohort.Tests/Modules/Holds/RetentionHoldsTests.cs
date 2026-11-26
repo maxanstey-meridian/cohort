@@ -1,0 +1,641 @@
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Modules.Holds.Contracts;
+using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Holds;
+
+[Collection(PostgresCollection.Name)]
+public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
+{
+    private static readonly Guid _tenantedEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000001"
+    );
+    private static readonly Guid _tenantlessEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000002"
+    );
+    private static readonly Guid _guardedIdentityEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000003"
+    );
+    private static readonly Guid _compositeEntityId = Guid.Parse(
+        "b3000000-0000-0000-0000-000000000004"
+    );
+    private static readonly Guid _tenantA = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    private static readonly Guid _tenantB = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+    private static readonly DateTimeOffset _baseTime = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task PlaceAsync_rejects_non_null_tenant_in_single_tenant_mode()
+    {
+        await using var host = await CreateHostAsync(o => o.SingleTenant());
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var act = () =>
+            host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, _tenantA, 1),
+                    "single-tenant mismatch"
+                )
+            );
+
+        await act.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_rejects_non_null_tenant_on_tenantless_entity_in_multi_tenant_mode()
+    {
+        await using var host = await CreateHostAsync(o => o.MultiTenant("TenantId"));
+        host.Context.Set<TenantlessHoldItem>()
+            .Add(new TenantlessHoldItem { Id = 1, CreatedAt = _baseTime });
+        await host.Context.SaveChangesAsync();
+
+        var act = () =>
+            host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantlessEntityId, _tenantA, 1),
+                    "tenantless mismatch"
+                )
+            );
+
+        await act.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_rejects_null_or_empty_tenant_on_tenanted_entity_in_multi_tenant_mode()
+    {
+        await using var host = await CreateHostAsync(o => o.MultiTenant("TenantId"));
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var nullTenantAct = () =>
+            host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                    "missing tenant"
+                )
+            );
+        await nullTenantAct.Should().ThrowAsync<ArgumentException>();
+
+        var emptyTenantAct = () =>
+            host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, Guid.Empty, 1),
+                    "empty tenant"
+                )
+            );
+        await emptyTenantAct.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_returns_RowNotFound_for_unregistered_entity_wrong_key_arity_null_key_or_wrong_tenant()
+    {
+        await using var host = await CreateHostAsync(o => o.MultiTenant("TenantId"));
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var unknownEntity = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(Guid.NewGuid(), _tenantA, 1),
+                "unknown"
+            )
+        );
+        unknownEntity.Should().Be(PlaceHoldOutcome.RowNotFound);
+
+        var wrongArity = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_tenantedEntityId, _tenantA, 1, 2),
+                "wrong arity"
+            )
+        );
+        wrongArity.Should().Be(PlaceHoldOutcome.RowNotFound);
+
+        var nullKey = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_tenantedEntityId, _tenantA, [null!]),
+                "null key"
+            )
+        );
+        nullKey.Should().Be(PlaceHoldOutcome.RowNotFound);
+
+        var wrongTenant = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_tenantedEntityId, _tenantB, 1),
+                "wrong tenant"
+            )
+        );
+        wrongTenant.Should().Be(PlaceHoldOutcome.RowNotFound);
+    }
+
+    [Fact]
+    public async Task PlaceAsync_inside_caller_transaction_uses_savepoints_for_commit_and_rollback()
+    {
+        await using var host = await CreateHostAsync(o => o.SingleTenant());
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        // Prime readiness outside the caller transaction so trigger auto-install does not contend
+        // with the caller's open transaction.
+        var primeHoldId = Guid.NewGuid();
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    primeHoldId,
+                    RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                    "prime"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // 1. Inside a caller transaction: RowNotFound and HoldIdInUse roll back only their
+        //    savepoint, leaving prior caller writes intact, and Placed commits only with the
+        //    caller transaction.
+        var committedHoldId = Guid.NewGuid();
+        await using (var tx = await host.Context.Database.BeginTransactionAsync())
+        {
+            await SeedTenantedItemAsync(host.Context, 2, _tenantA);
+
+            var missingOutcome = await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, null, 999),
+                    "missing row in caller tx"
+                )
+            );
+            missingOutcome.Should().Be(PlaceHoldOutcome.RowNotFound);
+
+            var duplicateOutcome = await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    primeHoldId,
+                    RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                    "duplicate hold_id in caller tx"
+                )
+            );
+            duplicateOutcome.Should().Be(PlaceHoldOutcome.HoldIdInUse);
+
+            var placedOutcome = await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    committedHoldId,
+                    RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                    "valid hold in caller tx"
+                )
+            );
+            placedOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+            // Not yet visible from an independent connection before caller commit.
+            (await HoldExistsAsync(host.Database.AdminConnectionString, committedHoldId))
+                .Should()
+                .BeFalse();
+
+            await tx.CommitAsync();
+        }
+
+        (await HoldExistsAsync(host.Database.AdminConnectionString, committedHoldId))
+            .Should()
+            .BeTrue();
+
+        // 2. Rolling back the caller transaction also rolls back a Placed hold from that tx.
+        var rolledBackHoldId = Guid.NewGuid();
+        await using (var tx = await host.Context.Database.BeginTransactionAsync())
+        {
+            var placedOutcome = await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    rolledBackHoldId,
+                    RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                    "rolled back caller tx"
+                )
+            );
+            placedOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+            await tx.RollbackAsync();
+        }
+
+        (await HoldExistsAsync(host.Database.AdminConnectionString, rolledBackHoldId))
+            .Should()
+            .BeFalse();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_locks_with_for_update_without_firing_update_triggers_or_touching_identity_columns()
+    {
+        await using var host = await CreateHostAsync(o => o.SingleTenant());
+
+        // Add GENERATED ALWAYS AS IDENTITY and a strict BEFORE UPDATE trigger that rejects every
+        // UPDATE with P0001.
+        await using (var admin = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var ddl = new NpgsqlCommand(
+                """
+                ALTER TABLE public.guarded_identity_items
+                    ALTER COLUMN "Id" DROP IDENTITY IF EXISTS,
+                    ALTER COLUMN "Id" ADD GENERATED ALWAYS AS IDENTITY;
+
+                CREATE OR REPLACE FUNCTION public.reject_all_updates()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    RAISE EXCEPTION 'history rewrite rejected' USING ERRCODE = 'P0001';
+                END;
+                $$;
+
+                CREATE TRIGGER trg_reject_all_updates
+                    BEFORE UPDATE ON public.guarded_identity_items
+                    FOR EACH ROW
+                    EXECUTE FUNCTION public.reject_all_updates();
+
+                INSERT INTO public.guarded_identity_items ("CreatedAt")
+                VALUES ('2026-06-15T12:00:00Z');
+                """,
+                admin
+            );
+            await ddl.ExecuteNonQueryAsync();
+        }
+
+        var holdId = Guid.NewGuid();
+        var outcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                holdId,
+                RetainedRow.ForKey(_guardedIdentityEntityId, null, 1),
+                "immutable table hold"
+            )
+        );
+
+        outcome.Should().Be(PlaceHoldOutcome.Placed);
+        (await HoldExistsAsync(host.Database.AdminConnectionString, holdId)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_supports_composite_keys_and_value_converters()
+    {
+        await using var host = await CreateHostAsync(o => o.SingleTenant());
+        host.Context.Set<CompositeHoldItem>()
+            .Add(
+                new CompositeHoldItem
+                {
+                    PartA = new TypedKey("a|b"),
+                    PartB = 2,
+                    CreatedAt = _baseTime,
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        var holdId = Guid.NewGuid();
+        var outcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                holdId,
+                RetainedRow.ForKey(_compositeEntityId, null, new TypedKey("a|b"), 2),
+                "composite key hold"
+            )
+        );
+
+        outcome.Should().Be(PlaceHoldOutcome.Placed);
+
+        var recordKey = await ReadHoldRecordKeyAsync(host.Database.AdminConnectionString, holdId);
+        recordKey.Should().Be("""["a|b", "2"]""");
+    }
+
+    [Fact]
+    public async Task RemoveAsync_is_idempotent_and_preserves_original_removed_at_timestamp()
+    {
+        var clock = new MutableTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(o => o.SingleTenant(), clock);
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var holdId = Guid.NewGuid();
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    holdId,
+                    RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                    "idempotent removal"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var firstRemovedAt = _baseTime.AddMinutes(10);
+        clock.SetUtcNow(firstRemovedAt);
+        await host.Holds.RemoveAsync(holdId);
+
+        var recordedFirst = await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdId);
+        recordedFirst.Should().Be(firstRemovedAt);
+
+        clock.SetUtcNow(_baseTime.AddHours(2));
+        await host.Holds.RemoveAsync(holdId);
+
+        var recordedSecond = await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdId);
+        recordedSecond.Should().Be(firstRemovedAt);
+
+        // Removing an unknown hold_id is a no-op.
+        await host.Holds.RemoveAsync(Guid.NewGuid());
+    }
+
+    [Fact]
+    public async Task HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres()
+    {
+        var contract = new HoldSqlContract();
+
+        contract.QualifiedHoldsTable("public").Should().Be("\"public\".\"retention_holds\"");
+        contract
+            .QualifiedHoldsTable("cohort_meta")
+            .Should()
+            .Be("\"cohort_meta\".\"retention_holds\"");
+
+        contract
+            .ActiveHoldPredicate("h", "asOf")
+            .Should()
+            .Be("h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > @asOf)");
+        contract
+            .ActiveHoldPredicate("h", "@asOf")
+            .Should()
+            .Be("h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > @asOf)");
+
+        var existsSql = contract.ActiveHoldExistsPredicate(
+            "public",
+            "entityId",
+            "k.record_key",
+            "asOf"
+        );
+        existsSql
+            .Should()
+            .Be(
+                "EXISTS (SELECT 1 FROM \"public\".\"retention_holds\" h WHERE h.entity_id = @entityId AND h.record_key = k.record_key AND h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > @asOf))"
+            );
+
+        // Verify predicate semantics against real PostgreSQL for active, expiring-at-asOf,
+        // future-expiring, and removed holds.
+        await using var host = await CreateHostAsync(o => o.SingleTenant());
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 2, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 3, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 4, _tenantA);
+
+        var activeHoldId = Guid.NewGuid();
+        var futureExpiryHoldId = Guid.NewGuid();
+        var expiredAtAsOfHoldId = Guid.NewGuid();
+        var removedHoldId = Guid.NewGuid();
+
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                activeHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                "active"
+            )
+        );
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                futureExpiryHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                "future",
+                _baseTime.AddMinutes(5)
+            )
+        );
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                expiredAtAsOfHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 3),
+                "expired at boundary",
+                _baseTime
+            )
+        );
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                removedHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 4),
+                "removed"
+            )
+        );
+        await host.Holds.RemoveAsync(removedHoldId);
+
+        await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
+        await conn.OpenAsync();
+
+        await using var cmd = new NpgsqlCommand(
+            $"""
+            SELECT k.record_key
+            FROM (VALUES ('1'), ('2'), ('3'), ('4')) AS k(record_key)
+            WHERE {existsSql}
+            ORDER BY k.record_key;
+            """,
+            conn
+        );
+        cmd.Parameters.AddWithValue("entityId", _tenantedEntityId);
+        cmd.Parameters.AddWithValue("asOf", _baseTime);
+
+        var matchedKeys = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            matchedKeys.Add(reader.GetString(0));
+        }
+
+        matchedKeys.Should().Equal("1", "2");
+    }
+
+    private async Task<HoldsTestHost> CreateHostAsync(
+        Action<CohortOptionsBuilder> configureOptions,
+        TimeProvider? timeProvider = null
+    )
+    {
+        var database = await fixture.CreateDatabaseAsync();
+        var services = new ServiceCollection();
+        services.AddDbContext<HoldsTestDbContext>(options =>
+            options.UseNpgsql(database.MigratorConnectionString)
+        );
+        if (timeProvider is not null)
+        {
+            services.AddSingleton(timeProvider);
+        }
+
+        services.AddCohort<HoldsTestDbContext>(configureOptions);
+
+        var provider = services.BuildServiceProvider();
+        var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<HoldsTestDbContext>();
+        await context.Database.EnsureCreatedAsync();
+
+        return new HoldsTestHost(database, provider, scope, context);
+    }
+
+    private static async Task SeedTenantedItemAsync(
+        HoldsTestDbContext context,
+        int id,
+        Guid tenantId
+    )
+    {
+        context
+            .Set<TenantedHoldItem>()
+            .Add(
+                new TenantedHoldItem
+                {
+                    Id = id,
+                    TenantId = tenantId,
+                    CreatedAt = _baseTime,
+                }
+            );
+        await context.SaveChangesAsync();
+    }
+
+    private static async Task<bool> HoldExistsAsync(string connectionString, Guid holdId)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM public.retention_holds WHERE hold_id = @holdId);",
+            conn
+        );
+        cmd.Parameters.AddWithValue("holdId", holdId);
+        return (bool)(await cmd.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<string?> ReadHoldRecordKeyAsync(string connectionString, Guid holdId)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT record_key FROM public.retention_holds WHERE hold_id = @holdId;",
+            conn
+        );
+        cmd.Parameters.AddWithValue("holdId", holdId);
+        return await cmd.ExecuteScalarAsync() as string;
+    }
+
+    private static async Task<DateTimeOffset?> ReadRemovedAtAsync(
+        string connectionString,
+        Guid holdId
+    )
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT removed_at FROM public.retention_holds WHERE hold_id = @holdId;",
+            conn
+        );
+        cmd.Parameters.AddWithValue("holdId", holdId);
+        var result = await cmd.ExecuteScalarAsync();
+        return result is DateTime dt
+            ? new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc), TimeSpan.Zero)
+            : null;
+    }
+
+    private sealed class HoldsTestHost(
+        TestPostgresDatabase database,
+        ServiceProvider provider,
+        AsyncServiceScope scope,
+        HoldsTestDbContext context
+    ) : IAsyncDisposable
+    {
+        public TestPostgresDatabase Database { get; } = database;
+
+        public HoldsTestDbContext Context { get; } = context;
+
+        public IRetentionHolds Holds => scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+
+        public async ValueTask DisposeAsync()
+        {
+            await scope.DisposeAsync();
+            await provider.DisposeAsync();
+            await Database.DisposeAsync();
+        }
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initialUtcNow) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = initialUtcNow;
+
+        public void SetUtcNow(DateTimeOffset value) => _utcNow = value;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+    }
+
+    private sealed record TypedKey(string Value);
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000001")]
+    [Retain("tenanted-holds", "CreatedAt")]
+    private sealed class TenantedHoldItem
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000002")]
+    [Retain("tenantless-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private sealed class TenantlessHoldItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000003")]
+    [Retain("guarded-identity-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private sealed class GuardedIdentityItem
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b3000000-0000-0000-0000-000000000004")]
+    [Retain("composite-holds", "CreatedAt")]
+    [RetentionTenantless]
+    private sealed class CompositeHoldItem
+    {
+        public TypedKey PartA { get; set; } = new(string.Empty);
+
+        public int PartB { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class HoldsTestDbContext(DbContextOptions<HoldsTestDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TenantedHoldItem>(entity =>
+            {
+                entity.ToTable("tenanted_hold_items");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<TenantlessHoldItem>(entity =>
+            {
+                entity.ToTable("tenantless_hold_items");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<GuardedIdentityItem>(entity =>
+            {
+                entity.ToTable("guarded_identity_items");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<CompositeHoldItem>(entity =>
+            {
+                entity.ToTable("composite_hold_items");
+                entity.HasKey(e => new { e.PartA, e.PartB });
+                entity.Property(e => e.PartA).HasConversion(k => k.Value, s => new TypedKey(s));
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+}

@@ -1,0 +1,26 @@
+invariants:
+  - id: REG-001
+    title: Cohort owns only the connections it opens and always uses EF Core Database APIs under IRetentionExecutionScope
+    rule: Every Cohort database operation enters IRetentionExecutionScope.RunAsync, opens a closed connection via DbContext.Database.OpenConnectionAsync, and closes it via DbContext.Database.CloseConnectionAsync only when Cohort opened it.
+    why: Opening and closing through EF Core ensures host DbConnectionInterceptor hooks (such as RLS role switching and session resets) run without prematurely closing caller-owned connections or transactions.
+    owner:
+      - CohortConnectionLease.AcquireAsync
+      - CohortConnectionLease.DisposeAsync
+      - PostgresCohortReadiness.EnsureReadyAsync
+    proof:
+      - CohortReadinessTests.CohortConnectionLease_fires_DbConnectionInterceptor_and_preserves_caller_open_connection
+      - CohortReadinessTests.Happy_path_auto_installs_hold_guards_skips_partitioned_tables_and_caches_per_scope
+  - id: REG-002
+    title: Readiness refuses invalid providers, options, and EF models before opening a connection, and gates PostgreSQL 15+ before issuing SQL
+    rule: Readiness validates the EF Core provider, CohortOptions, and EF Core IModel with zero database connections, then checks PostgreSQL major version >= 15 on the opened connection before executing any Cohort SQL.
+    why: Failing fast with zero I/O keeps misconfigured hosts from touching the database, and gating PostgreSQL 15+ prevents unsupported transition-table or catalog SQL from failing partway through readiness.
+    owner:
+      - CohortReadinessValidator.ValidateNonPostgresProvider
+      - CohortReadinessValidator.Validate
+      - PostgresCohortReadiness.EnsureReadyAsync
+    proof:
+      - CohortReadinessTests.PreSql_provider_refusal_throws_without_opening_connection
+      - CohortReadinessTests.PreSql_options_refusals_throw_without_opening_connection
+      - CohortReadinessTests.PreSql_model_refusals_collect_all_errors_without_opening_connection
+      - CohortReadinessTests.PreSql_altered_or_missing_cohort_tables_in_model_refuses_without_opening_connection
+      - CohortReadinessTests.Postgres_below_15_refuses_inside_readiness_scope

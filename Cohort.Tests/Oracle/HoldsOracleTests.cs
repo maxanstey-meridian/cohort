@@ -68,10 +68,9 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         field.IsStatic.Should().BeTrue();
     }
 
-    // Shortfall rows: the PlaceHoldOutcome closed set.
+    // Active rows: the PlaceHoldOutcome closed set.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Place_Hold_Outcome_Placed()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -89,7 +88,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -110,7 +108,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Place_Hold_Outcome_Row_Not_Found()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -127,10 +124,9 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         outcome.Should().Be(PlaceHoldOutcome.RowNotFound);
     }
 
-    // Shortfall rows: the migration extensions.
+    // Active rows: the migration extensions.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Ext_Cohort_Migration_Builder_Extensions_Create_Cohort_Hold_Guard()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -174,7 +170,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Ext_Cohort_Migration_Builder_Extensions_Guard_Held_Rows()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -215,10 +210,9 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         released.IsMatch.Should().BeTrue(released.FormatDiagnostics());
     }
 
-    // Shortfall rows: the port calls.
+    // Active rows: the port calls.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Holds_Place_Async()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.MultiTenant("TenantId"));
@@ -257,7 +251,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Holds_Remove_Async()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());

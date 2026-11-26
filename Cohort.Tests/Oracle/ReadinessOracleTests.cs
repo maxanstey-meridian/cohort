@@ -190,7 +190,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     // Shortfall rows: the readiness slice stubs.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public void Api_Ext_Cohort_Model_Builder_Extensions_Configure_Cohort_Tables()
     {
         var modelBuilder = new ModelBuilder();
@@ -216,7 +215,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public void Api_Ext_Retention_Entity_Ids_Of()
     {
         var id = RetentionEntityIds.Of<ReadinessEntityIdProbe>();
@@ -479,7 +477,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     // Shortfall rows: the readiness refusals.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Ambiguous_Shared_Table()
     {
         var services = new ServiceCollection();
@@ -496,7 +493,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Conflicting_Retain_And_Exempt()
     {
         var services = new ServiceCollection();
@@ -517,7 +513,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Duplicate_Entity_Id()
     {
         var services = new ServiceCollection();
@@ -534,7 +529,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Empty_Erasure_Subject_Kind()
     {
         new ErasureSubjectAttribute("   ").Kind.Should().Be("   ");
@@ -555,7 +549,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Erasure_Subject_On_Non_Retained()
     {
         var services = new ServiceCollection();
@@ -576,7 +569,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Insufficient_Trigger_Privileges()
     {
         await using var database = await fixture.CreateDatabaseAsync();
@@ -600,12 +592,11 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         }
         finally
         {
-            await DropRoleAsync(database.AdminConnectionString, roleName);
+            await DropRoleAsync(database.AdminConnectionString, database.DatabaseName, roleName);
         }
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Invalid_Anonymise_Attribute()
     {
         var services = new ServiceCollection();
@@ -638,7 +629,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Invalid_Options()
     {
         var services = new ServiceCollection();
@@ -699,7 +689,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Missing_Configure_Cohort_Tables()
     {
         var services = new ServiceCollection();
@@ -716,7 +705,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Missing_Or_Invalid_Entity_Id()
     {
         var services = new ServiceCollection();
@@ -751,7 +739,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Missing_Tenancy_Config()
     {
         var services = new ServiceCollection();
@@ -771,7 +758,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Missing_Tenant_Column()
     {
         var services = new ServiceCollection();
@@ -788,7 +774,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_No_Primary_Key()
     {
         var services = new ServiceCollection();
@@ -805,7 +790,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Non_DateTime_Anchor()
     {
         var services = new ServiceCollection();
@@ -832,7 +816,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Non_Postgresql_Provider()
     {
         var services = new ServiceCollection();
@@ -851,7 +834,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Postgresql_Below_15()
     {
         await using var container = new PostgreSqlBuilder("postgres:14-alpine").Build();
@@ -880,7 +862,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Readiness_Renamed_Cohort_Column()
     {
         await using var database = await fixture.CreateDatabaseAsync();
@@ -1012,7 +993,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     // Shortfall row: the tenancy ruling.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Tenancy_Config()
     {
         var unconfiguredOptions = ResolveOptions(_ => { });
@@ -1211,13 +1191,21 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         return (roleName, builder.ConnectionString);
     }
 
-    private static async Task DropRoleAsync(string adminConnectionString, string roleName)
+    private static async Task DropRoleAsync(
+        string adminConnectionString,
+        string databaseName,
+        string roleName
+    )
     {
+        NpgsqlConnection.ClearAllPools();
         await using var connection = new NpgsqlConnection(adminConnectionString);
         await connection.OpenAsync();
 
         await using var command = new NpgsqlCommand(
-            $"""DROP ROLE IF EXISTS "{roleName}";""",
+            $"""
+            REVOKE ALL PRIVILEGES ON DATABASE "{databaseName}" FROM "{roleName}";
+            DROP ROLE IF EXISTS "{roleName}";
+            """,
             connection
         );
         await command.ExecuteNonQueryAsync();

@@ -2,6 +2,7 @@ using Cohort.Application;
 using Cohort.Modules.Erasure;
 using Cohort.Modules.Holds;
 using Cohort.Modules.Registry;
+using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -33,6 +34,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(options);
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(RetentionExecutionScope.Unisolated);
+        services.AddScoped<ICohortDbContextAccessor, CohortDbContextAccessor<TContext>>();
         services.AddRegistryModule();
         services.AddHoldsModule();
         services.AddRetentionModule();

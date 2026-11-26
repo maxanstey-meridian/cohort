@@ -278,7 +278,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     // --- Shortfall rows: locked expects that today's Phase 0 stubs do not deliver yet. ---
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Sweep_Execute_Async()
     {
         await using var scenario = await CreateScenarioAsync<SweepPortContext>(
@@ -307,7 +306,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Plain()
     {
         await using var scenario = await CreateScenarioAsync<PlainContext>(
@@ -344,7 +342,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Composite_Pk()
     {
         // The two due/kept pairs below collide under any naive joined key text
@@ -401,7 +398,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Global_Query_Filter()
     {
         await using var scenario = await CreateScenarioAsync<FilteredContext>(
@@ -463,7 +459,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Non_Public_Schema()
     {
         await using var scenario = await CreateScenarioAsync<ArchivedContext>(
@@ -522,7 +517,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Owned_Inline()
     {
         await using var scenario = await CreateScenarioAsync<InlineOwnedContext>(
@@ -569,7 +563,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Owned_Json()
     {
         await using var scenario = await CreateScenarioAsync<JsonOwnedContext>(
@@ -1322,7 +1315,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Ef_Value_Converter()
     {
         await using var scenario = await CreateScenarioAsync<ConvertedContext>(
@@ -1363,7 +1355,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Strategy_No_Rule()
     {
         await using var scenario = await CreateScenarioAsync<NoRuleContext>(
@@ -1410,7 +1401,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Strategy_Purge()
     {
         await using var scenario = await CreateScenarioAsync<StrategyPurgeContext>(
@@ -1454,7 +1444,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Calendar_Boundary()
     {
         var boundary = new DateTimeOffset(2025, 2, 28, 0, 0, 0, TimeSpan.Zero);
@@ -1571,7 +1560,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Missing_Rule_And_Anchor()
     {
         await using var scenario = await CreateScenarioAsync<MissingRuleContext>(
@@ -1622,7 +1610,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Owned_Entity_Types()
     {
         await using var scenario = await CreateScenarioAsync<OwnedTypesContext>(

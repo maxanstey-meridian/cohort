@@ -8,6 +8,7 @@ using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
@@ -124,6 +125,31 @@ public sealed class AbpStyleSuite : ILayerBSuite
             {
                 await using var command = new NpgsqlCommand(_templateDdl, connection);
                 await command.ExecuteNonQueryAsync(cancellationToken);
+
+                var migrationBuilder = new MigrationBuilder(
+                    CohortMigrationTestHelper.NpgsqlProviderName
+                );
+                migrationBuilder.CreateCohortHoldGuard("public");
+                migrationBuilder.GuardHeldRows(
+                    "AbpUsers",
+                    Guid.Parse(UserEntityIdText),
+                    schema: "public"
+                );
+                migrationBuilder.GuardHeldRows(
+                    "AbpOrganizationUnits",
+                    Guid.Parse(OrgUnitEntityIdText),
+                    schema: "public"
+                );
+                migrationBuilder.GuardHeldRows(
+                    "AbpAuditLogs",
+                    Guid.Parse(AuditLogEntityIdText),
+                    schema: "public"
+                );
+                await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+                    connection,
+                    migrationBuilder.Operations,
+                    cancellationToken
+                );
             },
             cancellationToken
         );

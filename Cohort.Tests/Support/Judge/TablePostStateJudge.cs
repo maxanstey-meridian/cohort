@@ -286,9 +286,20 @@ public sealed class TablePostStateJudge
     {
         var keyDisplay = FormatKey(expectation.KeyValues);
         var columns = new List<string> { expectation.DeletedAtColumn };
-        if (expectation.FlagColumn is not null)
+        if (
+            expectation.FlagColumn is not null
+            && !columns.Contains(expectation.FlagColumn, StringComparer.Ordinal)
+        )
         {
             columns.Add(expectation.FlagColumn);
+        }
+
+        foreach (var column in expectation.ExpectedColumnValues.Keys)
+        {
+            if (!columns.Contains(column, StringComparer.Ordinal))
+            {
+                columns.Add(column);
+            }
         }
 
         var actualRow = await SelectSingleMatchingRowAsync(
@@ -339,10 +350,8 @@ public sealed class TablePostStateJudge
                     $"Expected soft-delete timestamp column '{expectation.DeletedAtColumn}' to be populated."
                 )
             );
-            return;
         }
-
-        if (
+        else if (
             expectation.ExpectedDeletedAtMin is { } expectedMin
             && actualDeletedAt.ToUniversalTime() < expectedMin.ToUniversalTime()
         )
@@ -357,6 +366,24 @@ public sealed class TablePostStateJudge
                     "Soft-delete timestamp is earlier than the expected minimum."
                 )
             );
+        }
+
+        foreach (var (column, expectedValue) in expectation.ExpectedColumnValues)
+        {
+            var actualValue = actualRow[column];
+            if (!ValuesEqual(expectedValue, actualValue))
+            {
+                mismatches.Add(
+                    new JudgeMismatch(
+                        displayTable,
+                        keyDisplay,
+                        column,
+                        FormatValue(expectedValue),
+                        FormatValue(actualValue),
+                        $"Column '{column}' value did not match expectation."
+                    )
+                );
+            }
         }
     }
 

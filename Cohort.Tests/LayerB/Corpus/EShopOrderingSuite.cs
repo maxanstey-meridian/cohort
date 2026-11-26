@@ -2,9 +2,12 @@ using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 
@@ -20,100 +23,103 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
     private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
 
-    private const string TemplateSchemaSql = """
-        CREATE SCHEMA ordering;
+    private static readonly string _templateSchemaSql =
+        """
+            CREATE SCHEMA ordering;
 
-        CREATE SEQUENCE ordering.buyerseq START WITH 1 INCREMENT BY 10 NO CYCLE;
-        CREATE SEQUENCE ordering.orderseq START WITH 1 INCREMENT BY 10 NO CYCLE;
-        CREATE SEQUENCE ordering.orderitemseq START WITH 1 INCREMENT BY 10 NO CYCLE;
-        CREATE SEQUENCE ordering.paymentseq START WITH 1 INCREMENT BY 10 NO CYCLE;
+            CREATE SEQUENCE ordering.buyerseq START WITH 1 INCREMENT BY 10 NO CYCLE;
+            CREATE SEQUENCE ordering.orderseq START WITH 1 INCREMENT BY 10 NO CYCLE;
+            CREATE SEQUENCE ordering.orderitemseq START WITH 1 INCREMENT BY 10 NO CYCLE;
+            CREATE SEQUENCE ordering.paymentseq START WITH 1 INCREMENT BY 10 NO CYCLE;
 
-        CREATE TABLE ordering.cardtypes (
-            "Id" integer NOT NULL,
-            "Name" character varying(200) NOT NULL,
-            CONSTRAINT "PK_cardtypes" PRIMARY KEY ("Id")
-        );
+            CREATE TABLE ordering.cardtypes (
+                "Id" integer NOT NULL,
+                "Name" character varying(200) NOT NULL,
+                CONSTRAINT "PK_cardtypes" PRIMARY KEY ("Id")
+            );
 
-        CREATE TABLE ordering.buyers (
-            "Id" integer NOT NULL,
-            "IdentityGuid" character varying(200) NOT NULL,
-            "Name" text NULL,
-            "CreatedAt" timestamp with time zone NOT NULL,
-            CONSTRAINT "PK_buyers" PRIMARY KEY ("Id")
-        );
+            CREATE TABLE ordering.buyers (
+                "Id" integer NOT NULL,
+                "IdentityGuid" character varying(200) NOT NULL,
+                "Name" text NULL,
+                "CreatedAt" timestamp with time zone NOT NULL,
+                CONSTRAINT "PK_buyers" PRIMARY KEY ("Id")
+            );
 
-        CREATE UNIQUE INDEX "IX_buyers_IdentityGuid" ON ordering.buyers ("IdentityGuid");
+            CREATE UNIQUE INDEX "IX_buyers_IdentityGuid" ON ordering.buyers ("IdentityGuid");
 
-        CREATE TABLE ordering.paymentmethods (
-            "Id" integer NOT NULL,
-            "CardTypeId" integer NOT NULL,
-            "BuyerId" integer NOT NULL,
-            "Alias" character varying(200) NOT NULL,
-            "CardHolderName" character varying(200) NOT NULL,
-            "CardNumber" character varying(25) NOT NULL,
-            "Expiration" timestamp with time zone NOT NULL,
-            CONSTRAINT "PK_paymentmethods" PRIMARY KEY ("Id"),
-            CONSTRAINT "FK_paymentmethods_buyers_BuyerId"
-                FOREIGN KEY ("BuyerId") REFERENCES ordering.buyers ("Id") ON DELETE CASCADE,
-            CONSTRAINT "FK_paymentmethods_cardtypes_CardTypeId"
-                FOREIGN KEY ("CardTypeId") REFERENCES ordering.cardtypes ("Id") ON DELETE CASCADE
-        );
+            CREATE TABLE ordering.paymentmethods (
+                "Id" integer NOT NULL,
+                "CardTypeId" integer NOT NULL,
+                "BuyerId" integer NOT NULL,
+                "Alias" character varying(200) NOT NULL,
+                "CardHolderName" character varying(200) NOT NULL,
+                "CardNumber" character varying(25) NOT NULL,
+                "Expiration" timestamp with time zone NOT NULL,
+                CONSTRAINT "PK_paymentmethods" PRIMARY KEY ("Id"),
+                CONSTRAINT "FK_paymentmethods_buyers_BuyerId"
+                    FOREIGN KEY ("BuyerId") REFERENCES ordering.buyers ("Id") ON DELETE CASCADE,
+                CONSTRAINT "FK_paymentmethods_cardtypes_CardTypeId"
+                    FOREIGN KEY ("CardTypeId") REFERENCES ordering.cardtypes ("Id") ON DELETE CASCADE
+            );
 
-        CREATE INDEX "IX_paymentmethods_BuyerId" ON ordering.paymentmethods ("BuyerId");
-        CREATE INDEX "IX_paymentmethods_CardTypeId" ON ordering.paymentmethods ("CardTypeId");
+            CREATE INDEX "IX_paymentmethods_BuyerId" ON ordering.paymentmethods ("BuyerId");
+            CREATE INDEX "IX_paymentmethods_CardTypeId" ON ordering.paymentmethods ("CardTypeId");
 
-        CREATE TABLE ordering.orders (
-            "Id" integer NOT NULL,
-            "OrderDate" timestamp with time zone NOT NULL,
-            "Address_Street" text NULL,
-            "Address_City" text NULL,
-            "Address_State" text NULL,
-            "Address_Country" text NULL,
-            "Address_ZipCode" text NULL,
-            "BuyerId" integer NULL,
-            "BuyerIdentityGuid" character varying(200) NULL,
-            "OrderStatus" character varying(30) NOT NULL,
-            "Description" text NULL,
-            "PaymentMethodId" integer NULL,
-            CONSTRAINT "PK_orders" PRIMARY KEY ("Id"),
-            CONSTRAINT "FK_orders_buyers_BuyerId"
-                FOREIGN KEY ("BuyerId") REFERENCES ordering.buyers ("Id") ON DELETE NO ACTION,
-            CONSTRAINT "FK_orders_paymentmethods_PaymentMethodId"
-                FOREIGN KEY ("PaymentMethodId") REFERENCES ordering.paymentmethods ("Id") ON DELETE RESTRICT
-        );
+            CREATE TABLE ordering.orders (
+                "Id" integer NOT NULL,
+                "OrderDate" timestamp with time zone NOT NULL,
+                "Address_Street" text NULL,
+                "Address_City" text NULL,
+                "Address_State" text NULL,
+                "Address_Country" text NULL,
+                "Address_ZipCode" text NULL,
+                "BuyerId" integer NULL,
+                "BuyerIdentityGuid" character varying(200) NULL,
+                "OrderStatus" character varying(30) NOT NULL,
+                "Description" text NULL,
+                "PaymentMethodId" integer NULL,
+                CONSTRAINT "PK_orders" PRIMARY KEY ("Id"),
+                CONSTRAINT "FK_orders_buyers_BuyerId"
+                    FOREIGN KEY ("BuyerId") REFERENCES ordering.buyers ("Id") ON DELETE NO ACTION,
+                CONSTRAINT "FK_orders_paymentmethods_PaymentMethodId"
+                    FOREIGN KEY ("PaymentMethodId") REFERENCES ordering.paymentmethods ("Id") ON DELETE RESTRICT
+            );
 
-        CREATE INDEX "IX_orders_BuyerId" ON ordering.orders ("BuyerId");
-        CREATE INDEX "IX_orders_PaymentMethodId" ON ordering.orders ("PaymentMethodId");
+            CREATE INDEX "IX_orders_BuyerId" ON ordering.orders ("BuyerId");
+            CREATE INDEX "IX_orders_PaymentMethodId" ON ordering.orders ("PaymentMethodId");
 
-        CREATE TABLE ordering."orderItems" (
-            "Id" integer NOT NULL,
-            "ProductName" text NOT NULL,
-            "PictureUrl" text NULL,
-            "UnitPrice" numeric NOT NULL,
-            "Discount" numeric NOT NULL,
-            "Units" integer NOT NULL,
-            "ProductId" integer NOT NULL,
-            "OrderId" integer NOT NULL,
-            CONSTRAINT "PK_orderItems" PRIMARY KEY ("Id"),
-            CONSTRAINT "FK_orderItems_orders_OrderId"
-                FOREIGN KEY ("OrderId") REFERENCES ordering.orders ("Id") ON DELETE CASCADE
-        );
+            CREATE TABLE ordering."orderItems" (
+                "Id" integer NOT NULL,
+                "ProductName" text NOT NULL,
+                "PictureUrl" text NULL,
+                "UnitPrice" numeric NOT NULL,
+                "Discount" numeric NOT NULL,
+                "Units" integer NOT NULL,
+                "ProductId" integer NOT NULL,
+                "OrderId" integer NOT NULL,
+                CONSTRAINT "PK_orderItems" PRIMARY KEY ("Id"),
+                CONSTRAINT "FK_orderItems_orders_OrderId"
+                    FOREIGN KEY ("OrderId") REFERENCES ordering.orders ("Id") ON DELETE CASCADE
+            );
 
-        CREATE INDEX "IX_orderItems_OrderId" ON ordering."orderItems" ("OrderId");
+            CREATE INDEX "IX_orderItems_OrderId" ON ordering."orderItems" ("OrderId");
 
-        GRANT USAGE ON SCHEMA ordering TO cohort_app_tenant, cohort_app_system;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ordering TO cohort_app_tenant;
-        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ordering TO cohort_app_tenant;
-        GRANT SELECT ON ALL TABLES IN SCHEMA ordering TO cohort_app_system;
-        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ordering TO cohort_app_system;
+            GRANT USAGE ON SCHEMA ordering TO cohort_app_tenant, cohort_app_system;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ordering TO cohort_app_tenant;
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ordering TO cohort_app_tenant;
+            GRANT SELECT ON ALL TABLES IN SCHEMA ordering TO cohort_app_system;
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ordering TO cohort_app_system;
 
-        ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
-            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cohort_app_tenant;
-        ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
-            GRANT USAGE, SELECT ON SEQUENCES TO cohort_app_tenant;
-        ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
-            GRANT SELECT ON TABLES TO cohort_app_system;
-        """;
+            ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
+                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cohort_app_tenant;
+            ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
+                GRANT USAGE, SELECT ON SEQUENCES TO cohort_app_tenant;
+            ALTER DEFAULT PRIVILEGES FOR ROLE cohort_migrator IN SCHEMA ordering
+                GRANT SELECT ON TABLES TO cohort_app_system;
+            """
+        + Environment.NewLine
+        + LayerBCohortTables.BuildCreateTablesAndGrantsSql(SchemaName);
 
     public string SuiteName => "EShopOrdering";
 
@@ -128,7 +134,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
             .CreateTemplateDatabaseAsync(
                 async connection =>
                 {
-                    await using var command = new NpgsqlCommand(TemplateSchemaSql, connection);
+                    await using var command = new NpgsqlCommand(_templateSchemaSql, connection);
                     await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 },
                 cancellationToken
@@ -164,15 +170,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         await using var provider = BuildServiceProvider(
             db.TenantRoleConnectionString,
-            new Dictionary<string, RetentionRule?>(StringComparer.Ordinal)
-            {
-                ["eshop-orders"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                ["eshop-buyers"] = new(RetentionPeriod.FromYears(5), RetentionStrategy.Purge),
-                ["eshop-payment-methods"] = new(
-                    RetentionPeriod.FromYears(5),
-                    RetentionStrategy.Purge
-                ),
-            }
+            DefaultRules()
         );
 
         return await LayerBExecutionHelper
@@ -181,7 +179,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                 async () =>
                 {
                     await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingDbContext>();
+                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
 
                     var visa = new CardType { Id = 1, Name = "Visa" };
                     var buyer = new Buyer
@@ -213,7 +211,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         },
                         Buyer = buyer,
                         BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = "Shipped",
+                        OrderStatus = OrderStatus.Shipped,
                         Description = "Due historical order",
                         PaymentMethod = paymentMethod,
                         OrderItems =
@@ -242,7 +240,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         },
                         Buyer = buyer,
                         BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = "Submitted",
+                        OrderStatus = OrderStatus.Submitted,
                         Description = "Active recent order",
                         PaymentMethod = paymentMethod,
                         OrderItems =
@@ -279,6 +277,8 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         .ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt), cancellationToken)
                         .ConfigureAwait(false);
 
+                    EnsureNoEntityFailures(result.EntityFailures, "non-public schema sweep");
+
                     var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
                     LayerBExecutionHelper.EnsureJudgeMatch(
                         await tableJudge
@@ -286,15 +286,15 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "orders",
                                 [
-                                    RowExpectation.Purged(IdKey(state.DueOrderId)),
+                                    RowExpectation.Purged(TestSqlHelpers.Row(state.DueOrderId)),
                                     RowExpectation.Present(
-                                        IdKey(state.FreshOrderId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["Address_Street"] = "42 Babbage Square",
-                                            ["Address_City"] = "Bristol",
-                                            ["Address_ZipCode"] = "BS1 4TR",
-                                        }
+                                        TestSqlHelpers.Row(state.FreshOrderId),
+                                        TestSqlHelpers.Columns(
+                                            ("Address_Street", "42 Babbage Square"),
+                                            ("Address_City", "Bristol"),
+                                            ("Address_ZipCode", "BS1 4TR"),
+                                            ("OrderStatus", "Submitted")
+                                        )
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -310,13 +310,10 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "orderItems",
                                 [
-                                    RowExpectation.Purged(IdKey(state.DueItemId)),
+                                    RowExpectation.Purged(TestSqlHelpers.Row(state.DueItemId)),
                                     RowExpectation.Present(
-                                        IdKey(state.FreshItemId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["ProductName"] = "Punch Card Pack",
-                                        }
+                                        TestSqlHelpers.Row(state.FreshItemId),
+                                        TestSqlHelpers.Columns(("ProductName", "Punch Card Pack"))
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -337,44 +334,13 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                     RunKind: "sweep",
                                     Status: "completed",
                                     RequireCompletedAt: true,
-                                    [
-                                        new ExpectedEntitySummary(
-                                            BuyerEntityIdText,
-                                            "eshop-buyers",
-                                            "purge",
-                                            Affected: 0,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
-                                        ),
-                                        new ExpectedEntitySummary(
-                                            PaymentMethodEntityIdText,
-                                            "eshop-payment-methods",
-                                            "purge",
-                                            Affected: 0,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
-                                        ),
-                                        new ExpectedEntitySummary(
-                                            OrderEntityIdText,
-                                            "eshop-orders",
-                                            "purge",
-                                            Affected: 1,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0,
-                                            ExpectedRecordKeys:
-                                            [
-                                                state.DueOrderId.ToString(
-                                                    CultureInfo.InvariantCulture
-                                                ),
-                                            ]
-                                        ),
-                                    ]
+                                    BuildSummaries(
+                                        ordersAffected: 1,
+                                        orderRecordKeys:
+                                        [
+                                            state.DueOrderId.ToString(CultureInfo.InvariantCulture),
+                                        ]
+                                    )
                                 ),
                                 cancellationToken
                             )
@@ -398,15 +364,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         await using var provider = BuildServiceProvider(
             db.TenantRoleConnectionString,
-            new Dictionary<string, RetentionRule?>(StringComparer.Ordinal)
-            {
-                ["eshop-orders"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                ["eshop-buyers"] = new(RetentionPeriod.FromYears(5), RetentionStrategy.Purge),
-                ["eshop-payment-methods"] = new(
-                    RetentionPeriod.FromDays(30),
-                    RetentionStrategy.Purge
-                ),
-            }
+            DefaultRules(paymentMethods: RetentionPeriod.FromDays(30))
         );
 
         return await LayerBExecutionHelper
@@ -415,7 +373,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                 async () =>
                 {
                     await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingDbContext>();
+                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
 
                     var mastercard = new CardType { Id = 2, Name = "Mastercard" };
                     var buyer = new Buyer
@@ -446,7 +404,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         },
                         Buyer = buyer,
                         BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = "Paid",
+                        OrderStatus = OrderStatus.Paid,
                         Description = "Order referencing due payment method via ON DELETE RESTRICT",
                         PaymentMethod = duePaymentMethod,
                     };
@@ -470,6 +428,8 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         .ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt), cancellationToken)
                         .ConfigureAwait(false);
 
+                    EnsureNoEntityFailures(result.EntityFailures, "RESTRICT-blocked sweep");
+
                     var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
                     LayerBExecutionHelper.EnsureJudgeMatch(
                         await tableJudge
@@ -478,11 +438,8 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 "paymentmethods",
                                 [
                                     RowExpectation.Present(
-                                        IdKey(state.PaymentMethodId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["Alias"] = "Expired Corporate Card",
-                                        }
+                                        TestSqlHelpers.Row(state.PaymentMethodId),
+                                        TestSqlHelpers.Columns(("Alias", "Expired Corporate Card"))
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -499,11 +456,10 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 "orders",
                                 [
                                     RowExpectation.Present(
-                                        IdKey(state.OrderId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["PaymentMethodId"] = state.PaymentMethodId,
-                                        }
+                                        TestSqlHelpers.Row(state.OrderId),
+                                        TestSqlHelpers.Columns(
+                                            ("PaymentMethodId", state.PaymentMethodId)
+                                        )
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -524,38 +480,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                     RunKind: "sweep",
                                     Status: "completed",
                                     RequireCompletedAt: true,
-                                    [
-                                        new ExpectedEntitySummary(
-                                            BuyerEntityIdText,
-                                            "eshop-buyers",
-                                            "purge",
-                                            Affected: 0,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
-                                        ),
-                                        new ExpectedEntitySummary(
-                                            PaymentMethodEntityIdText,
-                                            "eshop-payment-methods",
-                                            "purge",
-                                            Affected: 0,
-                                            Held: 0,
-                                            Blocked: 1,
-                                            Deferred: 0,
-                                            NullAnchor: 0
-                                        ),
-                                        new ExpectedEntitySummary(
-                                            OrderEntityIdText,
-                                            "eshop-orders",
-                                            "purge",
-                                            Affected: 0,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
-                                        ),
-                                    ]
+                                    BuildSummaries(paymentMethodsBlocked: 1)
                                 ),
                                 cancellationToken
                             )
@@ -579,15 +504,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         await using var provider = BuildServiceProvider(
             db.TenantRoleConnectionString,
-            new Dictionary<string, RetentionRule?>(StringComparer.Ordinal)
-            {
-                ["eshop-orders"] = new(RetentionPeriod.FromYears(5), RetentionStrategy.Purge),
-                ["eshop-buyers"] = new(RetentionPeriod.FromYears(5), RetentionStrategy.Purge),
-                ["eshop-payment-methods"] = new(
-                    RetentionPeriod.FromYears(5),
-                    RetentionStrategy.Purge
-                ),
-            }
+            DefaultRules(orders: RetentionPeriod.FromYears(5))
         );
 
         const string targetBuyerGuid = "buyer-erase-target";
@@ -599,7 +516,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                 async () =>
                 {
                     await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingDbContext>();
+                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
 
                     var amex = new CardType { Id = 3, Name = "Amex" };
                     var targetBuyer = new Buyer
@@ -647,7 +564,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         },
                         Buyer = targetBuyer,
                         BuyerIdentityGuid = targetBuyerGuid,
-                        OrderStatus = "Submitted",
+                        OrderStatus = OrderStatus.Submitted,
                         PaymentMethod = targetPayment,
                         OrderItems =
                         [
@@ -674,7 +591,7 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         },
                         Buyer = bystanderBuyer,
                         BuyerIdentityGuid = bystanderBuyerGuid,
-                        OrderStatus = "Submitted",
+                        OrderStatus = OrderStatus.Submitted,
                         PaymentMethod = bystanderPayment,
                         OrderItems =
                         [
@@ -720,12 +637,14 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                         )
                         .ConfigureAwait(false);
 
-                    if (!result.Complete)
+                    if (result.Complete)
                     {
                         throw new InvalidOperationException(
-                            "Expected non-public schema erasure run to complete cleanly."
+                            "Expected non-public schema erasure run to report Complete = false because retained PaymentMethod blocks Buyer cascade."
                         );
                     }
+
+                    EnsureNoEntityFailures(result.EntityFailures, "non-public schema erasure");
 
                     var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
                     LayerBExecutionHelper.EnsureJudgeMatch(
@@ -734,13 +653,12 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "orders",
                                 [
-                                    RowExpectation.Purged(IdKey(state.TargetOrderId)),
+                                    RowExpectation.Purged(TestSqlHelpers.Row(state.TargetOrderId)),
                                     RowExpectation.Present(
-                                        IdKey(state.BystanderOrderId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["BuyerIdentityGuid"] = bystanderBuyerGuid,
-                                        }
+                                        TestSqlHelpers.Row(state.BystanderOrderId),
+                                        TestSqlHelpers.Columns(
+                                            ("BuyerIdentityGuid", bystanderBuyerGuid)
+                                        )
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -756,13 +674,10 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "orderItems",
                                 [
-                                    RowExpectation.Purged(IdKey(state.TargetItemId)),
+                                    RowExpectation.Purged(TestSqlHelpers.Row(state.TargetItemId)),
                                     RowExpectation.Present(
-                                        IdKey(state.BystanderItemId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["ProductName"] = "Bystander Widget",
-                                        }
+                                        TestSqlHelpers.Row(state.BystanderItemId),
+                                        TestSqlHelpers.Columns(("ProductName", "Bystander Widget"))
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -778,13 +693,16 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "buyers",
                                 [
-                                    RowExpectation.Purged(IdKey(state.TargetBuyerId)),
                                     RowExpectation.Present(
-                                        IdKey(state.BystanderBuyerId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["IdentityGuid"] = bystanderBuyerGuid,
-                                        }
+                                        TestSqlHelpers.Row(state.TargetBuyerId),
+                                        TestSqlHelpers.Columns(
+                                            ("IdentityGuid", targetBuyerGuid),
+                                            ("Name", "Target Buyer")
+                                        )
+                                    ),
+                                    RowExpectation.Present(
+                                        TestSqlHelpers.Row(state.BystanderBuyerId),
+                                        TestSqlHelpers.Columns(("IdentityGuid", bystanderBuyerGuid))
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -800,13 +718,13 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                 SchemaName,
                                 "paymentmethods",
                                 [
-                                    RowExpectation.Purged(IdKey(state.TargetPaymentId)),
                                     RowExpectation.Present(
-                                        IdKey(state.BystanderPaymentId),
-                                        new Dictionary<string, object?>(StringComparer.Ordinal)
-                                        {
-                                            ["Alias"] = "Bystander Card",
-                                        }
+                                        TestSqlHelpers.Row(state.TargetPaymentId),
+                                        TestSqlHelpers.Columns(("Alias", "Target Card"))
+                                    ),
+                                    RowExpectation.Present(
+                                        TestSqlHelpers.Row(state.BystanderPaymentId),
+                                        TestSqlHelpers.Columns(("Alias", "Bystander Card"))
                                     ),
                                 ],
                                 strictRowCount: true,
@@ -832,21 +750,14 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                                             OrderEntityIdText,
                                             "eshop-orders",
                                             "purge",
-                                            Affected: 1,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
+                                            Affected: 1
                                         ),
                                         new ExpectedEntitySummary(
                                             BuyerEntityIdText,
                                             "eshop-buyers",
                                             "purge",
-                                            Affected: 1,
-                                            Held: 0,
-                                            Blocked: 0,
-                                            Deferred: 0,
-                                            NullAnchor: 0
+                                            Affected: 0,
+                                            Blocked: 1
                                         ),
                                     ]
                                 ),
@@ -866,22 +777,206 @@ public sealed class EShopOrderingSuite : ILayerBSuite
     )
     {
         var services = new ServiceCollection();
+        services.AddDbContext<OrderingSeedDbContext>(options =>
+            options.UseNpgsql(connectionString)
+        );
         services.AddDbContext<OrderingDbContext>(options => options.UseNpgsql(connectionString));
         services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));
         services.AddCohort<OrderingDbContext>(options => options.SingleTenant());
         return services.BuildServiceProvider();
     }
 
-    private static Dictionary<string, object?> IdKey(int id) =>
-        new(StringComparer.Ordinal) { ["Id"] = id };
+    private static Dictionary<string, RetentionRule?> DefaultRules(
+        RetentionPeriod? orders = null,
+        RetentionPeriod? buyers = null,
+        RetentionPeriod? paymentMethods = null
+    ) =>
+        new(StringComparer.Ordinal)
+        {
+            ["eshop-orders"] = new(orders ?? RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
+            ["eshop-buyers"] = new(buyers ?? RetentionPeriod.FromYears(5), RetentionStrategy.Purge),
+            ["eshop-payment-methods"] = new(
+                paymentMethods ?? RetentionPeriod.FromYears(5),
+                RetentionStrategy.Purge
+            ),
+        };
 
-    private sealed class StaticRuleProvider(IReadOnlyDictionary<string, RetentionRule?> rules)
-        : IRetentionRuleProvider
+    private static ExpectedEntitySummary[] BuildSummaries(
+        long buyersAffected = 0,
+        long buyersBlocked = 0,
+        long paymentMethodsAffected = 0,
+        long paymentMethodsBlocked = 0,
+        long ordersAffected = 0,
+        IReadOnlyCollection<string>? orderRecordKeys = null
+    ) =>
+        [
+            new ExpectedEntitySummary(
+                BuyerEntityIdText,
+                "eshop-buyers",
+                "purge",
+                Affected: buyersAffected,
+                Blocked: buyersBlocked
+            ),
+            new ExpectedEntitySummary(
+                PaymentMethodEntityIdText,
+                "eshop-payment-methods",
+                "purge",
+                Affected: paymentMethodsAffected,
+                Blocked: paymentMethodsBlocked
+            ),
+            new ExpectedEntitySummary(
+                OrderEntityIdText,
+                "eshop-orders",
+                "purge",
+                Affected: ordersAffected,
+                ExpectedRecordKeys: orderRecordKeys
+            ),
+        ];
+
+    private static void EnsureNoEntityFailures(
+        IReadOnlyList<string> entityFailures,
+        string operation
+    )
     {
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(rules.GetValueOrDefault(context.Category));
+        if (entityFailures.Count != 0)
+        {
+            throw new InvalidOperationException(
+                $"Expected zero entity failures during {operation}, but got {entityFailures.Count}: {string.Join("; ", entityFailures)}"
+            );
+        }
+    }
+
+    private static void ConfigureHostModel(ModelBuilder modelBuilder)
+    {
+        modelBuilder.HasDefaultSchema(SchemaName);
+
+        modelBuilder.HasSequence<long>("buyerseq", SchemaName).StartsAt(1).IncrementsBy(10);
+        modelBuilder.HasSequence<long>("orderseq", SchemaName).StartsAt(1).IncrementsBy(10);
+        modelBuilder.HasSequence<long>("orderitemseq", SchemaName).StartsAt(1).IncrementsBy(10);
+        modelBuilder.HasSequence<long>("paymentseq", SchemaName).StartsAt(1).IncrementsBy(10);
+
+        modelBuilder.Entity<CardType>(entity =>
+        {
+            entity.ToTable("cardtypes");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).ValueGeneratedNever();
+            entity.Property(e => e.Name).HasMaxLength(200).IsRequired();
+        });
+
+        modelBuilder.Entity<Buyer>(entity =>
+        {
+            entity.ToTable("buyers");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).UseHiLo("buyerseq", SchemaName);
+            entity.Property(e => e.IdentityGuid).HasMaxLength(200).IsRequired();
+            entity.HasIndex(e => e.IdentityGuid).IsUnique();
+            entity.Property(e => e.CreatedAt).IsRequired();
+        });
+
+        modelBuilder.Entity<PaymentMethod>(entity =>
+        {
+            entity.ToTable("paymentmethods");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).UseHiLo("paymentseq", SchemaName);
+            entity.Property<int>("BuyerId");
+            entity.Property(e => e.Alias).HasMaxLength(200).IsRequired();
+            entity.Property(e => e.CardHolderName).HasMaxLength(200).IsRequired();
+            entity.Property(e => e.CardNumber).HasMaxLength(25).IsRequired();
+            entity.Property(e => e.Expiration).IsRequired();
+
+            entity
+                .HasOne(e => e.Buyer)
+                .WithMany(b => b.PaymentMethods)
+                .HasForeignKey("BuyerId")
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity
+                .HasOne(e => e.CardType)
+                .WithMany()
+                .HasForeignKey(e => e.CardTypeId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<Order>(entity =>
+        {
+            entity.ToTable("orders");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).UseHiLo("orderseq", SchemaName);
+            entity.Property(e => e.OrderDate).IsRequired();
+            entity
+                .Property(e => e.OrderStatus)
+                .HasConversion<EnumToStringConverter<OrderStatus>>()
+                .HasMaxLength(30)
+                .IsRequired();
+            entity.Property<int?>("BuyerId");
+            entity.Property(e => e.BuyerIdentityGuid).HasMaxLength(200);
+
+            entity.OwnsOne(
+                e => e.Address,
+                address =>
+                {
+                    address.Property(a => a.Street).HasColumnName("Address_Street");
+                    address.Property(a => a.City).HasColumnName("Address_City");
+                    address.Property(a => a.State).HasColumnName("Address_State");
+                    address.Property(a => a.Country).HasColumnName("Address_Country");
+                    address.Property(a => a.ZipCode).HasColumnName("Address_ZipCode");
+                }
+            );
+
+            entity
+                .HasOne(e => e.Buyer)
+                .WithMany()
+                .HasForeignKey("BuyerId")
+                .OnDelete(DeleteBehavior.ClientSetNull);
+
+            entity
+                .HasOne(e => e.PaymentMethod)
+                .WithMany()
+                .HasForeignKey(e => e.PaymentMethodId)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<OrderItem>(entity =>
+        {
+            entity.ToTable("orderItems");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).UseHiLo("orderitemseq", SchemaName);
+            entity.Property<int>("OrderId");
+            entity.Property(e => e.ProductName).IsRequired();
+
+            entity
+                .HasOne(e => e.Order)
+                .WithMany(o => o.OrderItems)
+                .HasForeignKey("OrderId")
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+    }
+
+    private enum OrderStatus
+    {
+        Submitted,
+        AwaitingValidation,
+        StockConfirmed,
+        Paid,
+        Shipped,
+        Cancelled,
+    }
+
+    private sealed class OrderingSeedDbContext(DbContextOptions<OrderingSeedDbContext> options)
+        : DbContext(options)
+    {
+        public DbSet<CardType> CardTypes => Set<CardType>();
+
+        public DbSet<Buyer> Buyers => Set<Buyer>();
+
+        public DbSet<PaymentMethod> PaymentMethods => Set<PaymentMethod>();
+
+        public DbSet<Order> Orders => Set<Order>();
+
+        public DbSet<OrderItem> OrderItems => Set<OrderItem>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel(modelBuilder);
     }
 
     private sealed class OrderingDbContext(DbContextOptions<OrderingDbContext> options)
@@ -899,101 +994,8 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.HasDefaultSchema(SchemaName);
-
-            modelBuilder.HasSequence<long>("buyerseq", SchemaName).StartsAt(1).IncrementsBy(10);
-            modelBuilder.HasSequence<long>("orderseq", SchemaName).StartsAt(1).IncrementsBy(10);
-            modelBuilder.HasSequence<long>("orderitemseq", SchemaName).StartsAt(1).IncrementsBy(10);
-            modelBuilder.HasSequence<long>("paymentseq", SchemaName).StartsAt(1).IncrementsBy(10);
-
-            modelBuilder.Entity<CardType>(entity =>
-            {
-                entity.ToTable("cardtypes");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).ValueGeneratedNever();
-                entity.Property(e => e.Name).HasMaxLength(200).IsRequired();
-            });
-
-            modelBuilder.Entity<Buyer>(entity =>
-            {
-                entity.ToTable("buyers");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).UseHiLo("buyerseq", SchemaName);
-                entity.Property(e => e.IdentityGuid).HasMaxLength(200).IsRequired();
-                entity.HasIndex(e => e.IdentityGuid).IsUnique();
-                entity.Property(e => e.CreatedAt).IsRequired();
-            });
-
-            modelBuilder.Entity<PaymentMethod>(entity =>
-            {
-                entity.ToTable("paymentmethods");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).UseHiLo("paymentseq", SchemaName);
-                entity.Property(e => e.Alias).HasMaxLength(200).IsRequired();
-                entity.Property(e => e.CardHolderName).HasMaxLength(200).IsRequired();
-                entity.Property(e => e.CardNumber).HasMaxLength(25).IsRequired();
-                entity.Property(e => e.Expiration).IsRequired();
-
-                entity
-                    .HasOne(e => e.Buyer)
-                    .WithMany(b => b.PaymentMethods)
-                    .HasForeignKey(e => e.BuyerId)
-                    .OnDelete(DeleteBehavior.Cascade);
-
-                entity
-                    .HasOne(e => e.CardType)
-                    .WithMany()
-                    .HasForeignKey(e => e.CardTypeId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
-
-            modelBuilder.Entity<Order>(entity =>
-            {
-                entity.ToTable("orders");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).UseHiLo("orderseq", SchemaName);
-                entity.Property(e => e.OrderDate).IsRequired();
-                entity.Property(e => e.OrderStatus).HasMaxLength(30).IsRequired();
-                entity.Property(e => e.BuyerIdentityGuid).HasMaxLength(200);
-
-                entity.OwnsOne(
-                    e => e.Address,
-                    address =>
-                    {
-                        address.Property(a => a.Street).HasColumnName("Address_Street");
-                        address.Property(a => a.City).HasColumnName("Address_City");
-                        address.Property(a => a.State).HasColumnName("Address_State");
-                        address.Property(a => a.Country).HasColumnName("Address_Country");
-                        address.Property(a => a.ZipCode).HasColumnName("Address_ZipCode");
-                    }
-                );
-
-                entity
-                    .HasOne(e => e.Buyer)
-                    .WithMany()
-                    .HasForeignKey(e => e.BuyerId)
-                    .OnDelete(DeleteBehavior.ClientSetNull);
-
-                entity
-                    .HasOne(e => e.PaymentMethod)
-                    .WithMany()
-                    .HasForeignKey(e => e.PaymentMethodId)
-                    .OnDelete(DeleteBehavior.Restrict);
-            });
-
-            modelBuilder.Entity<OrderItem>(entity =>
-            {
-                entity.ToTable("orderItems");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).UseHiLo("orderitemseq", SchemaName);
-                entity.Property(e => e.ProductName).IsRequired();
-
-                entity
-                    .HasOne(e => e.Order)
-                    .WithMany(o => o.OrderItems)
-                    .HasForeignKey(e => e.OrderId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
+            ConfigureHostModel(modelBuilder);
+            modelBuilder.ConfigureCohortTables(SchemaName);
         }
     }
 
@@ -1031,8 +1033,6 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         public CardType CardType { get; set; } = null!;
 
-        public int BuyerId { get; set; }
-
         public Buyer Buyer { get; set; } = null!;
 
         public string Alias { get; set; } = string.Empty;
@@ -1054,14 +1054,12 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         public Address Address { get; set; } = new();
 
-        public int? BuyerId { get; set; }
-
         public Buyer? Buyer { get; set; }
 
         [ErasureSubject("buyer")]
         public string? BuyerIdentityGuid { get; set; }
 
-        public string OrderStatus { get; set; } = string.Empty;
+        public OrderStatus OrderStatus { get; set; }
 
         public string? Description { get; set; }
 
@@ -1101,8 +1099,6 @@ public sealed class EShopOrderingSuite : ILayerBSuite
         public int Units { get; set; }
 
         public int ProductId { get; set; }
-
-        public int OrderId { get; set; }
 
         public Order Order { get; set; } = null!;
     }

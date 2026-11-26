@@ -36,14 +36,7 @@ public static class FkMatrixExpectedOutcome
                             continue;
                         }
 
-                        foreach (
-                            var childState in GetChildStates(
-                                childRole,
-                                fkAction,
-                                parentRole,
-                                trigger
-                            )
-                        )
+                        foreach (var childState in GetChildStates(childRole, parentRole, trigger))
                         {
                             cells.Add(
                                 new FkMatrixCell(
@@ -144,39 +137,17 @@ public static class FkMatrixExpectedOutcome
         // ParentRole == RetainedPurge: parent is due for physical DELETE.
         return fkAction switch
         {
-            FkDeleteAction.SetNull => childState == FkChildState.Due
-            && childRole == FkNodeRole.RetainedPurge
-                ? new FkExpectedOutcome(
-                    FkRowPostState.Purged,
-                    FkRowPostState.Purged,
-                    ExpectCh001: false,
-                    ExpectParentBlocked: false,
-                    ExpectHostDeleteProtected: false
-                )
-                : new FkExpectedOutcome(
-                    FkRowPostState.Purged,
-                    FkRowPostState.FkNulled,
-                    ExpectCh001: false,
-                    ExpectParentBlocked: false,
-                    ExpectHostDeleteProtected: false
-                ),
+            FkDeleteAction.SetNull => ComputeSweepPurgeSetNull(
+                childRole,
+                childState,
+                isSubset: false
+            ),
 
-            FkDeleteAction.SetNullCols => childState == FkChildState.Due
-            && childRole == FkNodeRole.RetainedPurge
-                ? new FkExpectedOutcome(
-                    FkRowPostState.Purged,
-                    FkRowPostState.Purged,
-                    ExpectCh001: false,
-                    ExpectParentBlocked: false,
-                    ExpectHostDeleteProtected: false
-                )
-                : new FkExpectedOutcome(
-                    FkRowPostState.Purged,
-                    FkRowPostState.FkSubsetNulled,
-                    ExpectCh001: false,
-                    ExpectParentBlocked: false,
-                    ExpectHostDeleteProtected: false
-                ),
+            FkDeleteAction.SetNullCols => ComputeSweepPurgeSetNull(
+                childRole,
+                childState,
+                isSubset: true
+            ),
 
             FkDeleteAction.Cascade => ComputeSweepPurgeCascade(childRole, childState),
 
@@ -185,6 +156,36 @@ public static class FkMatrixExpectedOutcome
 
             _ => throw new ArgumentOutOfRangeException(nameof(fkAction), fkAction, null),
         };
+    }
+
+    private static FkExpectedOutcome ComputeSweepPurgeSetNull(
+        FkNodeRole childRole,
+        FkChildState childState,
+        bool isSubset
+    )
+    {
+        var childPostState = (childState, childRole, isSubset) switch
+        {
+            (FkChildState.Due, FkNodeRole.RetainedPurge, _) => FkRowPostState.Purged,
+            (FkChildState.Due, FkNodeRole.RetainedAnonymise, false) =>
+                FkRowPostState.AnonymisedAndFkNulled,
+            (FkChildState.Due, FkNodeRole.RetainedAnonymise, true) =>
+                FkRowPostState.AnonymisedAndFkSubsetNulled,
+            (FkChildState.Due, FkNodeRole.RetainedSoftDelete, false) =>
+                FkRowPostState.SoftDeletedAndFkNulled,
+            (FkChildState.Due, FkNodeRole.RetainedSoftDelete, true) =>
+                FkRowPostState.SoftDeletedAndFkSubsetNulled,
+            (_, _, false) => FkRowPostState.FkNulled,
+            (_, _, true) => FkRowPostState.FkSubsetNulled,
+        };
+
+        return new FkExpectedOutcome(
+            FkRowPostState.Purged,
+            childPostState,
+            ExpectCh001: false,
+            ExpectParentBlocked: false,
+            ExpectHostDeleteProtected: false
+        );
     }
 
     private static FkExpectedOutcome ComputeSweepPurgeCascade(
@@ -281,6 +282,18 @@ public static class FkMatrixExpectedOutcome
                 ExpectHostDeleteProtected: true
             ),
 
+            FkDeleteAction.Cascade
+                when IsRetained(childRole) && childState == FkChildState.LegalMin =>
+            // LegalMin is enforced by IHostDeleteGuard in C# rather than a DB hold-guard trigger,
+            // so direct SQL DELETE cascades while IHostDeleteGuard protects Row 2.
+            new FkExpectedOutcome(
+                FkRowPostState.Purged,
+                FkRowPostState.Purged,
+                ExpectCh001: false,
+                ExpectParentBlocked: false,
+                ExpectHostDeleteProtected: true
+            ),
+
             FkDeleteAction.Cascade => new FkExpectedOutcome(
                 FkRowPostState.Purged,
                 FkRowPostState.Purged,
@@ -318,7 +331,6 @@ public static class FkMatrixExpectedOutcome
 
     private static IReadOnlyList<FkChildState> GetChildStates(
         FkNodeRole childRole,
-        FkDeleteAction fkAction,
         FkNodeRole parentRole,
         FkTriggerAction trigger
     )
@@ -330,21 +342,21 @@ public static class FkMatrixExpectedOutcome
 
         if (trigger == FkTriggerAction.HostDelete)
         {
-            return [FkChildState.Held];
+            return
+            [
+                FkChildState.NotDue,
+                FkChildState.Held,
+                FkChildState.Due,
+                FkChildState.LegalMin,
+            ];
         }
 
-        if (
-            parentRole == FkNodeRole.RetainedPurge
-            && fkAction
-                is FkDeleteAction.Cascade
-                    or FkDeleteAction.Restrict
-                    or FkDeleteAction.NoAction
-        )
+        if (parentRole == FkNodeRole.RetainedPurge)
         {
             return [FkChildState.NotDue, FkChildState.Held, FkChildState.Due];
         }
 
-        return [FkChildState.NotDue];
+        return [FkChildState.NotDue, FkChildState.Due];
     }
 
     private static FkRowPostState StrategyPostState(FkNodeRole role) =>
@@ -409,6 +421,7 @@ public static class FkMatrixExpectedOutcome
             FkChildState.NotDue => "not-due",
             FkChildState.Held => "held",
             FkChildState.Due => "due",
+            FkChildState.LegalMin => "legal-min",
             _ => throw new ArgumentOutOfRangeException(nameof(state), state, null),
         };
 }

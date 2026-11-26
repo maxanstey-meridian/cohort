@@ -3,6 +3,7 @@ using ArchUnitNET.Loader;
 using ArchUnitNET.xUnit;
 using Cohort.Domain;
 using Cohort.Tests.LayerB.FkMatrix;
+using Cohort.Tests.Support;
 using FluentAssertions;
 using Xunit;
 using static ArchUnitNET.Fluent.ArchRuleDefinition;
@@ -203,6 +204,102 @@ public sealed class CensusRatchetSelfTests
     }
 
     [Fact]
+    public async Task RunCaseAsync_NonNotImplementedActAndJudgeException_PropagatesUncaught()
+    {
+        var judgeMismatch = () =>
+            LayerBExecutionHelper.RunCaseAsync(
+                "self-test/judge-mismatch",
+                setupAsync: () => Task.CompletedTask,
+                actAndJudgeAsync: () =>
+                    Task.FromException(new InvalidOperationException("judge mismatch"))
+            );
+
+        await judgeMismatch
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("judge mismatch");
+
+        var unexpectedBug = () =>
+            LayerBExecutionHelper.RunCaseAsync(
+                "self-test/unexpected-bug",
+                setupAsync: () => Task.CompletedTask,
+                actAndJudgeAsync: () =>
+                    Task.FromException(new KeyNotFoundException("unexpected missing key"))
+            );
+
+        await unexpectedBug
+            .Should()
+            .ThrowAsync<KeyNotFoundException>()
+            .WithMessage("unexpected missing key");
+
+        var genericJudgeMismatch = () =>
+            LayerBExecutionHelper.RunCaseAsync(
+                "self-test/generic-judge-mismatch",
+                setupAsync: () => Task.FromResult(7),
+                actAndJudgeAsync: state =>
+                    Task.FromException(new InvalidOperationException($"judge mismatch {state}"))
+            );
+
+        await genericJudgeMismatch
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("judge mismatch 7");
+
+        var genericUnexpectedBug = () =>
+            LayerBExecutionHelper.RunCaseAsync(
+                "self-test/generic-unexpected-bug",
+                setupAsync: () => Task.FromResult("ctx"),
+                actAndJudgeAsync: state =>
+                    Task.FromException(new KeyNotFoundException($"missing key in {state}"))
+            );
+
+        await genericUnexpectedBug
+            .Should()
+            .ThrowAsync<KeyNotFoundException>()
+            .WithMessage("missing key in ctx");
+    }
+
+    [Fact]
+    public void CensusBaseline_Validate_RejectsInvalidSchemaVersionBlankAndDuplicateIds()
+    {
+        var wrongSchema = new CensusBaseline(SchemaVersion: 99, []);
+        var wrongSchemaAct = () => wrongSchema.Validate();
+        wrongSchemaAct
+            .Should()
+            .Throw<ArgumentException>()
+            .WithMessage("*unsupported schemaVersion 99*");
+
+        var wrongSchemaFromFile = () => wrongSchema.Validate("census-baseline.json");
+        wrongSchemaFromFile
+            .Should()
+            .Throw<InvalidDataException>()
+            .WithMessage("*census-baseline.json*unsupported schemaVersion 99*");
+
+        var blankCaseId = new CensusBaseline(CensusBaseline.ExpectedSchemaVersion, ["   "]);
+        var blankAct = () => blankCaseId.Validate();
+        blankAct.Should().Throw<ArgumentException>().WithMessage("*blank entry*");
+
+        var blankFromFile = () => blankCaseId.Validate("census-baseline.json");
+        blankFromFile.Should().Throw<InvalidDataException>().WithMessage("*blank entry*");
+
+        var duplicateCaseId = new CensusBaseline(
+            CensusBaseline.ExpectedSchemaVersion,
+            ["corpus/dup", "corpus/dup"]
+        );
+        var duplicateAct = () => duplicateCaseId.Validate();
+        duplicateAct
+            .Should()
+            .Throw<ArgumentException>()
+            .WithMessage("*duplicate passing case ID 'corpus/dup'*");
+
+        var duplicateFromFile = () => duplicateCaseId.Validate("census-baseline.json");
+        duplicateFromFile
+            .Should()
+            .Throw<InvalidDataException>()
+            .WithMessage("*duplicate passing case ID 'corpus/dup'*");
+    }
+
+    [Fact]
     public void RealCensusBaselineJson_LoadsCleanlyWithSchemaVersionOne()
     {
         var repoRoot = CensusRatchet.FindRepoRoot();
@@ -225,6 +322,8 @@ public sealed class CensusRatchetSelfTests
                 typeof(CensusRegression),
                 typeof(CensusRegressionKind),
                 typeof(CensusEvaluationResult),
+                typeof(LayerBCohortTables),
+                typeof(TestRepoPaths),
                 typeof(FkNodeRole),
                 typeof(FkDeleteAction),
                 typeof(FkTriggerAction),
@@ -240,7 +339,7 @@ public sealed class CensusRatchetSelfTests
 
         var cohortTypes = Types().That().ResideInAssembly(typeof(HoldGuard).Assembly).As("Cohort");
 
-        pureLayerBTypes.GetObjects(_layerBAndCohortArchitecture).Should().HaveCount(15);
+        pureLayerBTypes.GetObjects(_layerBAndCohortArchitecture).Should().HaveCount(17);
         cohortTypes.GetObjects(_layerBAndCohortArchitecture).Should().NotBeEmpty();
 
         Types()
@@ -276,6 +375,64 @@ public sealed class CensusRatchetSelfTests
 
         var accounted = cellTuples.Union(exclusionTuples).ToHashSet();
         accounted.Should().HaveCount(250);
+
+        FkNodeRole[] retainedRoles =
+        [
+            FkNodeRole.RetainedPurge,
+            FkNodeRole.RetainedAnonymise,
+            FkNodeRole.RetainedSoftDelete,
+        ];
+
+        foreach (var childRole in retainedRoles)
+        {
+            foreach (var fkAction in System.Enum.GetValues<FkDeleteAction>())
+            {
+                foreach (var parentRole in System.Enum.GetValues<FkNodeRole>())
+                {
+                    var hostDeleteStates = enumeration
+                        .Cells.Where(c =>
+                            c.Trigger == FkTriggerAction.HostDelete
+                            && c.ParentRole == parentRole
+                            && c.FkAction == fkAction
+                            && c.ChildRole == childRole
+                        )
+                        .Select(c => c.ChildState)
+                        .ToList();
+
+                    hostDeleteStates
+                        .Should()
+                        .BeEquivalentTo([
+                            FkChildState.NotDue,
+                            FkChildState.Held,
+                            FkChildState.Due,
+                            FkChildState.LegalMin,
+                        ]);
+                }
+
+                foreach (
+                    var nonPurgeParent in new[]
+                    {
+                        FkNodeRole.RetainedAnonymise,
+                        FkNodeRole.RetainedSoftDelete,
+                    }
+                )
+                {
+                    var nonPurgeSweepStates = enumeration
+                        .Cells.Where(c =>
+                            c.Trigger == FkTriggerAction.CohortSweep
+                            && c.ParentRole == nonPurgeParent
+                            && c.FkAction == fkAction
+                            && c.ChildRole == childRole
+                        )
+                        .Select(c => c.ChildState)
+                        .ToList();
+
+                    nonPurgeSweepStates
+                        .Should()
+                        .BeEquivalentTo([FkChildState.NotDue, FkChildState.Due]);
+                }
+            }
+        }
 
         foreach (var cell in enumeration.Cells)
         {
@@ -322,7 +479,7 @@ public sealed class CensusRatchetSelfTests
 
             foreach (var parentRole in System.Enum.GetValues<FkNodeRole>())
             {
-                var hostDeleteOutcome = FkMatrixExpectedOutcome.Compute(
+                var heldHostDeleteOutcome = FkMatrixExpectedOutcome.Compute(
                     childRole,
                     FkDeleteAction.Cascade,
                     parentRole,
@@ -330,11 +487,70 @@ public sealed class CensusRatchetSelfTests
                     FkTriggerAction.HostDelete
                 );
 
-                hostDeleteOutcome.ParentPostState.Should().Be(FkRowPostState.Survives);
-                hostDeleteOutcome.ChildPostState.Should().Be(FkRowPostState.Survives);
-                hostDeleteOutcome.ExpectCh001.Should().BeTrue();
-                hostDeleteOutcome.ExpectHostDeleteProtected.Should().BeTrue();
+                heldHostDeleteOutcome.ParentPostState.Should().Be(FkRowPostState.Survives);
+                heldHostDeleteOutcome.ChildPostState.Should().Be(FkRowPostState.Survives);
+                heldHostDeleteOutcome.ExpectCh001.Should().BeTrue();
+                heldHostDeleteOutcome.ExpectHostDeleteProtected.Should().BeTrue();
+
+                var legalMinHostDeleteOutcome = FkMatrixExpectedOutcome.Compute(
+                    childRole,
+                    FkDeleteAction.Cascade,
+                    parentRole,
+                    FkChildState.LegalMin,
+                    FkTriggerAction.HostDelete
+                );
+
+                legalMinHostDeleteOutcome.ParentPostState.Should().Be(FkRowPostState.Purged);
+                legalMinHostDeleteOutcome.ChildPostState.Should().Be(FkRowPostState.Purged);
+                legalMinHostDeleteOutcome.ExpectCh001.Should().BeFalse();
+                legalMinHostDeleteOutcome.ExpectParentBlocked.Should().BeFalse();
+                legalMinHostDeleteOutcome.ExpectHostDeleteProtected.Should().BeTrue();
             }
+        }
+
+        (
+            FkDeleteAction Action,
+            FkNodeRole ChildRole,
+            FkRowPostState ExpectedChildPostState
+        )[] combinedSetNullCases =
+        [
+            (
+                FkDeleteAction.SetNull,
+                FkNodeRole.RetainedAnonymise,
+                FkRowPostState.AnonymisedAndFkNulled
+            ),
+            (
+                FkDeleteAction.SetNull,
+                FkNodeRole.RetainedSoftDelete,
+                FkRowPostState.SoftDeletedAndFkNulled
+            ),
+            (
+                FkDeleteAction.SetNullCols,
+                FkNodeRole.RetainedAnonymise,
+                FkRowPostState.AnonymisedAndFkSubsetNulled
+            ),
+            (
+                FkDeleteAction.SetNullCols,
+                FkNodeRole.RetainedSoftDelete,
+                FkRowPostState.SoftDeletedAndFkSubsetNulled
+            ),
+        ];
+
+        foreach (var (fkAction, childRole, expectedChildPostState) in combinedSetNullCases)
+        {
+            var outcome = FkMatrixExpectedOutcome.Compute(
+                childRole,
+                fkAction,
+                FkNodeRole.RetainedPurge,
+                FkChildState.Due,
+                FkTriggerAction.CohortSweep
+            );
+
+            outcome.ParentPostState.Should().Be(FkRowPostState.Purged);
+            outcome.ChildPostState.Should().Be(expectedChildPostState);
+            outcome.ExpectCh001.Should().BeFalse();
+            outcome.ExpectParentBlocked.Should().BeFalse();
+            outcome.ExpectHostDeleteProtected.Should().BeFalse();
         }
     }
 }

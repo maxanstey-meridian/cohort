@@ -30,6 +30,7 @@ public enum FkChildState
     NotDue,
     Held,
     Due,
+    LegalMin,
 }
 
 public enum FkRowPostState
@@ -40,6 +41,10 @@ public enum FkRowPostState
     SoftDeleted,
     FkNulled,
     FkSubsetNulled,
+    AnonymisedAndFkNulled,
+    AnonymisedAndFkSubsetNulled,
+    SoftDeletedAndFkNulled,
+    SoftDeletedAndFkSubsetNulled,
 }
 
 public sealed record FkMatrixCell(

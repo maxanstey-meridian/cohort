@@ -1,6 +1,8 @@
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +20,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
 
     private static readonly DateTimeOffset _asOf = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
-    private const string SchemaDdl = """
+    private static readonly string _schemaDdl = $"""
         CREATE TABLE public.users (
             id integer PRIMARY KEY,
             name text NOT NULL,
@@ -32,7 +34,13 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             created_at timestamptz NULL,
             updated_at timestamptz NULL,
             deleted_at timestamptz NULL,
-            deleted_by integer NULL REFERENCES public.users (id) ON DELETE NO ACTION
+            deleted_by integer NULL REFERENCES public.users (id) ON DELETE NO ACTION ON UPDATE CASCADE
+        );
+
+        CREATE TABLE public.project_tasks (
+            id integer PRIMARY KEY,
+            project_id integer NOT NULL REFERENCES public.projects (id) ON DELETE CASCADE ON UPDATE CASCADE,
+            title text NOT NULL
         );
 
         CREATE TABLE public.events (
@@ -41,8 +49,10 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             created_at timestamptz NULL,
             updated_at timestamptz NULL,
             deleted_at timestamptz NULL,
-            deleted_by integer NULL REFERENCES public.users (id) ON DELETE CASCADE
+            deleted_by integer NULL REFERENCES public.users (id) ON DELETE CASCADE ON UPDATE CASCADE
         );
+
+        {LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")}
         """;
 
     public string SuiteName => "WayfinderSoftDelete";
@@ -57,7 +67,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
         var templateName = await postgres.CreateTemplateDatabaseAsync(
             async connection =>
             {
-                await using var command = new NpgsqlCommand(SchemaDdl, connection);
+                await using var command = new NpgsqlCommand(_schemaDdl, connection);
                 await command.ExecuteNonQueryAsync(cancellationToken);
             },
             cancellationToken
@@ -95,14 +105,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             postgres,
             templateName,
             "corpus/wayfinder-soft-delete/soft-delete-timestamp-only-stamps-deleted-at",
-            new StaticRuleProvider(
-                new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                {
-                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                    ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete),
-                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                }
-            ),
+            DefaultRules(),
             db =>
             {
                 db.Projects.AddRange(
@@ -125,6 +128,21 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         DeletedBy = null,
                     }
                 );
+
+                db.ProjectTasks.AddRange(
+                    new WayfinderProjectTask
+                    {
+                        Id = 101,
+                        ProjectId = 1,
+                        Title = "Task On Soft-Deleted Project",
+                    },
+                    new WayfinderProjectTask
+                    {
+                        Id = 102,
+                        ProjectId = 2,
+                        Title = "Task On Active Project",
+                    }
+                );
             },
             async (database, services) =>
             {
@@ -133,6 +151,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     RetentionSweepRequest.Untenanted(at: _asOf),
                     cancellationToken
                 );
+                EnsureNoEntityFailures(result);
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
                 var tableResult = await tableJudge.VerifyAsync(
@@ -147,13 +166,37 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         ),
                         RowExpectation.Present(
                             Key(2),
-                            Columns(("name", "Active Project"), ("deleted_at", null))
+                            TestSqlHelpers.Columns(("name", "Active Project"), ("deleted_at", null))
                         ),
                     ],
                     strictRowCount: true,
                     cancellationToken
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(tableResult, "projects post-state");
+
+                var tasksResult = await tableJudge.VerifyAsync(
+                    "public",
+                    "project_tasks",
+                    [
+                        RowExpectation.Present(
+                            Key(101),
+                            TestSqlHelpers.Columns(
+                                ("project_id", 1),
+                                ("title", "Task On Soft-Deleted Project")
+                            )
+                        ),
+                        RowExpectation.Present(
+                            Key(102),
+                            TestSqlHelpers.Columns(
+                                ("project_id", 2),
+                                ("title", "Task On Active Project")
+                            )
+                        ),
+                    ],
+                    strictRowCount: true,
+                    cancellationToken
+                );
+                LayerBExecutionHelper.EnsureJudgeMatch(tasksResult, "project_tasks post-state");
 
                 var ledgerJudge = new LedgerJudge(database.AdminConnectionString);
                 var ledgerResult = await ledgerJudge.VerifyRunAsync(
@@ -164,42 +207,15 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         RunKind: "sweep",
                         Status: "completed",
                         RequireCompletedAt: true,
-                        EntitySummaries:
-                        [
-                            new ExpectedEntitySummary(
-                                UsersEntityId,
-                                "users",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                            new ExpectedEntitySummary(
+                        EntitySummaries: BuildSummaries(
+                            projects: new(
                                 ProjectsEntityId,
                                 "projects",
                                 "soft_delete",
                                 Affected: 1,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
                                 ExpectedRecordKeys: ["1"]
-                            ),
-                            new ExpectedEntitySummary(
-                                EventsEntityId,
-                                "events",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                        ]
+                            )
+                        )
                     ),
                     cancellationToken
                 );
@@ -220,14 +236,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             postgres,
             templateName,
             "corpus/wayfinder-soft-delete/idempotent-skip-already-soft-deleted",
-            new StaticRuleProvider(
-                new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                {
-                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                    ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete),
-                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                }
-            ),
+            DefaultRules(),
             db =>
             {
                 db.Projects.AddRange(
@@ -258,13 +267,17 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     RetentionSweepRequest.Untenanted(at: _asOf),
                     cancellationToken
                 );
+                EnsureNoEntityFailures(result);
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
                 var tableResult = await tableJudge.VerifyAsync(
                     "public",
                     "projects",
                     [
-                        RowExpectation.Present(Key(1), Columns(("deleted_at", priorDeletedAt))),
+                        RowExpectation.Present(
+                            Key(1),
+                            TestSqlHelpers.Columns(("deleted_at", priorDeletedAt))
+                        ),
                         RowExpectation.SoftDeleted(
                             Key(2),
                             flagColumn: null,
@@ -286,42 +299,15 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         RunKind: "sweep",
                         Status: "completed",
                         RequireCompletedAt: true,
-                        EntitySummaries:
-                        [
-                            new ExpectedEntitySummary(
-                                UsersEntityId,
-                                "users",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                            new ExpectedEntitySummary(
+                        EntitySummaries: BuildSummaries(
+                            projects: new(
                                 ProjectsEntityId,
                                 "projects",
                                 "soft_delete",
                                 Affected: 1,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
                                 ExpectedRecordKeys: ["2"]
-                            ),
-                            new ExpectedEntitySummary(
-                                EventsEntityId,
-                                "events",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                        ]
+                            )
+                        )
                     ),
                     cancellationToken
                 );
@@ -346,14 +332,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             postgres,
             templateName,
             "corpus/wayfinder-soft-delete/purge-retires-already-soft-deleted-rows",
-            new StaticRuleProvider(
-                new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                {
-                    ["users"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                    ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                    ["events"] = new(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
-                }
-            ),
+            DefaultRules(projects: new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)),
             db =>
             {
                 db.Projects.AddRange(
@@ -376,6 +355,21 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         DeletedBy = null,
                     }
                 );
+
+                db.ProjectTasks.AddRange(
+                    new WayfinderProjectTask
+                    {
+                        Id = 101,
+                        ProjectId = 1,
+                        Title = "Task On Due Purged Project",
+                    },
+                    new WayfinderProjectTask
+                    {
+                        Id = 102,
+                        ProjectId = 2,
+                        Title = "Task On Surviving Project",
+                    }
+                );
             },
             async (database, services) =>
             {
@@ -384,6 +378,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     RetentionSweepRequest.Untenanted(at: _asOf),
                     cancellationToken
                 );
+                EnsureNoEntityFailures(result);
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
                 var tableResult = await tableJudge.VerifyAsync(
@@ -391,12 +386,33 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     "projects",
                     [
                         RowExpectation.Purged(Key(1)),
-                        RowExpectation.Present(Key(2), Columns(("deleted_at", keptDeletedAt))),
+                        RowExpectation.Present(
+                            Key(2),
+                            TestSqlHelpers.Columns(("deleted_at", keptDeletedAt))
+                        ),
                     ],
                     strictRowCount: true,
                     cancellationToken
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(tableResult, "projects post-state");
+
+                var tasksResult = await tableJudge.VerifyAsync(
+                    "public",
+                    "project_tasks",
+                    [
+                        RowExpectation.Purged(Key(101)),
+                        RowExpectation.Present(
+                            Key(102),
+                            TestSqlHelpers.Columns(
+                                ("project_id", 2),
+                                ("title", "Task On Surviving Project")
+                            )
+                        ),
+                    ],
+                    strictRowCount: true,
+                    cancellationToken
+                );
+                LayerBExecutionHelper.EnsureJudgeMatch(tasksResult, "project_tasks post-state");
 
                 var ledgerJudge = new LedgerJudge(database.AdminConnectionString);
                 var ledgerResult = await ledgerJudge.VerifyRunAsync(
@@ -407,42 +423,15 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         RunKind: "sweep",
                         Status: "completed",
                         RequireCompletedAt: true,
-                        EntitySummaries:
-                        [
-                            new ExpectedEntitySummary(
-                                UsersEntityId,
-                                "users",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                            new ExpectedEntitySummary(
+                        EntitySummaries: BuildSummaries(
+                            projects: new(
                                 ProjectsEntityId,
                                 "projects",
                                 "purge",
                                 Affected: 1,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
                                 ExpectedRecordKeys: ["1"]
-                            ),
-                            new ExpectedEntitySummary(
-                                EventsEntityId,
-                                "events",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                        ]
+                            )
+                        )
                     ),
                     cancellationToken
                 );
@@ -464,13 +453,10 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
             postgres,
             templateName,
             "corpus/wayfinder-soft-delete/deleted-by-fk-no-action-and-cascade",
-            new StaticRuleProvider(
-                new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                {
-                    ["users"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                    ["projects"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                    ["events"] = new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
-                }
+            DefaultRules(
+                users: new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
+                projects: new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge),
+                events: new(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
             ),
             db =>
             {
@@ -545,6 +531,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     RetentionSweepRequest.Untenanted(at: _asOf),
                     cancellationToken
                 );
+                EnsureNoEntityFailures(result);
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
 
@@ -554,11 +541,11 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     [
                         RowExpectation.Present(
                             Key(1),
-                            Columns(("name", "User Blocked By NoAction Project"))
+                            TestSqlHelpers.Columns(("name", "User Blocked By NoAction Project"))
                         ),
                         RowExpectation.Present(
                             Key(2),
-                            Columns(("name", "User Blocked By Cascade NotDue Event"))
+                            TestSqlHelpers.Columns(("name", "User Blocked By Cascade NotDue Event"))
                         ),
                         RowExpectation.Purged(Key(3)),
                         RowExpectation.Purged(Key(4)),
@@ -571,7 +558,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                 var projectsResult = await tableJudge.VerifyAsync(
                     "public",
                     "projects",
-                    [RowExpectation.Present(Key(1), Columns(("deleted_by", 1)))],
+                    [RowExpectation.Present(Key(1), TestSqlHelpers.Columns(("deleted_by", 1)))],
                     strictRowCount: true,
                     cancellationToken
                 );
@@ -581,7 +568,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                     "public",
                     "events",
                     [
-                        RowExpectation.Present(Key(1), Columns(("deleted_by", 2))),
+                        RowExpectation.Present(Key(1), TestSqlHelpers.Columns(("deleted_by", 2))),
                         RowExpectation.Purged(Key(2)),
                     ],
                     strictRowCount: true,
@@ -598,42 +585,23 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                         RunKind: "sweep",
                         Status: "completed",
                         RequireCompletedAt: true,
-                        EntitySummaries:
-                        [
-                            new ExpectedEntitySummary(
+                        EntitySummaries: BuildSummaries(
+                            users: new(
                                 UsersEntityId,
                                 "users",
                                 "purge",
                                 Affected: 2,
-                                Held: 0,
                                 Blocked: 2,
-                                Deferred: 0,
-                                NullAnchor: 0,
                                 ExpectedRecordKeys: ["3", "4"]
                             ),
-                            new ExpectedEntitySummary(
-                                ProjectsEntityId,
-                                "projects",
-                                "purge",
-                                Affected: 0,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
-                                ExpectedRecordKeys: []
-                            ),
-                            new ExpectedEntitySummary(
+                            events: new(
                                 EventsEntityId,
                                 "events",
                                 "purge",
                                 Affected: 1,
-                                Held: 0,
-                                Blocked: 0,
-                                Deferred: 0,
-                                NullAnchor: 0,
                                 ExpectedRecordKeys: ["2"]
-                            ),
-                        ]
+                            )
+                        )
                     ),
                     cancellationToken
                 );
@@ -647,7 +615,7 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
         string templateName,
         string caseId,
         IRetentionRuleProvider ruleProvider,
-        Action<WayfinderDbContext> seed,
+        Action<WayfinderSeedDbContext> seed,
         Func<TestPostgresDatabase, IServiceProvider, Task> actAndJudgeAsync,
         CancellationToken cancellationToken
     )
@@ -663,14 +631,16 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
                 {
                     database = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
                     serviceProvider = BuildServiceProvider(
-                        database.MigratorConnectionString,
+                        database.TenantRoleConnectionString,
                         ruleProvider
                     );
 
-                    await using var seedScope = serviceProvider.CreateAsyncScope();
-                    var db = seedScope.ServiceProvider.GetRequiredService<WayfinderDbContext>();
-                    seed(db);
-                    await db.SaveChangesAsync(cancellationToken);
+                    var seedOptions = new DbContextOptionsBuilder<WayfinderSeedDbContext>()
+                        .UseNpgsql(database.TenantRoleConnectionString)
+                        .Options;
+                    await using var seedDb = new WayfinderSeedDbContext(seedOptions);
+                    seed(seedDb);
+                    await seedDb.SaveChangesAsync(cancellationToken);
 
                     return new ScenarioResources(database, serviceProvider);
                 },
@@ -710,20 +680,131 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
         return services.BuildServiceProvider();
     }
 
+    private static StaticRuleProvider DefaultRules(
+        RetentionRule? users = null,
+        RetentionRule? projects = null,
+        RetentionRule? events = null
+    ) =>
+        new(
+            (
+                "users",
+                users ?? new RetentionRule(RetentionPeriod.FromDays(365), RetentionStrategy.Purge)
+            ),
+            (
+                "projects",
+                projects
+                    ?? new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete)
+            ),
+            (
+                "events",
+                events ?? new RetentionRule(RetentionPeriod.FromDays(365), RetentionStrategy.Purge)
+            )
+        );
+
+    private static IReadOnlyList<ExpectedEntitySummary> BuildSummaries(
+        ExpectedEntitySummary? users = null,
+        ExpectedEntitySummary? projects = null,
+        ExpectedEntitySummary? events = null
+    ) =>
+        [
+            users
+                ?? new ExpectedEntitySummary(
+                    UsersEntityId,
+                    "users",
+                    "purge",
+                    Affected: 0,
+                    ExpectedRecordKeys: []
+                ),
+            projects
+                ?? new ExpectedEntitySummary(
+                    ProjectsEntityId,
+                    "projects",
+                    "purge",
+                    Affected: 0,
+                    ExpectedRecordKeys: []
+                ),
+            events
+                ?? new ExpectedEntitySummary(
+                    EventsEntityId,
+                    "events",
+                    "purge",
+                    Affected: 0,
+                    ExpectedRecordKeys: []
+                ),
+        ];
+
+    private static void EnsureNoEntityFailures(RetentionSweepResult result)
+    {
+        if (result.EntityFailures.Count != 0)
+        {
+            throw new InvalidOperationException(
+                $"Expected zero entity failures, but found {result.EntityFailures.Count}."
+            );
+        }
+    }
+
     private static Dictionary<string, object?> Key(int id) =>
         new(StringComparer.Ordinal) { ["id"] = id };
 
-    private static Dictionary<string, object?> Columns(
-        params (string Name, object? Value)[] columns
-    )
+    private static void ConfigureHostModel(ModelBuilder modelBuilder)
     {
-        var map = new Dictionary<string, object?>(columns.Length, StringComparer.Ordinal);
-        foreach (var (name, value) in columns)
+        modelBuilder.Entity<WayfinderUser>(entity =>
         {
-            map[name] = value;
-        }
+            entity.ToTable("users", "public");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
+            entity.Property(e => e.Name).HasColumnName("name");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+        });
 
-        return map;
+        modelBuilder.Entity<WayfinderProject>(entity =>
+        {
+            entity.ToTable("projects", "public");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
+            entity.Property(e => e.Name).HasColumnName("name");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
+            entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
+            entity
+                .HasOne<WayfinderUser>()
+                .WithMany()
+                .HasForeignKey(e => e.DeletedBy)
+                .OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<WayfinderProjectTask>(entity =>
+        {
+            entity.ToTable("project_tasks", "public");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
+            entity.Property(e => e.ProjectId).HasColumnName("project_id");
+            entity.Property(e => e.Title).HasColumnName("title");
+            entity
+                .HasOne<WayfinderProject>()
+                .WithMany()
+                .HasForeignKey(e => e.ProjectId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<WayfinderEvent>(entity =>
+        {
+            entity.ToTable("events", "public");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
+            entity.Property(e => e.Title).HasColumnName("title");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
+            entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
+            entity
+                .HasOne<WayfinderUser>()
+                .WithMany()
+                .HasForeignKey(e => e.DeletedBy)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
     }
 
     private sealed record ScenarioResources(
@@ -731,16 +812,19 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
         ServiceProvider ServiceProvider
     );
 
-    private sealed class StaticRuleProvider(IReadOnlyDictionary<string, RetentionRule> rules)
-        : IRetentionRuleProvider
+    private sealed class WayfinderSeedDbContext(DbContextOptions<WayfinderSeedDbContext> options)
+        : DbContext(options)
     {
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) =>
-            Task.FromResult(
-                rules.TryGetValue(context.Category, out var rule) ? rule : (RetentionRule?)null
-            );
+        public DbSet<WayfinderUser> Users => Set<WayfinderUser>();
+
+        public DbSet<WayfinderProject> Projects => Set<WayfinderProject>();
+
+        public DbSet<WayfinderProjectTask> ProjectTasks => Set<WayfinderProjectTask>();
+
+        public DbSet<WayfinderEvent> Events => Set<WayfinderEvent>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel(modelBuilder);
     }
 
     private sealed class WayfinderDbContext(DbContextOptions<WayfinderDbContext> options)
@@ -750,53 +834,14 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
 
         public DbSet<WayfinderProject> Projects => Set<WayfinderProject>();
 
+        public DbSet<WayfinderProjectTask> ProjectTasks => Set<WayfinderProjectTask>();
+
         public DbSet<WayfinderEvent> Events => Set<WayfinderEvent>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.Entity<WayfinderUser>(entity =>
-            {
-                entity.ToTable("users", "public");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
-                entity.Property(e => e.Name).HasColumnName("name");
-                entity.Property(e => e.CreatedAt).HasColumnName("created_at");
-                entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
-            });
-
-            modelBuilder.Entity<WayfinderProject>(entity =>
-            {
-                entity.ToTable("projects", "public");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
-                entity.Property(e => e.Name).HasColumnName("name");
-                entity.Property(e => e.CreatedAt).HasColumnName("created_at");
-                entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
-                entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
-                entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
-                entity
-                    .HasOne<WayfinderUser>()
-                    .WithMany()
-                    .HasForeignKey(e => e.DeletedBy)
-                    .OnDelete(DeleteBehavior.NoAction);
-            });
-
-            modelBuilder.Entity<WayfinderEvent>(entity =>
-            {
-                entity.ToTable("events", "public");
-                entity.HasKey(e => e.Id);
-                entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
-                entity.Property(e => e.Title).HasColumnName("title");
-                entity.Property(e => e.CreatedAt).HasColumnName("created_at");
-                entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
-                entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
-                entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
-                entity
-                    .HasOne<WayfinderUser>()
-                    .WithMany()
-                    .HasForeignKey(e => e.DeletedBy)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
+            ConfigureHostModel(modelBuilder);
+            modelBuilder.ConfigureCohortTables();
         }
     }
 
@@ -828,6 +873,15 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
         public DateTimeOffset? DeletedAt { get; set; }
 
         public int? DeletedBy { get; set; }
+    }
+
+    private sealed class WayfinderProjectTask
+    {
+        public int Id { get; set; }
+
+        public int ProjectId { get; set; }
+
+        public string Title { get; set; } = string.Empty;
     }
 
     [Retain("events", nameof(CreatedAt))]

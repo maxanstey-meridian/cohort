@@ -1,12 +1,15 @@
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
@@ -14,11 +17,12 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
 {
     private const string UserEntityIdText = "b1000000-0000-0000-0000-000000000001";
     private const string ClaimEntityIdText = "b1000000-0000-0000-0000-000000000002";
+    private const string TokenEntityIdText = "b1000000-0000-0000-0000-000000000003";
 
     private static readonly Guid _claimEntityId = Guid.Parse(ClaimEntityIdText);
     private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
-    private const string TemplateDdl = """
+    private static readonly string _templateDdl = $"""
         CREATE TABLE public."AspNetRoles" (
             "Id" text NOT NULL,
             "Name" character varying(256) NULL,
@@ -75,10 +79,13 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
             "LoginProvider" character varying(128) NOT NULL,
             "Name" character varying(128) NOT NULL,
             "Value" text NULL,
+            "CreatedAt" timestamp with time zone NOT NULL,
             CONSTRAINT "PK_AspNetUserTokens" PRIMARY KEY ("UserId", "LoginProvider", "Name"),
             CONSTRAINT "FK_AspNetUserTokens_AspNetUsers_UserId"
                 FOREIGN KEY ("UserId") REFERENCES public."AspNetUsers" ("Id") ON DELETE CASCADE
         );
+
+        {LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")}
         """;
 
     public string SuiteName => "StockEfIdentity";
@@ -93,7 +100,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
         var templateName = await postgres.CreateTemplateDatabaseAsync(
             async connection =>
             {
-                await using var command = new NpgsqlCommand(TemplateDdl, connection);
+                await using var command = new NpgsqlCommand(_templateDdl, connection);
                 await command.ExecuteNonQueryAsync(cancellationToken);
             },
             cancellationToken
@@ -125,25 +132,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                 setupAsync: async () =>
                 {
                     services = BuildServices(
-                        db.MigratorConnectionString,
-                        new StaticRuleProvider(
-                            new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                            {
-                                ["identity-users"] = new(
-                                    RetentionPeriod.FromDays(30),
-                                    RetentionStrategy.Purge
-                                ),
-                                ["identity-user-claims"] = new(
-                                    RetentionPeriod.FromDays(30),
-                                    RetentionStrategy.Purge
-                                ),
-                            }
-                        )
+                        db.TenantRoleConnectionString,
+                        DefaultRules(RetentionPeriod.FromDays(30))
                     );
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context =
-                        scope.ServiceProvider.GetRequiredService<StockEfIdentityDbContext>();
+                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
 
                     context.Roles.Add(
                         new StockIdentityRole
@@ -228,6 +221,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             LoginProvider = "Auth",
                             Name = "Refresh",
                             Value = "tok-due",
+                            CreatedAt = _sweepAt.AddDays(-60),
                         },
                         new StockIdentityUserToken
                         {
@@ -235,6 +229,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             LoginProvider = "Auth",
                             Name = "Refresh",
                             Value = "tok-fresh",
+                            CreatedAt = _sweepAt.AddDays(-5),
                         }
                     );
 
@@ -263,10 +258,10 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "public",
                             "AspNetUsers",
                             [
-                                RowExpectation.Purged(Key("Id", "user-due")),
+                                RowExpectation.Purged(Columns(("Id", "user-due"))),
                                 RowExpectation.Present(
-                                    Key("Id", "user-fresh"),
-                                    Values(("Email", "fresh@example.com"))
+                                    Columns(("Id", "user-fresh")),
+                                    Columns(("Email", "fresh@example.com"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -281,8 +276,8 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetRoles",
                             [
                                 RowExpectation.Present(
-                                    Key("Id", "role-admin"),
-                                    Values(("Name", "Admin"))
+                                    Columns(("Id", "role-admin")),
+                                    Columns(("Name", "Admin"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -297,14 +292,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserRoles",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(("UserId", "user-due"), ("RoleId", "role-admin"))
+                                    Columns(("UserId", "user-due"), ("RoleId", "role-admin"))
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
-                                        ("UserId", "user-fresh"),
-                                        ("RoleId", "role-admin")
-                                    ),
-                                    new Dictionary<string, object?>()
+                                    Columns(("UserId", "user-fresh"), ("RoleId", "role-admin")),
+                                    Columns()
                                 ),
                             ],
                             strictRowCount: true,
@@ -318,10 +310,10 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "public",
                             "AspNetUserClaims",
                             [
-                                RowExpectation.Purged(Key("Id", 1)),
+                                RowExpectation.Purged(Columns(("Id", 1))),
                                 RowExpectation.Present(
-                                    Key("Id", 2),
-                                    Values(("ClaimValue", "active"))
+                                    Columns(("Id", 2)),
+                                    Columns(("ClaimValue", "active"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -336,17 +328,14 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserLogins",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(
-                                        ("LoginProvider", "Google"),
-                                        ("ProviderKey", "g-due")
-                                    )
+                                    Columns(("LoginProvider", "Google"), ("ProviderKey", "g-due"))
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
+                                    Columns(
                                         ("LoginProvider", "Google"),
                                         ("ProviderKey", "g-fresh")
                                     ),
-                                    Values(("UserId", "user-fresh"))
+                                    Columns(("UserId", "user-fresh"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -361,19 +350,19 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserTokens",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(
+                                    Columns(
                                         ("UserId", "user-due"),
                                         ("LoginProvider", "Auth"),
                                         ("Name", "Refresh")
                                     )
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
+                                    Columns(
                                         ("UserId", "user-fresh"),
                                         ("LoginProvider", "Auth"),
                                         ("Name", "Refresh")
                                     ),
-                                    Values(("Value", "tok-fresh"))
+                                    Columns(("Value", "tok-fresh"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -392,29 +381,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "identity-users",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        ClaimEntityIdText,
-                                        "identity-user-claims",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(
+                                    usersAffected: 1,
+                                    claimsAffected: 1,
+                                    tokensAffected: 1
+                                )
                             ),
                             cancellationToken
                         ),
@@ -448,25 +419,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                 setupAsync: async () =>
                 {
                     services = BuildServices(
-                        db.MigratorConnectionString,
-                        new StaticRuleProvider(
-                            new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                            {
-                                ["identity-users"] = new(
-                                    RetentionPeriod.FromDays(30),
-                                    RetentionStrategy.Purge
-                                ),
-                                ["identity-user-claims"] = new(
-                                    RetentionPeriod.FromDays(30),
-                                    RetentionStrategy.Purge
-                                ),
-                            }
-                        )
+                        db.TenantRoleConnectionString,
+                        DefaultRules(RetentionPeriod.FromDays(30))
                     );
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context =
-                        scope.ServiceProvider.GetRequiredService<StockEfIdentityDbContext>();
+                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
 
                     context.Users.AddRange(
                         new StockIdentityUser
@@ -536,8 +493,9 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             holdId,
                             expectedEntityId: ClaimEntityIdText,
                             expectedRecordKey: "10",
-                            expectedTenantId: null,
                             expectedReason: "Litigation hold on user claim",
+                            asOf: _sweepAt,
+                            requireNullTenantId: true,
                             cancellationToken: cancellationToken
                         ),
                         "Active hold on AspNetUserClaims"
@@ -562,10 +520,10 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUsers",
                             [
                                 RowExpectation.Present(
-                                    Key("Id", "user-blocked"),
-                                    Values(("Email", "blocked@example.com"))
+                                    Columns(("Id", "user-blocked")),
+                                    Columns(("Email", "blocked@example.com"))
                                 ),
-                                RowExpectation.Purged(Key("Id", "user-free")),
+                                RowExpectation.Purged(Columns(("Id", "user-free"))),
                             ],
                             strictRowCount: true,
                             cancellationToken
@@ -579,8 +537,8 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserClaims",
                             [
                                 RowExpectation.Present(
-                                    Key("Id", 10),
-                                    Values(("ClaimValue", "litigation-hold"))
+                                    Columns(("Id", 10)),
+                                    Columns(("ClaimValue", "litigation-hold"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -599,29 +557,13 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "identity-users",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 1,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        ClaimEntityIdText,
-                                        "identity-user-claims",
-                                        "purge",
-                                        Affected: 0,
-                                        Held: 1,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(
+                                    usersAffected: 1,
+                                    claimsAffected: 0,
+                                    tokensAffected: 0,
+                                    usersBlocked: 1,
+                                    claimsHeld: 1
+                                )
                             ),
                             cancellationToken
                         ),
@@ -655,25 +597,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                 setupAsync: async () =>
                 {
                     services = BuildServices(
-                        db.MigratorConnectionString,
-                        new StaticRuleProvider(
-                            new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                            {
-                                ["identity-users"] = new(
-                                    RetentionPeriod.FromDays(365),
-                                    RetentionStrategy.Purge
-                                ),
-                                ["identity-user-claims"] = new(
-                                    RetentionPeriod.FromDays(365),
-                                    RetentionStrategy.Purge
-                                ),
-                            }
-                        )
+                        db.TenantRoleConnectionString,
+                        DefaultRules(RetentionPeriod.FromDays(365))
                     );
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context =
-                        scope.ServiceProvider.GetRequiredService<StockEfIdentityDbContext>();
+                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
 
                     context.Roles.Add(
                         new StockIdentityRole
@@ -758,6 +686,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             LoginProvider = "Auth",
                             Name = "Refresh",
                             Value = "tok-erase",
+                            CreatedAt = _sweepAt.AddDays(-2),
                         },
                         new StockIdentityUserToken
                         {
@@ -765,6 +694,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             LoginProvider = "Auth",
                             Name = "Refresh",
                             Value = "tok-keep",
+                            CreatedAt = _sweepAt.AddDays(-2),
                         }
                     );
 
@@ -796,10 +726,10 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "public",
                             "AspNetUsers",
                             [
-                                RowExpectation.Purged(Key("Id", "user-erase")),
+                                RowExpectation.Purged(Columns(("Id", "user-erase"))),
                                 RowExpectation.Present(
-                                    Key("Id", "user-keep"),
-                                    Values(("Email", "keep@example.com"))
+                                    Columns(("Id", "user-keep")),
+                                    Columns(("Email", "keep@example.com"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -814,17 +744,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserRoles",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(
-                                        ("UserId", "user-erase"),
-                                        ("RoleId", "role-member")
-                                    )
+                                    Columns(("UserId", "user-erase"), ("RoleId", "role-member"))
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
-                                        ("UserId", "user-keep"),
-                                        ("RoleId", "role-member")
-                                    ),
-                                    new Dictionary<string, object?>()
+                                    Columns(("UserId", "user-keep"), ("RoleId", "role-member")),
+                                    Columns()
                                 ),
                             ],
                             strictRowCount: true,
@@ -838,10 +762,10 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "public",
                             "AspNetUserClaims",
                             [
-                                RowExpectation.Purged(Key("Id", 20)),
+                                RowExpectation.Purged(Columns(("Id", 20))),
                                 RowExpectation.Present(
-                                    Key("Id", 21),
-                                    Values(("UserId", "user-keep"))
+                                    Columns(("Id", 21)),
+                                    Columns(("UserId", "user-keep"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -856,17 +780,17 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserLogins",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(
+                                    Columns(
                                         ("LoginProvider", "GitHub"),
                                         ("ProviderKey", "gh-erase")
                                     )
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
+                                    Columns(
                                         ("LoginProvider", "GitHub"),
                                         ("ProviderKey", "gh-keep")
                                     ),
-                                    Values(("UserId", "user-keep"))
+                                    Columns(("UserId", "user-keep"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -881,19 +805,19 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             "AspNetUserTokens",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(
+                                    Columns(
                                         ("UserId", "user-erase"),
                                         ("LoginProvider", "Auth"),
                                         ("Name", "Refresh")
                                     )
                                 ),
                                 RowExpectation.Present(
-                                    CompositeKey(
+                                    Columns(
                                         ("UserId", "user-keep"),
                                         ("LoginProvider", "Auth"),
                                         ("Name", "Refresh")
                                     ),
-                                    Values(("Value", "tok-keep"))
+                                    Columns(("Value", "tok-keep"))
                                 ),
                             ],
                             strictRowCount: true,
@@ -912,29 +836,11 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                                 RunKind: "erasure",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "identity-users",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        ClaimEntityIdText,
-                                        "identity-user-claims",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(
+                                    usersAffected: 1,
+                                    claimsAffected: 1,
+                                    tokensAffected: 1
+                                )
                             ),
                             cancellationToken
                         ),
@@ -967,33 +873,149 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
         return services.BuildServiceProvider();
     }
 
-    private static Dictionary<string, object?> Key(string column, object? value) =>
-        new(StringComparer.Ordinal) { [column] = value };
+    private static StockEfIdentitySeedDbContext CreateSeedContext(string connectionString) =>
+        new(
+            new DbContextOptionsBuilder<StockEfIdentitySeedDbContext>()
+                .UseNpgsql(connectionString)
+                .Options
+        );
 
-    private static Dictionary<string, object?> CompositeKey(
-        params (string Column, object? Value)[] parts
-    )
+    private static StaticRuleProvider DefaultRules(RetentionPeriod period) =>
+        new(
+            ("identity-users", new RetentionRule(period, RetentionStrategy.Purge)),
+            ("identity-user-claims", new RetentionRule(period, RetentionStrategy.Purge)),
+            ("identity-user-tokens", new RetentionRule(period, RetentionStrategy.Purge))
+        );
+
+    private static IReadOnlyList<ExpectedEntitySummary> BuildSummaries(
+        long usersAffected,
+        long claimsAffected,
+        long tokensAffected,
+        long usersBlocked = 0,
+        long claimsHeld = 0
+    ) =>
+        [
+            new ExpectedEntitySummary(
+                UserEntityIdText,
+                "identity-users",
+                "purge",
+                Affected: usersAffected,
+                Blocked: usersBlocked
+            ),
+            new ExpectedEntitySummary(
+                ClaimEntityIdText,
+                "identity-user-claims",
+                "purge",
+                Affected: claimsAffected,
+                Held: claimsHeld
+            ),
+            new ExpectedEntitySummary(
+                TokenEntityIdText,
+                "identity-user-tokens",
+                "purge",
+                Affected: tokensAffected
+            ),
+        ];
+
+    private static void ConfigureHostModel(ModelBuilder modelBuilder)
     {
-        var dict = new Dictionary<string, object?>(parts.Length, StringComparer.Ordinal);
-        foreach (var (column, value) in parts)
+        modelBuilder.Entity<StockIdentityRole>(entity =>
         {
-            dict[column] = value;
-        }
+            entity.ToTable("AspNetRoles", "public");
+            entity.HasKey(r => r.Id);
+            entity.Property(r => r.Name).HasMaxLength(256);
+            entity.Property(r => r.NormalizedName).HasMaxLength(256);
+            entity.Property(r => r.ConcurrencyStamp).IsConcurrencyToken();
+        });
 
-        return dict;
+        modelBuilder.Entity<StockIdentityUser>(entity =>
+        {
+            entity.ToTable("AspNetUsers", "public");
+            entity.HasKey(u => u.Id);
+            entity.Property(u => u.UserName).HasMaxLength(256);
+            entity.Property(u => u.NormalizedUserName).HasMaxLength(256);
+            entity.Property(u => u.Email).HasMaxLength(256);
+            entity.Property(u => u.NormalizedEmail).HasMaxLength(256);
+            entity.Property(u => u.ConcurrencyStamp).IsConcurrencyToken();
+        });
+
+        modelBuilder.Entity<StockIdentityUserRole>(entity =>
+        {
+            entity.ToTable("AspNetUserRoles", "public");
+            entity.HasKey(ur => new { ur.UserId, ur.RoleId });
+            entity
+                .HasOne<StockIdentityUser>()
+                .WithMany()
+                .HasForeignKey(ur => ur.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity
+                .HasOne<StockIdentityRole>()
+                .WithMany()
+                .HasForeignKey(ur => ur.RoleId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<StockIdentityUserClaim>(entity =>
+        {
+            entity.ToTable("AspNetUserClaims", "public");
+            entity.HasKey(uc => uc.Id);
+            entity
+                .HasOne<StockIdentityUser>()
+                .WithMany()
+                .HasForeignKey(uc => uc.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<StockIdentityUserLogin>(entity =>
+        {
+            entity.ToTable("AspNetUserLogins", "public");
+            entity.HasKey(ul => new { ul.LoginProvider, ul.ProviderKey });
+            entity.Property(ul => ul.LoginProvider).HasMaxLength(128);
+            entity.Property(ul => ul.ProviderKey).HasMaxLength(128);
+            entity
+                .HasOne<StockIdentityUser>()
+                .WithMany()
+                .HasForeignKey(ul => ul.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<StockIdentityUserToken>(entity =>
+        {
+            entity.ToTable("AspNetUserTokens", "public");
+            entity.HasKey(ut => new
+            {
+                ut.UserId,
+                ut.LoginProvider,
+                ut.Name,
+            });
+            entity.Property(ut => ut.LoginProvider).HasMaxLength(128);
+            entity.Property(ut => ut.Name).HasMaxLength(128);
+            entity
+                .HasOne<StockIdentityUser>()
+                .WithMany()
+                .HasForeignKey(ut => ut.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
     }
 
-    private static Dictionary<string, object?> Values(
-        params (string Column, object? Value)[] pairs
-    ) => CompositeKey(pairs);
-
-    private sealed class StaticRuleProvider(IReadOnlyDictionary<string, RetentionRule> rules)
-        : IRetentionRuleProvider
+    private sealed class StockEfIdentitySeedDbContext(
+        DbContextOptions<StockEfIdentitySeedDbContext> options
+    ) : DbContext(options)
     {
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(rules.TryGetValue(context.Category, out var rule) ? rule : null);
+        public DbSet<StockIdentityUser> Users => Set<StockIdentityUser>();
+
+        public DbSet<StockIdentityRole> Roles => Set<StockIdentityRole>();
+
+        public DbSet<StockIdentityUserRole> UserRoles => Set<StockIdentityUserRole>();
+
+        public DbSet<StockIdentityUserClaim> UserClaims => Set<StockIdentityUserClaim>();
+
+        public DbSet<StockIdentityUserLogin> UserLogins => Set<StockIdentityUserLogin>();
+
+        public DbSet<StockIdentityUserToken> UserTokens => Set<StockIdentityUserToken>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel(modelBuilder);
     }
 
     private sealed class StockEfIdentityDbContext(
@@ -1014,83 +1036,8 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.Entity<StockIdentityRole>(entity =>
-            {
-                entity.ToTable("AspNetRoles", "public");
-                entity.HasKey(r => r.Id);
-                entity.Property(r => r.Name).HasMaxLength(256);
-                entity.Property(r => r.NormalizedName).HasMaxLength(256);
-                entity.Property(r => r.ConcurrencyStamp).IsConcurrencyToken();
-            });
-
-            modelBuilder.Entity<StockIdentityUser>(entity =>
-            {
-                entity.ToTable("AspNetUsers", "public");
-                entity.HasKey(u => u.Id);
-                entity.Property(u => u.UserName).HasMaxLength(256);
-                entity.Property(u => u.NormalizedUserName).HasMaxLength(256);
-                entity.Property(u => u.Email).HasMaxLength(256);
-                entity.Property(u => u.NormalizedEmail).HasMaxLength(256);
-                entity.Property(u => u.ConcurrencyStamp).IsConcurrencyToken();
-            });
-
-            modelBuilder.Entity<StockIdentityUserRole>(entity =>
-            {
-                entity.ToTable("AspNetUserRoles", "public");
-                entity.HasKey(ur => new { ur.UserId, ur.RoleId });
-                entity
-                    .HasOne<StockIdentityUser>()
-                    .WithMany()
-                    .HasForeignKey(ur => ur.UserId)
-                    .OnDelete(DeleteBehavior.Cascade);
-                entity
-                    .HasOne<StockIdentityRole>()
-                    .WithMany()
-                    .HasForeignKey(ur => ur.RoleId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
-
-            modelBuilder.Entity<StockIdentityUserClaim>(entity =>
-            {
-                entity.ToTable("AspNetUserClaims", "public");
-                entity.HasKey(uc => uc.Id);
-                entity
-                    .HasOne<StockIdentityUser>()
-                    .WithMany()
-                    .HasForeignKey(uc => uc.UserId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
-
-            modelBuilder.Entity<StockIdentityUserLogin>(entity =>
-            {
-                entity.ToTable("AspNetUserLogins", "public");
-                entity.HasKey(ul => new { ul.LoginProvider, ul.ProviderKey });
-                entity.Property(ul => ul.LoginProvider).HasMaxLength(128);
-                entity.Property(ul => ul.ProviderKey).HasMaxLength(128);
-                entity
-                    .HasOne<StockIdentityUser>()
-                    .WithMany()
-                    .HasForeignKey(ul => ul.UserId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
-
-            modelBuilder.Entity<StockIdentityUserToken>(entity =>
-            {
-                entity.ToTable("AspNetUserTokens", "public");
-                entity.HasKey(ut => new
-                {
-                    ut.UserId,
-                    ut.LoginProvider,
-                    ut.Name,
-                });
-                entity.Property(ut => ut.LoginProvider).HasMaxLength(128);
-                entity.Property(ut => ut.Name).HasMaxLength(128);
-                entity
-                    .HasOne<StockIdentityUser>()
-                    .WithMany()
-                    .HasForeignKey(ut => ut.UserId)
-                    .OnDelete(DeleteBehavior.Cascade);
-            });
+            ConfigureHostModel(modelBuilder);
+            modelBuilder.ConfigureCohortTables();
         }
     }
 
@@ -1162,6 +1109,8 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
         public string UserId { get; set; } = string.Empty;
     }
 
+    [Retain("identity-user-tokens", nameof(CreatedAt))]
+    [RetentionEntityId(TokenEntityIdText)]
     private sealed class StockIdentityUserToken
     {
         [ErasureSubject("user")]
@@ -1172,5 +1121,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
         public string Name { get; set; } = string.Empty;
 
         public string? Value { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
     }
 }

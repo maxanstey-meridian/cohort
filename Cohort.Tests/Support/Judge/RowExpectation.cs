@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+
 namespace Cohort.Tests.Support.Judge;
 
 public abstract record RowExpectation
@@ -30,9 +32,16 @@ public abstract record RowExpectation
         IReadOnlyDictionary<string, object?> keyValues,
         string? flagColumn,
         string deletedAtColumn,
-        DateTimeOffset? expectedDeletedAtMin = null
+        DateTimeOffset? expectedDeletedAtMin = null,
+        IReadOnlyDictionary<string, object?>? expectedColumnValues = null
     ) =>
-        new SoftDeletedRowExpectation(keyValues, flagColumn, deletedAtColumn, expectedDeletedAtMin);
+        new SoftDeletedRowExpectation(
+            keyValues,
+            flagColumn,
+            deletedAtColumn,
+            expectedDeletedAtMin,
+            expectedColumnValues
+        );
 
     public static RowExpectation Anonymised(
         IReadOnlyDictionary<string, object?> keyValues,
@@ -68,7 +77,8 @@ public sealed record SoftDeletedRowExpectation : RowExpectation
         IReadOnlyDictionary<string, object?> keyValues,
         string? flagColumn,
         string deletedAtColumn,
-        DateTimeOffset? expectedDeletedAtMin = null
+        DateTimeOffset? expectedDeletedAtMin = null,
+        IReadOnlyDictionary<string, object?>? expectedColumnValues = null
     )
         : base(keyValues)
     {
@@ -85,6 +95,7 @@ public sealed record SoftDeletedRowExpectation : RowExpectation
         FlagColumn = flagColumn;
         DeletedAtColumn = deletedAtColumn;
         ExpectedDeletedAtMin = expectedDeletedAtMin;
+        ExpectedColumnValues = expectedColumnValues ?? ReadOnlyDictionary<string, object?>.Empty;
     }
 
     public string? FlagColumn { get; }
@@ -92,6 +103,8 @@ public sealed record SoftDeletedRowExpectation : RowExpectation
     public string DeletedAtColumn { get; }
 
     public DateTimeOffset? ExpectedDeletedAtMin { get; }
+
+    public IReadOnlyDictionary<string, object?> ExpectedColumnValues { get; }
 }
 
 public sealed record AnonymisedRowExpectation : RowExpectation

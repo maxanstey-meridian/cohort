@@ -2,6 +2,8 @@ using System.Text.Json;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
@@ -24,7 +26,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
     private static readonly Guid _tenantA = Guid.Parse("a1000000-0000-0000-0000-000000000001");
     private static readonly Guid _tenantB = Guid.Parse("a1000000-0000-0000-0000-000000000002");
 
-    private const string TemplateDdl = """
+    private static readonly string _templateDdl = $"""
         CREATE TABLE public."AbpUsers" (
             "Id" uuid NOT NULL,
             "TenantId" uuid NULL,
@@ -69,6 +71,16 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 FOREIGN KEY ("UserId") REFERENCES public."AbpUsers" ("Id") ON DELETE CASCADE
         );
 
+        CREATE TABLE public."AbpUserPasskeys" (
+            "CredentialId" bytea NOT NULL,
+            "UserId" uuid NOT NULL,
+            "TenantId" uuid NULL,
+            "Data" jsonb NOT NULL,
+            CONSTRAINT "PK_AbpUserPasskeys" PRIMARY KEY ("CredentialId"),
+            CONSTRAINT "FK_AbpUserPasskeys_AbpUsers_UserId"
+                FOREIGN KEY ("UserId") REFERENCES public."AbpUsers" ("Id") ON DELETE CASCADE
+        );
+
         CREATE TABLE public."AbpAuditLogs" (
             "Id" uuid NOT NULL,
             "TenantId" uuid NULL,
@@ -94,6 +106,8 @@ public sealed class AbpStyleSuite : ILayerBSuite
             CONSTRAINT "FK_AbpAuditLogActions_AbpAuditLogs_AuditLogId"
                 FOREIGN KEY ("AuditLogId") REFERENCES public."AbpAuditLogs" ("Id") ON DELETE CASCADE
         );
+
+        {LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")}
         """;
 
     public string SuiteName => "AbpStyle";
@@ -108,7 +122,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
         var templateName = await postgres.CreateTemplateDatabaseAsync(
             async connection =>
             {
-                await using var command = new NpgsqlCommand(TemplateDdl, connection);
+                await using var command = new NpgsqlCommand(_templateDdl, connection);
                 await command.ExecuteNonQueryAsync(cancellationToken);
             },
             cancellationToken
@@ -160,28 +174,19 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 "corpus/abp-style/soft-delete-flag-timestamp-with-version-increment",
                 setupAsync: async () =>
                 {
-                    var rules = new MutableRuleProvider(
-                        new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                        {
-                            ["abp-users"] = new(
-                                RetentionPeriod.FromDays(30),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-org-units"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-audit-logs"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.Purge
-                            ),
-                        }
+                    var rules = DefaultRules(
+                        users: new RetentionRule(
+                            RetentionPeriod.FromDays(30),
+                            RetentionStrategy.SoftDelete
+                        )
                     );
 
-                    services = BuildServices(db.MigratorConnectionString, rules, _tenantA);
+                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<AbpStyleDbContext>();
+                    await using var context = CreateSeedContext(
+                        db.TenantRoleConnectionString,
+                        _tenantA
+                    );
 
                     context.Users.AddRange(
                         new AbpUser
@@ -250,25 +255,25 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "AbpUsers",
                             [
                                 RowExpectation.SoftDeleted(
-                                    Key("Id", dueUserId),
+                                    TestSqlHelpers.Columns(("Id", dueUserId)),
                                     flagColumn: "IsDeleted",
                                     deletedAtColumn: "DeletionTime",
-                                    expectedDeletedAtMin: _sweepAt
+                                    expectedDeletedAtMin: _sweepAt,
+                                    expectedColumnValues: TestSqlHelpers.Columns(
+                                        ("EntityVersion", 3),
+                                        ("LastModificationTime", _sweepAt)
+                                    )
                                 ),
                                 RowExpectation.Present(
-                                    Key("Id", dueUserId),
-                                    Values(("EntityVersion", 3), ("LastModificationTime", _sweepAt))
-                                ),
-                                RowExpectation.Present(
-                                    Key("Id", freshUserId),
-                                    Values(
+                                    TestSqlHelpers.Columns(("Id", freshUserId)),
+                                    TestSqlHelpers.Columns(
                                         ("IsDeleted", false),
                                         ("DeletionTime", null),
                                         ("EntityVersion", 1)
                                     )
                                 ),
                             ],
-                            strictRowCount: false,
+                            strictRowCount: true,
                             cancellationToken
                         ),
                         "AbpUsers soft-delete post-state"
@@ -280,8 +285,11 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "AbpUserRoles",
                             [
                                 RowExpectation.Present(
-                                    CompositeKey(("UserId", dueUserId), ("RoleId", roleId)),
-                                    Values(("TenantId", _tenantA))
+                                    TestSqlHelpers.Columns(
+                                        ("UserId", dueUserId),
+                                        ("RoleId", roleId)
+                                    ),
+                                    TestSqlHelpers.Columns(("TenantId", _tenantA))
                                 ),
                             ],
                             strictRowCount: true,
@@ -300,39 +308,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "abp-users",
-                                        "soft_delete",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        OrgUnitEntityIdText,
-                                        "abp-org-units",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        AuditLogEntityIdText,
-                                        "abp-audit-logs",
-                                        "purge",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(usersAffected: 1)
                             ),
                             cancellationToken
                         ),
@@ -363,6 +339,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
         var alreadyDeletedId = Guid.Parse("b2200000-0000-0000-0000-000000000001");
         var activeDueId = Guid.Parse("b2200000-0000-0000-0000-000000000002");
         var roleId = Guid.Parse("b2200000-0000-0000-0000-000000000099");
+        byte[] passkeyCredentialId = [0x01, 0x02, 0x03, 0x04, 0xA1, 0xB2, 0xC3, 0xD4];
         var originalDeletionTime = _sweepAt.AddDays(-10);
 
         try
@@ -371,28 +348,19 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 "corpus/abp-style/already-soft-deleted-skipped-by-soft-delete-and-purged-by-purge",
                 setupAsync: async () =>
                 {
-                    rules = new MutableRuleProvider(
-                        new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                        {
-                            ["abp-users"] = new(
-                                RetentionPeriod.FromDays(30),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-org-units"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-audit-logs"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.Purge
-                            ),
-                        }
+                    rules = DefaultRules(
+                        users: new RetentionRule(
+                            RetentionPeriod.FromDays(30),
+                            RetentionStrategy.SoftDelete
+                        )
                     );
 
-                    services = BuildServices(db.MigratorConnectionString, rules, _tenantA);
+                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<AbpStyleDbContext>();
+                    await using var context = CreateSeedContext(
+                        db.TenantRoleConnectionString,
+                        _tenantA
+                    );
 
                     context.Users.AddRange(
                         new AbpUser
@@ -435,6 +403,21 @@ public sealed class AbpStyleSuite : ILayerBSuite
                         }
                     );
 
+                    context.UserPasskeys.Add(
+                        new AbpUserPasskey
+                        {
+                            CredentialId = passkeyCredentialId,
+                            UserId = alreadyDeletedId,
+                            TenantId = _tenantA,
+                            Data = new PasskeyData
+                            {
+                                Name = "YubiKey 5",
+                                SignCount = 7,
+                                IsBackedUp = true,
+                            },
+                        }
+                    );
+
                     await context.SaveChangesAsync(cancellationToken);
                 },
                 actAndJudgeAsync: async () =>
@@ -462,15 +445,15 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "AbpUsers",
                             [
                                 RowExpectation.Present(
-                                    Key("Id", alreadyDeletedId),
-                                    Values(
+                                    TestSqlHelpers.Columns(("Id", alreadyDeletedId)),
+                                    TestSqlHelpers.Columns(
                                         ("IsDeleted", true),
                                         ("DeletionTime", originalDeletionTime),
                                         ("EntityVersion", 4)
                                     )
                                 ),
                                 RowExpectation.SoftDeleted(
-                                    Key("Id", activeDueId),
+                                    TestSqlHelpers.Columns(("Id", activeDueId)),
                                     flagColumn: "IsDeleted",
                                     deletedAtColumn: "DeletionTime",
                                     expectedDeletedAtMin: _sweepAt
@@ -483,6 +466,25 @@ public sealed class AbpStyleSuite : ILayerBSuite
                     );
 
                     LayerBExecutionHelper.EnsureJudgeMatch(
+                        await tableJudge.VerifyAsync(
+                            "public",
+                            "AbpUserPasskeys",
+                            [
+                                RowExpectation.Present(
+                                    TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId)),
+                                    TestSqlHelpers.Columns(
+                                        ("UserId", alreadyDeletedId),
+                                        ("TenantId", _tenantA)
+                                    )
+                                ),
+                            ],
+                            strictRowCount: true,
+                            cancellationToken
+                        ),
+                        "AbpUserPasskeys preserved on soft-delete"
+                    );
+
+                    LayerBExecutionHelper.EnsureJudgeMatch(
                         await ledgerJudge.VerifyRunAsync(
                             "public",
                             new ExpectedRetentionRun(
@@ -491,39 +493,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "abp-users",
-                                        "soft_delete",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        OrgUnitEntityIdText,
-                                        "abp-org-units",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        AuditLogEntityIdText,
-                                        "abp-audit-logs",
-                                        "purge",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(usersAffected: 1)
                             ),
                             cancellationToken
                         ),
@@ -552,8 +522,10 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "public",
                             "AbpUsers",
                             [
-                                RowExpectation.Purged(Key("Id", alreadyDeletedId)),
-                                RowExpectation.Purged(Key("Id", activeDueId)),
+                                RowExpectation.Purged(
+                                    TestSqlHelpers.Columns(("Id", alreadyDeletedId))
+                                ),
+                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", activeDueId))),
                             ],
                             strictRowCount: true,
                             cancellationToken
@@ -567,13 +539,31 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "AbpUserRoles",
                             [
                                 RowExpectation.Purged(
-                                    CompositeKey(("UserId", alreadyDeletedId), ("RoleId", roleId))
+                                    TestSqlHelpers.Columns(
+                                        ("UserId", alreadyDeletedId),
+                                        ("RoleId", roleId)
+                                    )
                                 ),
                             ],
                             strictRowCount: true,
                             cancellationToken
                         ),
                         "AbpUserRoles cascade-purged"
+                    );
+
+                    LayerBExecutionHelper.EnsureJudgeMatch(
+                        await tableJudge.VerifyAsync(
+                            "public",
+                            "AbpUserPasskeys",
+                            [
+                                RowExpectation.Purged(
+                                    TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId))
+                                ),
+                            ],
+                            strictRowCount: true,
+                            cancellationToken
+                        ),
+                        "AbpUserPasskeys cascade-purged"
                     );
 
                     LayerBExecutionHelper.EnsureJudgeMatch(
@@ -585,39 +575,10 @@ public sealed class AbpStyleSuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "abp-users",
-                                        "purge",
-                                        Affected: 2,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        OrgUnitEntityIdText,
-                                        "abp-org-units",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        AuditLogEntityIdText,
-                                        "abp-audit-logs",
-                                        "purge",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(
+                                    usersStrategy: "purge",
+                                    usersAffected: 2
+                                )
                             ),
                             cancellationToken
                         ),
@@ -657,28 +618,19 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 "corpus/abp-style/tenant-isolation-nullable-tenant-id",
                 setupAsync: async () =>
                 {
-                    var rules = new MutableRuleProvider(
-                        new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                        {
-                            ["abp-users"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-org-units"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-audit-logs"] = new(
-                                RetentionPeriod.FromDays(30),
-                                RetentionStrategy.Purge
-                            ),
-                        }
+                    var rules = DefaultRules(
+                        auditLogs: new RetentionRule(
+                            RetentionPeriod.FromDays(30),
+                            RetentionStrategy.Purge
+                        )
                     );
 
-                    services = BuildServices(db.MigratorConnectionString, rules, _tenantA);
+                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<AbpStyleDbContext>();
+                    await using var context = CreateSeedContext(
+                        db.TenantRoleConnectionString,
+                        _tenantA
+                    );
 
                     context.AuditLogs.AddRange(
                         new AbpAuditLog
@@ -785,14 +737,14 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "public",
                             "AbpAuditLogs",
                             [
-                                RowExpectation.Purged(Key("Id", logTenantA)),
+                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", logTenantA))),
                                 RowExpectation.Present(
-                                    Key("Id", logTenantB),
-                                    Values(("TenantId", _tenantB))
+                                    TestSqlHelpers.Columns(("Id", logTenantB)),
+                                    TestSqlHelpers.Columns(("TenantId", _tenantB))
                                 ),
                                 RowExpectation.Present(
-                                    Key("Id", logHostNull),
-                                    Values(("TenantId", null))
+                                    TestSqlHelpers.Columns(("Id", logHostNull)),
+                                    TestSqlHelpers.Columns(("TenantId", null))
                                 ),
                             ],
                             strictRowCount: true,
@@ -806,14 +758,16 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "public",
                             "AbpAuditLogActions",
                             [
-                                RowExpectation.Purged(Key("Id", actionTenantA)),
-                                RowExpectation.Present(
-                                    Key("Id", actionTenantB),
-                                    Values(("TenantId", _tenantB))
+                                RowExpectation.Purged(
+                                    TestSqlHelpers.Columns(("Id", actionTenantA))
                                 ),
                                 RowExpectation.Present(
-                                    Key("Id", actionHostNull),
-                                    Values(("TenantId", null))
+                                    TestSqlHelpers.Columns(("Id", actionTenantB)),
+                                    TestSqlHelpers.Columns(("TenantId", _tenantB))
+                                ),
+                                RowExpectation.Present(
+                                    TestSqlHelpers.Columns(("Id", actionHostNull)),
+                                    TestSqlHelpers.Columns(("TenantId", null))
                                 ),
                             ],
                             strictRowCount: true,
@@ -832,39 +786,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "abp-users",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        OrgUnitEntityIdText,
-                                        "abp-org-units",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        AuditLogEntityIdText,
-                                        "abp-audit-logs",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(auditLogsAffected: 1)
                             ),
                             cancellationToken
                         ),
@@ -901,28 +823,19 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 "corpus/abp-style/self-referencing-no-action-org-unit-blocking",
                 setupAsync: async () =>
                 {
-                    var rules = new MutableRuleProvider(
-                        new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
-                        {
-                            ["abp-users"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.SoftDelete
-                            ),
-                            ["abp-org-units"] = new(
-                                RetentionPeriod.FromDays(30),
-                                RetentionStrategy.Purge
-                            ),
-                            ["abp-audit-logs"] = new(
-                                RetentionPeriod.FromDays(365),
-                                RetentionStrategy.Purge
-                            ),
-                        }
+                    var rules = DefaultRules(
+                        orgUnits: new RetentionRule(
+                            RetentionPeriod.FromDays(30),
+                            RetentionStrategy.Purge
+                        )
                     );
 
-                    services = BuildServices(db.MigratorConnectionString, rules, _tenantA);
+                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
 
-                    await using var scope = services.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<AbpStyleDbContext>();
+                    await using var context = CreateSeedContext(
+                        db.TenantRoleConnectionString,
+                        _tenantA
+                    );
 
                     context.OrganizationUnits.AddRange(
                         new AbpOrganizationUnit
@@ -998,14 +911,14 @@ public sealed class AbpStyleSuite : ILayerBSuite
                             "AbpOrganizationUnits",
                             [
                                 RowExpectation.Present(
-                                    Key("Id", rootOrgId),
-                                    Values(("DisplayName", "Headquarters"))
+                                    TestSqlHelpers.Columns(("Id", rootOrgId)),
+                                    TestSqlHelpers.Columns(("DisplayName", "Headquarters"))
                                 ),
                                 RowExpectation.Present(
-                                    Key("Id", childOrgId),
-                                    Values(("ParentId", rootOrgId))
+                                    TestSqlHelpers.Columns(("Id", childOrgId)),
+                                    TestSqlHelpers.Columns(("ParentId", rootOrgId))
                                 ),
-                                RowExpectation.Purged(Key("Id", leafDueOrgId)),
+                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", leafDueOrgId))),
                             ],
                             strictRowCount: true,
                             cancellationToken
@@ -1023,39 +936,11 @@ public sealed class AbpStyleSuite : ILayerBSuite
                                 RunKind: "sweep",
                                 Status: "completed",
                                 RequireCompletedAt: true,
-                                EntitySummaries:
-                                [
-                                    new ExpectedEntitySummary(
-                                        UserEntityIdText,
-                                        "abp-users",
-                                        "soft_delete",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        OrgUnitEntityIdText,
-                                        "abp-org-units",
-                                        "purge",
-                                        Affected: 1,
-                                        Held: 0,
-                                        Blocked: 1,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                    new ExpectedEntitySummary(
-                                        AuditLogEntityIdText,
-                                        "abp-audit-logs",
-                                        "purge",
-                                        Affected: 0,
-                                        Held: 0,
-                                        Blocked: 0,
-                                        Deferred: 0,
-                                        NullAnchor: 0
-                                    ),
-                                ]
+                                EntitySummaries: BuildSummaries(
+                                    orgUnitsStrategy: "purge",
+                                    orgUnitsAffected: 1,
+                                    orgUnitsBlocked: 1
+                                )
                             ),
                             cancellationToken
                         ),
@@ -1071,6 +956,71 @@ public sealed class AbpStyleSuite : ILayerBSuite
                 await services.DisposeAsync();
             }
         }
+    }
+
+    private static MutableRuleProvider DefaultRules(
+        RetentionRule? users = null,
+        RetentionRule? orgUnits = null,
+        RetentionRule? auditLogs = null
+    ) =>
+        new(
+            new Dictionary<string, RetentionRule>(StringComparer.Ordinal)
+            {
+                ["abp-users"] = users
+                    ?? new RetentionRule(
+                        RetentionPeriod.FromDays(365),
+                        RetentionStrategy.SoftDelete
+                    ),
+                ["abp-org-units"] = orgUnits
+                    ?? new RetentionRule(
+                        RetentionPeriod.FromDays(365),
+                        RetentionStrategy.SoftDelete
+                    ),
+                ["abp-audit-logs"] = auditLogs
+                    ?? new RetentionRule(RetentionPeriod.FromDays(365), RetentionStrategy.Purge),
+            }
+        );
+
+    private static IReadOnlyList<ExpectedEntitySummary> BuildSummaries(
+        string usersStrategy = "soft_delete",
+        long usersAffected = 0,
+        string orgUnitsStrategy = "soft_delete",
+        long orgUnitsAffected = 0,
+        long orgUnitsBlocked = 0,
+        string auditLogsStrategy = "purge",
+        long auditLogsAffected = 0
+    ) =>
+        [
+            new ExpectedEntitySummary(
+                UserEntityIdText,
+                "abp-users",
+                usersStrategy,
+                Affected: usersAffected
+            ),
+            new ExpectedEntitySummary(
+                OrgUnitEntityIdText,
+                "abp-org-units",
+                orgUnitsStrategy,
+                Affected: orgUnitsAffected,
+                Blocked: orgUnitsBlocked
+            ),
+            new ExpectedEntitySummary(
+                AuditLogEntityIdText,
+                "abp-audit-logs",
+                auditLogsStrategy,
+                Affected: auditLogsAffected
+            ),
+        ];
+
+    private static AbpStyleSeedDbContext CreateSeedContext(
+        string connectionString,
+        Guid? currentTenantId
+    )
+    {
+        var options = new DbContextOptionsBuilder<AbpStyleSeedDbContext>()
+            .UseNpgsql(connectionString)
+            .Options;
+        return new AbpStyleSeedDbContext(options, new AmbientTenantAccessor(currentTenantId));
     }
 
     private static ServiceProvider BuildServices(
@@ -1097,26 +1047,6 @@ public sealed class AbpStyleSuite : ILayerBSuite
         return services.BuildServiceProvider();
     }
 
-    private static Dictionary<string, object?> Key(string column, object? value) =>
-        new(StringComparer.Ordinal) { [column] = value };
-
-    private static Dictionary<string, object?> CompositeKey(
-        params (string Column, object? Value)[] parts
-    )
-    {
-        var dict = new Dictionary<string, object?>(parts.Length, StringComparer.Ordinal);
-        foreach (var (column, value) in parts)
-        {
-            dict[column] = value;
-        }
-
-        return dict;
-    }
-
-    private static Dictionary<string, object?> Values(
-        params (string Column, object? Value)[] pairs
-    ) => CompositeKey(pairs);
-
     private sealed class AmbientTenantAccessor(Guid? currentTenantId)
     {
         public Guid? CurrentTenantId { get; } = currentTenantId;
@@ -1138,8 +1068,8 @@ public sealed class AbpStyleSuite : ILayerBSuite
         ) => Task.FromResult(_rules.TryGetValue(context.Category, out var rule) ? rule : null);
     }
 
-    private sealed class AbpStyleDbContext(
-        DbContextOptions<AbpStyleDbContext> options,
+    private abstract class AbpStyleDbContextBase(
+        DbContextOptions options,
         AmbientTenantAccessor tenantAccessor
     ) : DbContext(options)
     {
@@ -1194,11 +1124,13 @@ public sealed class AbpStyleSuite : ILayerBSuite
 
         public DbSet<AbpUserRole> UserRoles => Set<AbpUserRole>();
 
+        public DbSet<AbpUserPasskey> UserPasskeys => Set<AbpUserPasskey>();
+
         public DbSet<AbpAuditLog> AuditLogs => Set<AbpAuditLog>();
 
         public DbSet<AbpAuditLogAction> AuditLogActions => Set<AbpAuditLogAction>();
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        protected void ConfigureHostModel(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<AbpUser>(entity =>
             {
@@ -1243,6 +1175,20 @@ public sealed class AbpStyleSuite : ILayerBSuite
                     .HasForeignKey(ur => ur.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
                 entity.HasQueryFilter(ur => ur.TenantId == CurrentTenantId);
+            });
+
+            modelBuilder.Entity<AbpUserPasskey>(entity =>
+            {
+                entity.ToTable("AbpUserPasskeys", "public");
+                entity.HasKey(p => p.CredentialId);
+                entity.Property(p => p.CredentialId).HasColumnType("bytea");
+                entity.OwnsOne(p => p.Data, d => d.ToJson("Data"));
+                entity
+                    .HasOne<AbpUser>()
+                    .WithMany()
+                    .HasForeignKey(p => p.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity.HasQueryFilter(p => p.TenantId == CurrentTenantId);
             });
 
             modelBuilder.Entity<AbpAuditLog>(entity =>
@@ -1324,6 +1270,27 @@ public sealed class AbpStyleSuite : ILayerBSuite
         }
     }
 
+    private sealed class AbpStyleSeedDbContext(
+        DbContextOptions<AbpStyleSeedDbContext> options,
+        AmbientTenantAccessor tenantAccessor
+    ) : AbpStyleDbContextBase(options, tenantAccessor)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel(modelBuilder);
+    }
+
+    private sealed class AbpStyleDbContext(
+        DbContextOptions<AbpStyleDbContext> options,
+        AmbientTenantAccessor tenantAccessor
+    ) : AbpStyleDbContextBase(options, tenantAccessor)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            ConfigureHostModel(modelBuilder);
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
     [Retain("abp-users", nameof(CreationTime))]
     [RetentionEntityId(UserEntityIdText)]
     private sealed class AbpUser
@@ -1393,6 +1360,26 @@ public sealed class AbpStyleSuite : ILayerBSuite
         public Guid RoleId { get; set; }
 
         public Guid? TenantId { get; set; }
+    }
+
+    private sealed class AbpUserPasskey
+    {
+        public byte[] CredentialId { get; set; } = [];
+
+        public Guid UserId { get; set; }
+
+        public Guid? TenantId { get; set; }
+
+        public PasskeyData Data { get; set; } = new();
+    }
+
+    private sealed class PasskeyData
+    {
+        public string Name { get; set; } = string.Empty;
+
+        public long SignCount { get; set; }
+
+        public bool IsBackedUp { get; set; }
     }
 
     [Retain("abp-audit-logs", nameof(ExecutionTime))]

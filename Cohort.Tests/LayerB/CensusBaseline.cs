@@ -6,6 +6,11 @@ public sealed record CensusBaseline(int SchemaVersion, IReadOnlyList<string> Pas
 {
     public const int ExpectedSchemaVersion = 1;
 
+    private static readonly JsonSerializerOptions _jsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     public static CensusBaseline Load(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -15,72 +20,58 @@ public sealed record CensusBaseline(int SchemaVersion, IReadOnlyList<string> Pas
             throw new FileNotFoundException($"Census baseline file not found at '{path}'.", path);
         }
 
-        using var document = JsonDocument.Parse(File.ReadAllText(path));
-        var root = document.RootElement;
+        var baseline = JsonSerializer.Deserialize<CensusBaseline>(
+            File.ReadAllText(path),
+            _jsonOptions
+        );
 
-        if (root.ValueKind != JsonValueKind.Object)
+        if (baseline is null)
         {
             throw new InvalidDataException($"Census baseline at '{path}' must be a JSON object.");
         }
 
-        if (
-            !root.TryGetProperty("schemaVersion", out var schemaVersionElement)
-            || schemaVersionElement.ValueKind != JsonValueKind.Number
-            || !schemaVersionElement.TryGetInt32(out var schemaVersion)
-        )
+        baseline.Validate(path);
+        return baseline;
+    }
+
+    public void Validate(string? source = null)
+    {
+        if (SchemaVersion != ExpectedSchemaVersion)
         {
-            throw new InvalidDataException(
-                $"Census baseline at '{path}' is missing integer property 'schemaVersion'."
+            throw CreateValidationException(
+                source,
+                $"has unsupported schemaVersion {SchemaVersion}; expected {ExpectedSchemaVersion}."
             );
         }
 
-        if (schemaVersion != ExpectedSchemaVersion)
+        if (PassingCases is null)
         {
-            throw new InvalidDataException(
-                $"Census baseline at '{path}' has unsupported schemaVersion {schemaVersion}; expected {ExpectedSchemaVersion}."
-            );
+            throw CreateValidationException(source, "is missing array property 'passingCases'.");
         }
 
-        if (
-            !root.TryGetProperty("passingCases", out var passingCasesElement)
-            || passingCasesElement.ValueKind != JsonValueKind.Array
-        )
-        {
-            throw new InvalidDataException(
-                $"Census baseline at '{path}' is missing array property 'passingCases'."
-            );
-        }
-
-        var passingCases = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        foreach (var entry in passingCasesElement.EnumerateArray())
+        foreach (var caseId in PassingCases)
         {
-            if (entry.ValueKind != JsonValueKind.String)
-            {
-                throw new InvalidDataException(
-                    $"Census baseline at '{path}' contains a non-string entry in 'passingCases'."
-                );
-            }
-
-            var caseId = entry.GetString();
             if (string.IsNullOrWhiteSpace(caseId))
             {
-                throw new InvalidDataException(
-                    $"Census baseline at '{path}' contains a blank entry in 'passingCases'."
+                throw CreateValidationException(
+                    source,
+                    "contains a blank entry in 'passingCases'."
                 );
             }
 
             if (!seen.Add(caseId))
             {
-                throw new InvalidDataException(
-                    $"Census baseline at '{path}' contains duplicate passing case ID '{caseId}'."
+                throw CreateValidationException(
+                    source,
+                    $"contains duplicate passing case ID '{caseId}'."
                 );
             }
-
-            passingCases.Add(caseId);
         }
-
-        return new CensusBaseline(schemaVersion, passingCases);
     }
+
+    private static Exception CreateValidationException(string? source, string message) =>
+        source is not null
+            ? new InvalidDataException($"Census baseline at '{source}' {message}")
+            : new ArgumentException($"Census baseline {message}");
 }

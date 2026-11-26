@@ -96,7 +96,13 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                     new Dictionary<string, object?> { ["id"] = 2 },
                     flagColumn: "is_deleted",
                     deletedAtColumn: "deleted_at",
-                    expectedDeletedAtMin: deletedAt
+                    expectedDeletedAtMin: deletedAt,
+                    expectedColumnValues: new Dictionary<string, object?>
+                    {
+                        ["email"] = "bob@example.test",
+                        ["anonymised_at"] = null,
+                        ["is_deleted"] = true,
+                    }
                 ),
                 RowExpectation.Anonymised(
                     new Dictionary<string, object?> { ["id"] = 3 },
@@ -362,7 +368,11 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 RowExpectation.SoftDeleted(
                     new Dictionary<string, object?> { ["id"] = 1 },
                     flagColumn: "is_deleted",
-                    deletedAtColumn: "deleted_at"
+                    deletedAtColumn: "deleted_at",
+                    expectedColumnValues: new Dictionary<string, object?>
+                    {
+                        ["email"] = "expected-a@example.test",
+                    }
                 ),
                 RowExpectation.SoftDeleted(
                     new Dictionary<string, object?> { ["id"] = 2 },
@@ -373,8 +383,16 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         );
 
         result.IsMatch.Should().BeFalse();
-        result.Mismatches.Should().Contain(m => m.Column == "deleted_at");
-        result.Mismatches.Should().Contain(m => m.Column == "is_deleted");
+        result.Mismatches.Should().Contain(m => m.Key == "id=1" && m.Column == "deleted_at");
+        result
+            .Mismatches.Should()
+            .Contain(m =>
+                m.Key == "id=1"
+                && m.Column == "email"
+                && m.Expected == "expected-a@example.test"
+                && m.Actual == "a@example.test"
+            );
+        result.Mismatches.Should().Contain(m => m.Key == "id=2" && m.Column == "is_deleted");
         result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
@@ -831,7 +849,12 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                     new Dictionary<string, object?> { ["id"] = 2 },
                     flagColumn: "is_deleted",
                     deletedAtColumn: "deleted_at",
-                    expectedDeletedAtMin: expectedMinDeletedAt
+                    expectedDeletedAtMin: expectedMinDeletedAt,
+                    expectedColumnValues: new Dictionary<string, object?>
+                    {
+                        ["tenant_id"] = "tenant-a",
+                        ["email"] = "expected-soft-deleted@example.test",
+                    }
                 ),
             ]
         );
@@ -840,15 +863,27 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         result
             .Mismatches.Should()
             .Contain(m =>
-                m.Column == "email"
+                m.Key == "id=1, tenant_id=tenant-a"
+                && m.Column == "email"
                 && m.Expected == "expected@example.test"
                 && m.Actual == "actual@example.test"
             );
         result
             .Mismatches.Should()
             .Contain(m =>
-                m.Column == "deleted_at" && m.Reason.Contains("earlier than the expected minimum")
+                m.Key == "id=2"
+                && m.Column == "deleted_at"
+                && m.Reason.Contains("earlier than the expected minimum")
             );
+        result
+            .Mismatches.Should()
+            .Contain(m =>
+                m.Key == "id=2"
+                && m.Column == "email"
+                && m.Expected == "expected-soft-deleted@example.test"
+                && m.Actual == "b@example.test"
+            );
+        result.Mismatches.Should().NotContain(m => m.Key == "id=2" && m.Column == "tenant_id");
         result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 

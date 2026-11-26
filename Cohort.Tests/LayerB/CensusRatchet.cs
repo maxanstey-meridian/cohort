@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cohort.Tests.Support;
 
 namespace Cohort.Tests.LayerB;
 
@@ -46,33 +47,9 @@ public static class CensusRatchet
         ArgumentNullException.ThrowIfNull(results);
         ArgumentNullException.ThrowIfNull(baseline);
 
-        if (baseline.SchemaVersion != CensusBaseline.ExpectedSchemaVersion)
-        {
-            throw new ArgumentException(
-                $"Unsupported census baseline schemaVersion {baseline.SchemaVersion}; expected {CensusBaseline.ExpectedSchemaVersion}.",
-                nameof(baseline)
-            );
-        }
+        baseline.Validate();
 
-        var baselineSet = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var baselineId in baseline.PassingCases)
-        {
-            if (string.IsNullOrWhiteSpace(baselineId))
-            {
-                throw new ArgumentException(
-                    "Census baseline contains a blank passing case ID.",
-                    nameof(baseline)
-                );
-            }
-
-            if (!baselineSet.Add(baselineId))
-            {
-                throw new ArgumentException(
-                    $"Census baseline contains duplicate passing case ID '{baselineId}'.",
-                    nameof(baseline)
-                );
-            }
-        }
+        var baselineSet = new HashSet<string>(baseline.PassingCases, StringComparer.Ordinal);
 
         var resultsById = new Dictionary<string, LayerBCaseResult>(StringComparer.Ordinal);
         foreach (var result in results)
@@ -292,23 +269,7 @@ public static class CensusRatchet
         return builder.ToString().TrimEnd();
     }
 
-    public static string FindRepoRoot()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            if (File.Exists(Path.Combine(directory.FullName, "Cohort.slnx")))
-            {
-                return directory.FullName;
-            }
-
-            directory = directory.Parent;
-        }
-
-        throw new InvalidOperationException(
-            $"Could not locate repository root containing Cohort.slnx from '{AppContext.BaseDirectory}'."
-        );
-    }
+    public static string FindRepoRoot() => TestRepoPaths.FindRepoRoot();
 
     private static string FirstLine(string text)
     {

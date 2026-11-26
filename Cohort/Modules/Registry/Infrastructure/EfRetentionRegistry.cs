@@ -147,20 +147,29 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
 
             var rootType = entityType.GetRootType();
             var pk = entityType.FindPrimaryKey();
-            var propTypes = entityType
+            var mappedProperties = entityType
                 .GetProperties()
-                .ToDictionary(p => p.Name, p => p.ClrType, StringComparer.Ordinal);
+                .ToDictionary(
+                    p => p.Name,
+                    p =>
+                    {
+                        var converter = p.GetValueConverter() ?? p.FindTypeMapping()?.Converter;
+                        return new MappedPropertySnapshot(p.ClrType, converter?.ProviderClrType);
+                    },
+                    StringComparer.Ordinal
+                );
 
             entities.Add(
                 new EntityModelSnapshot(
                     ClrType: entityType.ClrType,
+                    IsAbstract: entityType.ClrType.IsAbstract,
                     TableName: tableName,
                     Schema: resolvedSchema,
                     HasPrimaryKey: pk is not null && pk.Properties.Count > 0,
                     IsRetainedInHierarchy: IsRetainedInHierarchy(entityType),
                     RootClrType: rootType.ClrType,
                     RootHasDiscriminator: rootType.FindDiscriminatorProperty() is not null,
-                    MappedPropertyClrTypes: propTypes
+                    MappedProperties: mappedProperties
                 )
             );
         }
@@ -290,13 +299,9 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             return null;
         }
 
-        var annotatedProperty = entityType
-            .ClrType.GetProperties(
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance
-            )
-            .FirstOrDefault(p =>
-                p.GetCustomAttribute<RetentionTenantAttribute>(inherit: false) is not null
-            );
+        var annotatedProperty = CohortReadinessValidator
+            .FindAnnotatedTenantProperties(entityType.ClrType)
+            .FirstOrDefault();
 
         if (annotatedProperty is not null)
         {

@@ -63,102 +63,102 @@ rows:
     question: null
   - id: cap_runtime_caller_tx_begin_read_committed
     where: docs/capabilities.json#runtimeModes.caller-tx-begin-read-committed
-    status: shortfall
+    status: active
     when: 'The host opens a transaction with DbContext.Database.BeginTransactionAsync at READ COMMITTED isolation and runs a Cohort sweep or erasure within it.'
     expect: 'Cohort enlists its work in the caller transaction opened at READ COMMITTED isolation, retires rows into that transaction, and leaves commit and rollback to the caller so retired rows become visible only when the caller commits.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-begin-read-committed
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever enlists in a caller transaction.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_caller_tx_begin_repeatable_read
     where: docs/capabilities.json#runtimeModes.caller-tx-begin-repeatable-read
-    status: shortfall
+    status: active
     when: 'The host opens a transaction with DbContext.Database.BeginTransactionAsync at REPEATABLE READ isolation and runs a Cohort sweep or erasure within it.'
     expect: 'Cohort enlists its work in the caller transaction opened at REPEATABLE READ isolation, retires rows into that transaction, and leaves commit and rollback to the caller.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-begin-repeatable-read
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever enlists in a caller transaction.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_caller_tx_begin_serializable
     where: docs/capabilities.json#runtimeModes.caller-tx-begin-serializable
-    status: shortfall
+    status: active
     when: 'The host opens a transaction with DbContext.Database.BeginTransactionAsync at SERIALIZABLE isolation and runs a Cohort sweep or erasure within it.'
     expect: 'Cohort enlists its work in the caller transaction opened at SERIALIZABLE isolation, retires rows into that transaction, and leaves commit and rollback to the caller.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-begin-serializable
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever enlists in a caller transaction.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_caller_tx_raw_connection
     where: docs/capabilities.json#runtimeModes.caller-tx-raw-connection
-    status: shortfall
+    status: active
     when: 'The host starts an NpgsqlTransaction directly on the underlying NpgsqlConnection rather than through the EF Core transaction API.'
     expect: 'Cohort executes its retirement work inside the caller-owned NpgsqlTransaction and leaves commit and rollback to the caller.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-raw-connection
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever enlists in a raw caller transaction.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_caller_tx_transaction_scope
     where: docs/capabilities.json#runtimeModes.caller-tx-transaction-scope
-    status: shortfall
+    status: active
     when: 'The host wraps the work in an ambient System.Transactions.TransactionScope enlisted on the PostgreSQL connection.'
     expect: 'Cohort executes its retirement work inside the ambient TransactionScope so its changes commit only when the ambient scope completes successfully.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-transaction-scope
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever joins an ambient TransactionScope.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_caller_tx_use_transaction
     where: docs/capabilities.json#runtimeModes.caller-tx-use-transaction
-    status: shortfall
+    status: active
     when: 'The host enlists an external DbTransaction on the DbContext with DbContext.Database.UseTransactionAsync and runs a Cohort sweep or erasure within it.'
     expect: 'Cohort executes its retirement work inside the enlisted external DbTransaction and leaves commit and rollback to the caller.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-use-transaction
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so no work ever enlists in an externally supplied DbTransaction.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_lock_for_no_key_update
     where: docs/capabilities.json#runtimeModes.lock-for-no-key-update
-    status: shortfall
+    status: active
     when: 'A concurrent host transaction holds a SELECT FOR NO KEY UPDATE row lock on a row the Cohort sweep is retiring.'
     expect: 'The Cohort sweep respects CohortOptions.LockTimeout and lock-skipping semantics for the FOR NO KEY UPDATE locked row: it never deadlocks, never silently loses data, and never fails unrelated rows.'
     source: written
     sourceRef: docs/rulings.json#ruling-lock-contention
-    shortfall: 'Today StubRetentionSweep throws NotImplementedException before touching any rows, so no lock-aware sweep execution exists.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_lock_for_share
     where: docs/capabilities.json#runtimeModes.lock-for-share
-    status: shortfall
+    status: active
     when: 'A concurrent host transaction holds a SELECT FOR SHARE or FOR KEY SHARE row lock on a row the Cohort sweep is retiring.'
     expect: 'The Cohort sweep respects CohortOptions.LockTimeout and lock-skipping semantics for the FOR SHARE or FOR KEY SHARE locked row: it never deadlocks, never silently loses data, and never fails unrelated rows.'
     source: written
     sourceRef: docs/rulings.json#ruling-lock-contention
-    shortfall: 'Today StubRetentionSweep throws NotImplementedException before touching any rows, so no lock-aware sweep execution exists.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_lock_for_update
     where: docs/capabilities.json#runtimeModes.lock-for-update
-    status: shortfall
+    status: active
     when: 'A concurrent host transaction holds a SELECT FOR UPDATE row lock on a row the Cohort sweep is retiring.'
     expect: 'The Cohort sweep respects CohortOptions.LockTimeout and lock-skipping semantics for the FOR UPDATE locked row: it never deadlocks, never silently loses data, and never fails unrelated rows.'
     source: written
     sourceRef: docs/rulings.json#ruling-lock-contention
-    shortfall: 'Today StubRetentionSweep throws NotImplementedException before touching any rows, so no lock-aware sweep execution exists.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_owned_tx
     where: docs/capabilities.json#runtimeModes.owned-tx
-    status: shortfall
+    status: active
     when: 'A Cohort retention sweep or erasure runs with no caller-enlisted transaction.'
     expect: 'Cohort opens and commits its own database transaction per batch or operation: retired rows become durable when the batch commits, and a failed batch rolls back without leaving partial retirement behind.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.owned-tx
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so Cohort opens and commits no transaction of its own.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_pgbouncer_transaction_mode
@@ -168,56 +168,56 @@ rows:
     expect: 'Cohort completes its sweep and erasure batches through PgBouncer transaction pooling mode using no session-pinned state, so batches behave the same as connections rotate between transactions.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.pgbouncer-transaction-mode
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so execution through PgBouncer transaction pooling cannot succeed.'
+    shortfall: 'Sweep batches now complete through PgBouncer transaction pooling, but StubRetentionErasure still throws NotImplementedException until the erasure slice lands.'
     reason: null
     question: null
   - id: cap_runtime_rls_system_role
     where: docs/capabilities.json#runtimeModes.rls-system-role
-    status: shortfall
+    status: active
     when: 'Row-level security is enabled on retained tables and a custom IRetentionExecutionScope elevates the database session to a system role while readiness validation or the tenantless pass runs.'
     expect: 'System work executes inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.System(work) so the host scope applies the system role for readiness validation and the tenantless pass.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.rls-system-role
-    shortfall: 'No Cohort execution path invokes IRetentionExecutionScope.RunAsync and readiness validation plus the tenantless pass are unimplemented stubs, so a registered system-role scope never wraps system work.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_rls_tenant_role
     where: docs/capabilities.json#runtimeModes.rls-tenant-role
-    status: shortfall
+    status: active
     when: 'Row-level security is enabled on retained tables and a custom IRetentionExecutionScope binds the database session to the tenant while a tenant sweep runs.'
     expect: 'The tenant sweep executes inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.Tenant(tenantId) so the host scope applies row-level security and retirement touches only rows visible to that tenant.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.rls-tenant-role
-    shortfall: 'No Cohort execution path invokes IRetentionExecutionScope.RunAsync (the sweep is StubRetentionSweep, which throws NotImplementedException), so a registered RLS scope never wraps tenant sweeps.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_savepoint
     where: docs/capabilities.json#runtimeModes.savepoint
-    status: shortfall
+    status: active
     when: 'A caller-owned transaction holds an active PostgreSQL SAVEPOINT when the Cohort sweep or erasure runs.'
     expect: 'Cohort executes its retirement work inside the caller transaction without releasing or rolling back the active SAVEPOINT, leaving the savepoint and transaction boundaries under caller control.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.savepoint
-    shortfall: 'Today StubRetentionSweep and StubRetentionErasure throw NotImplementedException without touching the database, so execution inside an active SAVEPOINT cannot succeed.'
+    shortfall: null
     reason: null
     question: null
   - id: ruling_execution_scope
     where: docs/rulings.json#ruling-execution-scope
-    status: shortfall
+    status: active
     when: 'Cohort executes tenant-scoped work, readiness validation, or the tenantless pass, with or without a host-registered custom IRetentionExecutionScope.'
     expect: 'Cohort executes tenant-scoped work inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.Tenant(tenantId) and readiness or tenantless work with RetentionExecutionContext.System(work), defaulting to RetentionExecutionScope.Unisolated when the host registers no custom scope.'
     source: written
     sourceRef: docs/rulings.json#ruling-execution-scope
-    shortfall: 'AddCohort registers RetentionExecutionScope.Unisolated as the default IRetentionExecutionScope, but no sweep, erasure, readiness, or tenantless execution path calls IRetentionExecutionScope.RunAsync, so tenant and system work never runs inside the host scope.'
+    shortfall: null
     reason: null
     question: null
   - id: ruling_lock_contention
     where: docs/rulings.json#ruling-lock-contention
-    status: shortfall
+    status: active
     when: 'Concurrent host transactions hold FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, or FOR KEY SHARE row locks on candidate rows while a Cohort sweep runs.'
     expect: 'Cohort respects CohortOptions.LockTimeout and lock-skipping semantics without deadlocking, silently losing data, or failing unrelated rows.'
     source: written
     sourceRef: docs/rulings.json#ruling-lock-contention
-    shortfall: 'Today StubRetentionSweep throws NotImplementedException and performs no row retirement, so no lock-aware behaviour exists to respect CohortOptions.LockTimeout.'
+    shortfall: null
     reason: null
     question: null

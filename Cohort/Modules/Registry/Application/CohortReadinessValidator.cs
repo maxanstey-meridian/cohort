@@ -12,15 +12,18 @@ internal sealed record MappedTableSnapshot(
     IReadOnlySet<string> Columns
 );
 
+internal sealed record MappedPropertySnapshot(Type ClrType, Type? ProviderClrType);
+
 internal sealed record EntityModelSnapshot(
     Type ClrType,
+    bool IsAbstract,
     string? TableName,
     string? Schema,
     bool HasPrimaryKey,
     bool IsRetainedInHierarchy,
     Type RootClrType,
     bool RootHasDiscriminator,
-    IReadOnlyDictionary<string, Type> MappedPropertyClrTypes
+    IReadOnlyDictionary<string, MappedPropertySnapshot> MappedProperties
 );
 
 internal sealed record ReadinessModelSnapshot(
@@ -206,13 +209,30 @@ internal static class CohortReadinessValidator
             return;
         }
 
-        var tablesByKey = model
+        var columnsByTable = model
             .MappedTables.GroupBy(t => (t.Schema, t.TableName))
-            .ToDictionary(g => g.Key, g => g.First());
+            .ToDictionary(
+                g => g.Key,
+                g =>
+                {
+                    var union = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var snapshot in g)
+                    {
+                        union.UnionWith(snapshot.Columns);
+                    }
+
+                    return union;
+                }
+            );
 
         foreach (var tableDef in CohortTableSchema.Tables)
         {
-            if (!tablesByKey.TryGetValue((schemaAnnotation, tableDef.Name), out var mappedTable))
+            if (
+                !columnsByTable.TryGetValue(
+                    (schemaAnnotation, tableDef.Name),
+                    out var mappedColumns
+                )
+            )
             {
                 errors.Add(
                     $"Cohort internal table '{schemaAnnotation}.{tableDef.Name}' is missing from the EF Core model. Call modelBuilder.ConfigureCohortTables()."
@@ -222,7 +242,7 @@ internal static class CohortReadinessValidator
 
             foreach (var expectedColumn in tableDef.Columns)
             {
-                if (!mappedTable.Columns.Contains(expectedColumn))
+                if (!mappedColumns.Contains(expectedColumn))
                 {
                     errors.Add(
                         $"Cohort internal table '{schemaAnnotation}.{tableDef.Name}' is missing expected column '{expectedColumn}' in the EF Core model."
@@ -342,6 +362,13 @@ internal static class CohortReadinessValidator
             );
         }
 
+        if (entity.TableName is null && !entity.IsAbstract)
+        {
+            errors.Add(
+                $"Retained entity '{clrType.Name}' is not mapped to a database table; tableless or view-mapped entities cannot be retained."
+            );
+        }
+
         ValidateAnchor(entity, retainAttr, errors);
         ValidateTenancy(entity, options, errors);
 
@@ -416,12 +443,7 @@ internal static class CohortReadinessValidator
             return;
         }
 
-        if (
-            !entity.MappedPropertyClrTypes.TryGetValue(
-                retainAttr.AnchorMember,
-                out var anchorClrType
-            )
-        )
+        if (!entity.MappedProperties.TryGetValue(retainAttr.AnchorMember, out var anchorProperty))
         {
             errors.Add(
                 $"Retained entity '{clrType.Name}' specifies anchor member '{retainAttr.AnchorMember}', which was not found on the entity."
@@ -429,6 +451,7 @@ internal static class CohortReadinessValidator
             return;
         }
 
+        var anchorClrType = anchorProperty.ClrType;
         var underlyingType = Nullable.GetUnderlyingType(anchorClrType) ?? anchorClrType;
         if (
             underlyingType != typeof(DateTime)
@@ -442,27 +465,63 @@ internal static class CohortReadinessValidator
         }
     }
 
+    internal static List<PropertyInfo> FindAnnotatedTenantProperties(Type clrType)
+    {
+        var results = new List<PropertyInfo>();
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+
+        for (
+            var current = clrType;
+            current is not null && current != typeof(object);
+            current = current.BaseType
+        )
+        {
+            var properties = current.GetProperties(
+                BindingFlags.Public
+                    | BindingFlags.NonPublic
+                    | BindingFlags.Instance
+                    | BindingFlags.DeclaredOnly
+            );
+
+            foreach (var property in properties)
+            {
+                if (
+                    property.GetCustomAttribute<RetentionTenantAttribute>(inherit: false)
+                        is not null
+                    && seenNames.Add(property.Name)
+                )
+                {
+                    results.Add(property);
+                }
+            }
+        }
+
+        return results;
+    }
+
     private static void ValidateTenancy(
         EntityModelSnapshot entity,
         CohortOptions options,
         List<string> errors
     )
     {
-        if (options.TenancyMode != TenancyMode.MultiTenant)
-        {
-            return;
-        }
-
         var clrType = entity.ClrType;
-        if (clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false) is not null)
+        var isTenantless =
+            clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false) is not null;
+        var annotatedTenantProperties = FindAnnotatedTenantProperties(clrType);
+
+        if (isTenantless && annotatedTenantProperties.Count > 0)
         {
+            errors.Add(
+                $"Retained entity '{clrType.Name}' cannot be decorated with both [{nameof(RetentionTenantAttribute)}] and [{nameof(RetentionTenantlessAttribute)}]."
+            );
             return;
         }
 
-        var annotatedTenantProperties = clrType
-            .GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .Where(p => p.GetCustomAttribute<RetentionTenantAttribute>(inherit: false) is not null)
-            .ToList();
+        if (options.TenancyMode != TenancyMode.MultiTenant || isTenantless)
+        {
+            return;
+        }
 
         if (annotatedTenantProperties.Count > 1)
         {
@@ -475,27 +534,58 @@ internal static class CohortReadinessValidator
         if (annotatedTenantProperties.Count == 1)
         {
             var tenantPropName = annotatedTenantProperties[0].Name;
-            if (!entity.MappedPropertyClrTypes.ContainsKey(tenantPropName))
+            if (!entity.MappedProperties.TryGetValue(tenantPropName, out var mappedTenantProp))
             {
                 errors.Add(
                     $"Retained entity '{clrType.Name}' marks '{tenantPropName}' with [{nameof(RetentionTenantAttribute)}], but it is not mapped in EF Core."
                 );
+                return;
             }
 
+            ValidateTenantPropertyType(clrType, tenantPropName, mappedTenantProp, errors);
             return;
         }
 
         if (
             !string.IsNullOrWhiteSpace(options.TenantPropertyName)
-            && entity.MappedPropertyClrTypes.ContainsKey(options.TenantPropertyName)
+            && entity.MappedProperties.TryGetValue(
+                options.TenantPropertyName,
+                out var conventionTenantProp
+            )
         )
         {
+            ValidateTenantPropertyType(
+                clrType,
+                options.TenantPropertyName,
+                conventionTenantProp,
+                errors
+            );
             return;
         }
 
         errors.Add(
             $"Retained entity '{clrType.Name}' in MultiTenant mode has no [{nameof(RetentionTenantAttribute)}] property, no '{options.TenantPropertyName}' property, and is not marked [{nameof(RetentionTenantlessAttribute)}]."
         );
+    }
+
+    private static void ValidateTenantPropertyType(
+        Type clrType,
+        string tenantPropName,
+        MappedPropertySnapshot property,
+        List<string> errors
+    )
+    {
+        var underlyingClrType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+        var underlyingProviderType = property.ProviderClrType is not null
+            ? Nullable.GetUnderlyingType(property.ProviderClrType) ?? property.ProviderClrType
+            : null;
+
+        if (underlyingClrType != typeof(Guid) && underlyingProviderType != typeof(Guid))
+        {
+            errors.Add(
+                $"Retained entity '{clrType.Name}' tenant property '{tenantPropName}' has unsupported type '{property.ClrType.Name}'; expected Guid, Guid?, or a ValueConverter with provider type Guid."
+            );
+        }
     }
 
     private static void ValidateSharedTables(

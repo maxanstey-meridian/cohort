@@ -9,6 +9,7 @@ namespace Cohort.Modules.Retention.Application;
 
 internal sealed class RetentionSweepService(
     ICohortReadiness readiness,
+    IRetentionRunLedger ledger,
     IPurgeBatchStore purgeBatchStore,
     IRetentionExecutionScope executionScope,
     CohortOptions options,
@@ -38,85 +39,152 @@ internal sealed class RetentionSweepService(
         }
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
+        var asOfUtc = asOf.ToUniversalTime();
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
-        var workItems = new List<PurgeEntityWorkItem>(inScopeEntities.Count);
         var entityFailures = new List<string>();
+        var counts = new List<EntitySweepCount>(inScopeEntities.Count);
+        Guid runId = default;
+        DateTimeOffset startedAt = default;
+        DateTimeOffset completedAt = default;
 
-        foreach (var entity in inScopeEntities)
-        {
-            var resolutionContext = new RetentionResolutionContext(
-                entity.Category,
-                tenantContext,
-                asOf
-            );
-            var rule = await ruleProvider
-                .ResolveAsync(resolutionContext, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (rule is null)
-            {
-                entityFailures.Add(
-                    $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}')."
-                );
-                continue;
-            }
-
-            if (rule.Strategy != RetentionStrategy.Purge)
-            {
-                throw new NotImplementedException("Not implemented: slice 'sweep-strategies'");
-            }
-
-            if (
-                entity.MappingKind != EntityMappingKind.Plain
-                || entity.TableName is null
-                || entity.Schema is null
-            )
-            {
-                throw new NotImplementedException("Not implemented: slice 'sweep-purge'");
-            }
-
-            var effectiveCutoffUtc = CalendarCutoff.ComputeEffectiveCutoff(
-                asOf,
-                rule.Period,
-                rule.LegalMin,
-                timeZone
-            );
-            var effectiveCutoffDate = CalendarCutoff.ComputeEffectiveCutoffDate(
-                asOf,
-                rule.Period,
-                rule.LegalMin,
-                timeZone
-            );
-
-            workItems.Add(
-                new PurgeEntityWorkItem(entity, rule, effectiveCutoffUtc, effectiveCutoffDate)
-            );
-        }
-
-        var plan = new PurgeSweepPlan(registry.CohortSchema, tenantId, asOf, workItems);
-
-        PurgeSweepRunOutcome? outcome = null;
         await executionScope
             .RunAsync(
                 executionContext,
                 async () =>
                 {
-                    outcome = await purgeBatchStore
-                        .ExecuteAsync(plan, cancellationToken)
+                    var workItems = new List<PurgeEntityWorkItem>(inScopeEntities.Count);
+
+                    foreach (var entity in inScopeEntities)
+                    {
+                        var resolutionContext = new RetentionResolutionContext(
+                            entity.Category,
+                            tenantContext,
+                            asOf
+                        );
+                        var rule = await ruleProvider
+                            .ResolveAsync(resolutionContext, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (rule is null)
+                        {
+                            entityFailures.Add(
+                                $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}')."
+                            );
+                            continue;
+                        }
+
+                        if (rule.Strategy != RetentionStrategy.Purge)
+                        {
+                            throw new NotImplementedException(
+                                "Not implemented: slice 'sweep-strategies'"
+                            );
+                        }
+
+                        if (
+                            entity.MappingKind != EntityMappingKind.Plain
+                            || entity.TableName is null
+                            || entity.Schema is null
+                        )
+                        {
+                            throw new NotImplementedException(
+                                "Not implemented: slice 'sweep-purge'"
+                            );
+                        }
+
+                        var effectiveCutoffUtc = CalendarCutoff.ComputeEffectiveCutoff(
+                            asOf,
+                            rule.Period,
+                            rule.LegalMin,
+                            timeZone
+                        );
+                        var effectiveCutoffDate = DateOnly.FromDateTime(
+                            TimeZoneInfo.ConvertTime(effectiveCutoffUtc, timeZone).DateTime
+                        );
+
+                        workItems.Add(
+                            new PurgeEntityWorkItem(
+                                entity,
+                                rule,
+                                effectiveCutoffUtc,
+                                effectiveCutoffDate
+                            )
+                        );
+                    }
+
+                    await purgeBatchStore
+                        .EnsureTablesSupportedAsync(
+                            workItems.Select(w => w.Entity).ToList(),
+                            cancellationToken
+                        )
                         .ConfigureAwait(false);
+
+                    startedAt = timeProvider.GetUtcNow().ToUniversalTime();
+                    runId = await ledger
+                        .BeginRunAsync(
+                            registry.CohortSchema,
+                            tenantId,
+                            "sweep",
+                            startedAt,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+
+                    try
+                    {
+                        foreach (var item in workItems)
+                        {
+                            var count = await purgeBatchStore
+                                .ExecuteEntityAsync(
+                                    registry.CohortSchema,
+                                    runId,
+                                    tenantId,
+                                    asOfUtc,
+                                    item,
+                                    cancellationToken
+                                )
+                                .ConfigureAwait(false);
+                            counts.Add(count);
+
+                            await ledger
+                                .RecordEntitySummaryAsync(
+                                    registry.CohortSchema,
+                                    runId,
+                                    item.Entity,
+                                    count,
+                                    cancellationToken
+                                )
+                                .ConfigureAwait(false);
+                        }
+
+                        completedAt = timeProvider.GetUtcNow().ToUniversalTime();
+                        await ledger
+                            .CompleteRunAsync(
+                                registry.CohortSchema,
+                                runId,
+                                completedAt,
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await ledger
+                            .FailRunAsync(
+                                registry.CohortSchema,
+                                runId,
+                                timeProvider.GetUtcNow().ToUniversalTime(),
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                        throw;
+                    }
                 },
                 cancellationToken
             )
             .ConfigureAwait(false);
 
-        return new RetentionSweepResult(
-            outcome!.SweepId,
-            outcome.StartedAt,
-            outcome.CompletedAt,
-            outcome.Counts,
-            entityFailures
-        );
+        return new RetentionSweepResult(runId, startedAt, completedAt, counts, entityFailures);
     }
 
     private (

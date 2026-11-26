@@ -10,22 +10,29 @@ invariants:
       - RetirementDecision.Evaluate
       - RetirementDecision.EvaluateDate
       - RetentionSweepService.ExecuteAsync
-      - PostgresPurgeBatchStore.ExecuteAsync
+      - PostgresPurgeBatchStore.ExecuteEntityAsync
     proof:
       - CalendarCutoffTests
       - RetirementDecisionTests
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_EvaluateDate_for_DateOnly_anchors
   - id: RET-002
-    title: Purge batches lock candidates, re-check active holds, delete unheld rows, and record retention_run_rows in one transaction
-    rule: Each Purge batch runs in a READ COMMITTED transaction with SET LOCAL lock_timeout, selects PK-ordered candidates with FOR UPDATE SKIP LOCKED, evaluates active holds via HoldSqlContract.ActiveHoldExistsPredicate, deletes only unheld rows, and inserts every deleted record_key into retention_run_rows atomically.
-    why: Combining row locking, active-hold filtering, deletion, and ledger recording in one transactional statement prevents unlogged deletes, avoids infinite loops over held batches, and keeps hold enforcement consistent with Holds.
+    title: Sweeps resolve rules in scope, run two-statement lock-then-hold-check Purge batches with SkippedCount accounting, and mark failed runs explicitly
+    rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF t SKIP LOCKED (accounting window_count - locked_count in SkippedCount and advancing keyset pagination to the window's MAX(pk)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld rows, and insert deleted record keys into retention_run_rows.
+    why: Locking in Statement 1 before checking holds in Statement 2 eliminates the READ COMMITTED PlaceHold race that raised unhandled CH001 while keeping unlocked rows retiring and locked rows accounted without infinite loops, in-scope rule resolution exposes active RLS context to tenant rule providers, and explicit failure marking prevents orphaned running rows in retention_runs.
     owner:
-      - PostgresPurgeBatchStore.ExecuteAsync
+      - PostgresPurgeBatchStore.ExecuteEntityAsync
+      - RetentionSweepService.ExecuteAsync
+      - PostgresRetentionRunLedger.FailRunAsync
       - HoldSqlContract.ActiveHoldExistsPredicate
     proof:
       - PurgeSqlParityTests.Purge_sql_matches_RetirementDecision_Evaluate_across_london_dst_legal_min_holds_and_batches
       - PurgeSqlParityTests.Multi_tenant_sweep_scopes_tenanted_and_tenantless_passes_and_execution_contexts
+      - PurgeSqlParityTests.Concurrent_PlaceHold_and_Purge_under_read_committed_never_raises_CH001_and_preserves_durable_invariant
+      - PurgeSqlParityTests.Lock_contention_with_composite_pk_and_small_batches_accounts_skipped_rows_and_advances_keyset_pagination
+      - PurgeSqlParityTests.Lock_timeout_55P03_defers_blocked_entity_and_retires_unrelated_entities
+      - PurgeSqlParityTests.RuleProvider_ResolveAsync_executes_inside_IRetentionExecutionScope_RunAsync
+      - PurgeSqlParityTests.Unhandled_trigger_error_mid_sweep_rolls_back_batch_and_marks_run_failed
       - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
     related:
       - HOLD-001

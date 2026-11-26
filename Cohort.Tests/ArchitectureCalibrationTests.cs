@@ -169,4 +169,62 @@ public sealed class ArchitectureCalibrationTests
             .NotDependOnAny(_erasureTypes)
             .Check(_cohortArchitecture);
     }
+
+    [Fact]
+    public void Modules_Contracts_Contain_Only_Interfaces_And_Data_Contracts()
+    {
+        var contractNamespacePattern = new System.Text.RegularExpressions.Regex(
+            @"^Cohort\.Modules\.[^.]+\.Contracts(\.|$)",
+            System.Text.RegularExpressions.RegexOptions.Compiled
+        );
+
+        var contractTypes = typeof(HoldGuard)
+            .Assembly.GetTypes()
+            .Where(t =>
+                t.Namespace is not null
+                && contractNamespacePattern.IsMatch(t.Namespace)
+                && !t.IsDefined(
+                    typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute),
+                    inherit: false
+                )
+            )
+            .ToList();
+
+        contractTypes.Should().NotBeEmpty();
+
+        foreach (var type in contractTypes)
+        {
+            var isRecord = type.IsClass && type.GetMethod("<Clone>$") is not null;
+            var isAllowedKind =
+                type.IsInterface
+                || type.IsEnum
+                || typeof(Delegate).IsAssignableFrom(type)
+                || isRecord;
+
+            isAllowedKind
+                .Should()
+                .BeTrue(
+                    $"type '{type.FullName}' in Modules.*.Contracts must be an interface, enum, delegate, or pure contract record"
+                );
+            typeof(IDisposable)
+                .IsAssignableFrom(type)
+                .Should()
+                .BeFalse($"contract type '{type.FullName}' must not implement IDisposable");
+            typeof(IAsyncDisposable)
+                .IsAssignableFrom(type)
+                .Should()
+                .BeFalse($"contract type '{type.FullName}' must not implement IAsyncDisposable");
+        }
+
+        Types()
+            .That()
+            .ResideInNamespaceMatching(@"^Cohort\.Modules\.[^.]+\.Contracts(\.|$)")
+            .Should()
+            .NotDependOnAnyTypesThat()
+            .ResideInNamespaceMatching(@"^Cohort\.(?:.+\.)?Infrastructure(\.|$)")
+            .AndShould()
+            .NotDependOnAnyTypesThat()
+            .ResideInNamespaceMatching(@"^Npgsql(\.|$)")
+            .Check(_cohortArchitecture);
+    }
 }

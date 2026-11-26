@@ -20,13 +20,27 @@ internal sealed class RetentionHoldsService(
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Row);
-        ArgumentNullException.ThrowIfNull(request.Reason);
+        if (request.HoldId == Guid.Empty)
+        {
+            throw new ArgumentException("HoldId cannot be empty.", nameof(request));
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Reason);
 
         var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
+        if (!registry.TryGetByEntityId(request.Row.EntityId, out var entity))
+        {
+            return PlaceHoldOutcome.RowNotFound;
+        }
+
+        if (entity.MappingKind != EntityMappingKind.Plain)
+        {
+            throw new NotImplementedException("Not implemented: slice 'sweep-purge'");
+        }
+
         if (
-            !registry.TryGetByEntityId(request.Row.EntityId, out var entity)
-            || entity.TableName is null
+            entity.TableName is null
             || entity.Schema is null
             || request.Row.KeyValues.Count != entity.PrimaryKeyColumns.Count
         )

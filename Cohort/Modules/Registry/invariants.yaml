@@ -1,19 +1,24 @@
 invariants:
   - id: REG-001
     title: Cohort owns only the connections it opens and always uses EF Core Database APIs under IRetentionExecutionScope
-    rule: Every Cohort database operation enters IRetentionExecutionScope.RunAsync, opens a closed connection via DbContext.Database.OpenConnectionAsync, and closes it via DbContext.Database.CloseConnectionAsync only when Cohort opened it.
-    why: Opening and closing through EF Core ensures host DbConnectionInterceptor hooks (such as RLS role switching and session resets) run without prematurely closing caller-owned connections or transactions.
+    rule: Every Cohort database operation enters IRetentionExecutionScope.RunAsync, opens a closed connection via DbContext.Database.OpenConnectionAsync, closes it via DbContext.Database.CloseConnectionAsync only when Cohort opened it, and coordinates owned transactions or caller-transaction savepoints with lock_timeout restoration through PostgresUnitOfWork.
+    why: Opening and closing through EF Core ensures host DbConnectionInterceptor hooks (such as RLS role switching and session resets) run without prematurely closing caller-owned connections or clobbering caller transactions, savepoints, or lock_timeout.
     owner:
       - CohortConnectionLease.AcquireAsync
       - CohortConnectionLease.DisposeAsync
+      - PostgresUnitOfWork.BeginAsync
+      - PostgresUnitOfWork.CommitAsync
+      - PostgresUnitOfWork.RollbackAsync
       - PostgresCohortReadiness.EnsureReadyAsync
     proof:
       - CohortReadinessTests.CohortConnectionLease_fires_DbConnectionInterceptor_and_preserves_caller_open_connection
       - CohortReadinessTests.Happy_path_auto_installs_hold_guards_skips_partitioned_tables_and_caches_per_scope
+      - PostgresUnitOfWorkTests.OwnedTransaction_CommitAndRollback_AndConnectionLifetime
+      - PostgresUnitOfWorkTests.CallerOpenConnectionWithoutTransaction_StaysOpenAndUsesOwnedTx
   - id: REG-002
-    title: Readiness refuses invalid providers, options, and EF models before opening a connection, and gates PostgreSQL 15+ before issuing SQL
-    rule: Readiness validates the EF Core provider, CohortOptions, and EF Core IModel with zero database connections, then checks PostgreSQL major version >= 15 on the opened connection before executing any Cohort SQL.
-    why: Failing fast with zero I/O keeps misconfigured hosts from touching the database, and gating PostgreSQL 15+ prevents unsupported transition-table or catalog SQL from failing partway through readiness.
+    title: Readiness refuses invalid providers, options, and EF models before opening a connection, and gates PostgreSQL 15+ and missing tables before issuing DDL
+    rule: Readiness validates the EF Core provider, CohortOptions, and EF Core IModel (including Guid/Guid? tenant CLR or ValueConverter provider types, concrete ToView/tableless entity refusal, RetentionTenant/RetentionTenantless conflicts, inherited private RetentionTenant properties, and unioned Cohort table columns) with zero database connections, then checks PostgreSQL major version >= 15 and missing retained tables before executing trigger DDL.
+    why: Failing fast with zero I/O keeps misconfigured hosts from touching the database, and gating PostgreSQL 15+ and missing tables prevents unsupported catalog SQL or raw 42P01 crashes partway through readiness.
     owner:
       - CohortReadinessValidator.ValidateNonPostgresProvider
       - CohortReadinessValidator.Validate
@@ -23,4 +28,20 @@ invariants:
       - CohortReadinessTests.PreSql_options_refusals_throw_without_opening_connection
       - CohortReadinessTests.PreSql_model_refusals_collect_all_errors_without_opening_connection
       - CohortReadinessTests.PreSql_altered_or_missing_cohort_tables_in_model_refuses_without_opening_connection
+      - CohortReadinessTests.PreSql_validator_hardening_refuses_bad_tenant_types_ToView_and_conflicts_and_accepts_converter_and_private_base_tenant
+      - CohortReadinessTests.ValidateCohortTables_unions_columns_across_duplicate_table_snapshots
       - CohortReadinessTests.Postgres_below_15_refuses_inside_readiness_scope
+      - CohortReadinessTests.Missing_retained_table_throws_CohortReadinessException_listing_missing_table
+  - id: REG-003
+    title: Readiness auto-install serialises under a transaction-scoped advisory lock and skips caching inside caller transactions
+    rule: Readiness auto-install acquires pg_advisory_xact_lock on cohort:readiness:<schema> inside PostgresUnitOfWork, re-checks missing functions and triggers in deterministic (Schema, TableName, EntityId) order, and skips per-scope caching whenever PostgresUnitOfWork.HasActiveCallerTransactionAsync detects an active caller transaction (EF CurrentTransaction, UseTransactionAsync, TransactionScope, or raw NpgsqlTransaction).
+    why: Transaction-scoped advisory locking prevents concurrent cold-start DDL deadlocks and duplicate-object races while remaining compatible with PgBouncer transaction pooling, and caller-transaction cache gating prevents a rolled-back caller transaction from leaving stale readiness state cached in the DI scope.
+    owner:
+      - PostgresCohortReadiness.EnsureReadyAsync
+      - PostgresUnitOfWork.HasActiveCallerTransactionAsync
+    proof:
+      - CohortReadinessTests.Concurrent_EnsureReadyAsync_against_fresh_database_succeeds_without_races
+      - CohortReadinessTests.Auto_install_inside_caller_transaction_uses_savepoint_preserves_lock_timeout_and_skips_caching
+      - CohortReadinessTests.Readiness_cache_gating_under_UseTransactionAsync_reinstalls_after_rollback
+      - CohortReadinessTests.Readiness_cache_gating_under_TransactionScope_reinstalls_after_rollback
+      - CohortReadinessTests.Readiness_cache_gating_under_raw_NpgsqlTransaction_reinstalls_after_rollback

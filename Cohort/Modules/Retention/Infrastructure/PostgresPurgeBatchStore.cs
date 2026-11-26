@@ -1,11 +1,14 @@
-using System.Data;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -14,74 +17,138 @@ namespace Cohort.Modules.Retention.Infrastructure;
 internal sealed class PostgresPurgeBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,
-    TimeProvider timeProvider,
     IHoldSqlContract holdSqlContract
 ) : IPurgeBatchStore
 {
-    public async Task<PurgeSweepRunOutcome> ExecuteAsync(
-        PurgeSweepPlan plan,
+    public async Task EnsureTablesSupportedAsync(
+        IReadOnlyList<RetainedEntityMetadata> entities,
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(entities);
+        if (entities.Count == 0)
+        {
+            return;
+        }
 
         var dbContext = dbContextAccessor.GetRequiredDbContext();
         await using var lease = await CohortConnectionLease
             .AcquireAsync(dbContext, cancellationToken)
             .ConfigureAwait(false);
+        var currentTransaction =
+            dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
 
-        var connection = lease.Connection;
-
-        // Verify all target tables before creating the run row or mutating any data.
-        foreach (var item in plan.Entities)
+        foreach (var entity in entities)
         {
-            await EnsureTableSupportedForPhase3PurgeAsync(
-                    connection,
-                    item.Entity,
+            await EnsureTableSupportedAsync(
+                    lease.Connection,
+                    currentTransaction,
+                    entity,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
         }
+    }
 
-        var runId = Guid.NewGuid();
-        var startedAt = timeProvider.GetUtcNow().ToUniversalTime();
+    public async Task<EntitySweepCount> ExecuteEntityAsync(
+        string cohortSchema,
+        Guid runId,
+        Guid? tenantId,
+        DateTimeOffset asOfUtc,
+        PurgeEntityWorkItem item,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
+        ArgumentNullException.ThrowIfNull(item);
 
-        await InsertRunAsync(
-                connection,
-                plan.CohortSchema,
-                runId,
-                plan.TenantId,
-                startedAt,
+        var entity = item.Entity;
+        var isTenanted =
+            tenantId is not null && !entity.IsTenantless && entity.TenantColumn is not null;
+        var dbContext = dbContextAccessor.GetRequiredDbContext();
+
+        await using var lease = await CohortConnectionLease
+            .AcquireAsync(dbContext, cancellationToken)
+            .ConfigureAwait(false);
+
+        var nonDue = await CountNonDueRowsAsync(
+                dbContext,
+                lease,
+                item,
+                isTenanted ? tenantId : null,
                 cancellationToken
             )
             .ConfigureAwait(false);
 
-        var counts = new List<EntitySweepCount>(plan.Entities.Count);
-
-        foreach (var item in plan.Entities)
+        if (nonDue.Deferred)
         {
-            var count = await PurgeEntityAsync(
-                    connection,
-                    plan.CohortSchema,
+            return new EntitySweepCount(
+                EntityType: entity.EntityType,
+                Category: entity.Category,
+                TenantId: isTenanted ? tenantId : null,
+                Strategy: RetentionStrategy.Purge,
+                Affected: 0,
+                HeldCount: 0,
+                SkippedCount: 0,
+                NullAnchorCount: 0,
+                RetainedCount: 0,
+                DeferredCount: 1,
+                BlockedCount: 0
+            );
+        }
+
+        long totalAffected = 0;
+        long totalHeld = 0;
+        long totalSkipped = 0;
+        long totalDeferred = 0;
+        object[]? lastPkValues = null;
+
+        while (true)
+        {
+            var batch = await ExecuteBatchAsync(
+                    dbContext,
+                    lease,
+                    cohortSchema,
                     runId,
-                    plan.TenantId,
-                    plan.AsOf.ToUniversalTime(),
+                    asOfUtc,
                     item,
+                    isTenanted ? tenantId : null,
+                    lastPkValues,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
-            counts.Add(count);
+
+            totalAffected += batch.Affected;
+            totalHeld += batch.Held;
+            totalSkipped += batch.Skipped;
+            totalDeferred += batch.Deferred;
+
+            if (batch.BreakLoop)
+            {
+                break;
+            }
+
+            lastPkValues = batch.LastPkValues;
         }
 
-        var completedAt = timeProvider.GetUtcNow().ToUniversalTime();
-        await CompleteRunAsync(connection, plan.CohortSchema, runId, completedAt, cancellationToken)
-            .ConfigureAwait(false);
-
-        return new PurgeSweepRunOutcome(runId, startedAt, completedAt, counts);
+        return new EntitySweepCount(
+            EntityType: entity.EntityType,
+            Category: entity.Category,
+            TenantId: isTenanted ? tenantId : null,
+            Strategy: RetentionStrategy.Purge,
+            Affected: totalAffected,
+            HeldCount: totalHeld,
+            SkippedCount: totalSkipped,
+            NullAnchorCount: nonDue.NullAnchorCount,
+            RetainedCount: nonDue.RetainedCount,
+            DeferredCount: totalDeferred,
+            BlockedCount: 0
+        );
     }
 
-    private static async Task EnsureTableSupportedForPhase3PurgeAsync(
+    private static async Task EnsureTableSupportedAsync(
         NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
         RetainedEntityMetadata entity,
         CancellationToken cancellationToken
     )
@@ -100,10 +167,15 @@ internal sealed class PostgresPurgeBatchStore(
             WHERE n.nspname = @schema
               AND c.relname = @table;
             """,
-            connection
+            connection,
+            transaction
         );
-        cmd.Parameters.AddWithValue("schema", entity.Schema!);
-        cmd.Parameters.AddWithValue("table", entity.TableName!);
+        cmd.Parameters.Add(
+            new NpgsqlParameter("schema", NpgsqlDbType.Text) { Value = entity.Schema! }
+        );
+        cmd.Parameters.Add(
+            new NpgsqlParameter("table", NpgsqlDbType.Text) { Value = entity.TableName! }
+        );
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -126,200 +198,90 @@ internal sealed class PostgresPurgeBatchStore(
         }
     }
 
-    private static async Task InsertRunAsync(
-        NpgsqlConnection connection,
-        string cohortSchema,
-        Guid runId,
-        Guid? tenantId,
-        DateTimeOffset startedAt,
-        CancellationToken cancellationToken
-    )
-    {
-        var runsTable = QualifyTable(cohortSchema, CohortTableSchema.RetentionRunsTable);
-
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            INSERT INTO {runsTable}
-                (run_id, tenant_id, run_kind, status, started_at, completed_at)
-            VALUES
-                (@runId, @tenantId, 'sweep', 'running', @startedAt, NULL);
-            """,
-            connection
-        );
-        cmd.Parameters.AddWithValue("runId", runId);
-        cmd.Parameters.Add(
-            new NpgsqlParameter("tenantId", NpgsqlDbType.Uuid)
-            {
-                Value = tenantId is { } tid ? tid : DBNull.Value,
-            }
-        );
-        cmd.Parameters.AddWithValue("startedAt", startedAt);
-
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task CompleteRunAsync(
-        NpgsqlConnection connection,
-        string cohortSchema,
-        Guid runId,
-        DateTimeOffset completedAt,
-        CancellationToken cancellationToken
-    )
-    {
-        var runsTable = QualifyTable(cohortSchema, CohortTableSchema.RetentionRunsTable);
-
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            UPDATE {runsTable}
-            SET status = 'completed',
-                completed_at = @completedAt
-            WHERE run_id = @runId;
-            """,
-            connection
-        );
-        cmd.Parameters.AddWithValue("runId", runId);
-        cmd.Parameters.AddWithValue("completedAt", completedAt);
-
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<EntitySweepCount> PurgeEntityAsync(
-        NpgsqlConnection connection,
-        string cohortSchema,
-        Guid runId,
-        Guid? tenantId,
-        DateTimeOffset asOfUtc,
+    private async Task<NonDueCountsOutcome> CountNonDueRowsAsync(
+        DbContext dbContext,
+        CohortConnectionLease lease,
         PurgeEntityWorkItem item,
+        Guid? tenantId,
         CancellationToken cancellationToken
     )
     {
         var entity = item.Entity;
-        var isTenanted =
-            tenantId is not null && !entity.IsTenantless && entity.TenantColumn is not null;
-        var cutoffParameter = CreateCutoffParameter(item);
-        var tenantParameter = isTenanted
-            ? CreateTenantParameter(entity.TenantColumn!, tenantId!.Value)
-            : null;
-
-        var (nullAnchorCount, retainedCount) = await CountNonDueRowsAsync(
-                connection,
-                entity,
-                cutoffParameter,
-                tenantParameter,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        long totalAffected = 0;
-        long totalHeld = 0;
-        object[]? lastPkValues = null;
-
-        while (true)
-        {
-            var batch = await ExecuteBatchAsync(
-                    connection,
-                    cohortSchema,
-                    runId,
-                    asOfUtc,
-                    entity,
-                    cutoffParameter,
-                    tenantParameter,
-                    lastPkValues,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            totalAffected += batch.Affected;
-            totalHeld += batch.Held;
-
-            if (batch.BatchCount < options.BatchSize)
-            {
-                break;
-            }
-
-            lastPkValues = batch.LastPkValues;
-        }
-
-        await InsertEntitySummaryAsync(
-                connection,
-                cohortSchema,
-                runId,
-                entity,
-                totalAffected,
-                totalHeld,
-                nullAnchorCount,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        return new EntitySweepCount(
-            EntityType: entity.EntityType,
-            Category: entity.Category,
-            TenantId: isTenanted ? tenantId : null,
-            Strategy: RetentionStrategy.Purge,
-            Affected: totalAffected,
-            HeldCount: totalHeld,
-            SkippedCount: 0,
-            NullAnchorCount: nullAnchorCount,
-            RetainedCount: retainedCount,
-            DeferredCount: 0,
-            BlockedCount: 0
-        );
-    }
-
-    private static async Task<(long NullAnchorCount, long RetainedCount)> CountNonDueRowsAsync(
-        NpgsqlConnection connection,
-        RetainedEntityMetadata entity,
-        ParameterSpec cutoffParameter,
-        ParameterSpec? tenantParameter,
-        CancellationToken cancellationToken
-    )
-    {
         var qualifiedTable = QualifyTable(entity.Schema!, entity.TableName!);
         var quotedAnchor = CohortHoldGuardSql.QuoteIdentifier(entity.AnchorColumn.ColumnName);
-        var whereClause = tenantParameter is not null
+        var whereClause = tenantId is not null
             ? $"WHERE {CohortHoldGuardSql.QuoteIdentifier(entity.TenantColumn!.ColumnName)} = @tenantId"
             : string.Empty;
 
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            SELECT
-                COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL),
-                COUNT(*) FILTER (WHERE {quotedAnchor} IS NOT NULL AND {quotedAnchor} > @cutoff)
-            FROM {qualifiedTable}
-            {whereClause};
-            """,
-            connection
-        );
-        cmd.Parameters.Add(cutoffParameter.ToParameter("cutoff"));
-        if (tenantParameter is not null)
-        {
-            cmd.Parameters.Add(tenantParameter.ToParameter("tenantId"));
-        }
-
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+        await using var unitOfWork = await PostgresUnitOfWork
+            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
             .ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return (0, 0);
-        }
 
-        return (reader.GetInt64(0), reader.GetInt64(1));
+        try
+        {
+            long nullAnchorCount = 0;
+            long retainedCount = 0;
+
+            await using (
+                var cmd = new NpgsqlCommand(
+                    $"""
+                    SELECT
+                        COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL),
+                        COUNT(*) FILTER (WHERE {quotedAnchor} IS NOT NULL AND {quotedAnchor} > @cutoff)
+                    FROM {qualifiedTable}
+                    {whereClause};
+                    """,
+                    unitOfWork.Connection,
+                    unitOfWork.Transaction
+                )
+            )
+            {
+                cmd.Parameters.Add(
+                    PostgresParameterBinder.CreateCutoffParameter(
+                        entity.AnchorColumn,
+                        item.EffectiveCutoffUtc,
+                        item.EffectiveCutoffDate
+                    )
+                );
+                if (tenantId is { } tid)
+                {
+                    cmd.Parameters.Add(
+                        PostgresParameterBinder.CreateTenantParameter(entity.TenantColumn!, tid)
+                    );
+                }
+
+                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    nullAnchorCount = reader.GetInt64(0);
+                    retainedCount = reader.GetInt64(1);
+                }
+            }
+
+            await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return new NonDueCountsOutcome(Deferred: false, nullAnchorCount, retainedCount);
+        }
+        catch (PostgresException ex) when (IsDeferrableLockOrSerializationError(ex))
+        {
+            await RollbackAndVerifyCallerTransactionAsync(unitOfWork, ex).ConfigureAwait(false);
+            return new NonDueCountsOutcome(Deferred: true, 0, 0);
+        }
     }
 
     private async Task<BatchOutcome> ExecuteBatchAsync(
-        NpgsqlConnection connection,
+        DbContext dbContext,
+        CohortConnectionLease lease,
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOfUtc,
-        RetainedEntityMetadata entity,
-        ParameterSpec cutoffParameter,
-        ParameterSpec? tenantParameter,
+        PurgeEntityWorkItem item,
+        Guid? tenantId,
         object[]? lastPkValues,
         CancellationToken cancellationToken
     )
     {
-        var quotedCohortSchema = CohortHoldGuardSql.QuoteIdentifier(cohortSchema);
+        var entity = item.Entity;
         var qualifiedTable = QualifyTable(entity.Schema!, entity.TableName!);
         var qualifiedRunRowsTable = QualifyTable(
             cohortSchema,
@@ -329,7 +291,8 @@ internal sealed class PostgresPurgeBatchStore(
 
         var pkCount = entity.PrimaryKeyColumns.Count;
         var quotedPkCols = new string[pkCount];
-        var keyValueExprs = new string[pkCount];
+        var quotedPkOnT = new string[pkCount];
+        var pkJoinParts = new string[pkCount];
         var orderAscParts = new string[pkCount];
         var orderDescParts = new string[pkCount];
         var lastRowSelectCols = new string[pkCount];
@@ -338,21 +301,21 @@ internal sealed class PostgresPurgeBatchStore(
         {
             var q = CohortHoldGuardSql.QuoteIdentifier(entity.PrimaryKeyColumns[i].ColumnName);
             quotedPkCols[i] = q;
-            keyValueExprs[i] =
-                $"{quotedCohortSchema}.{CohortHoldGuardSql.KeyValueFunctionName}({q})";
+            quotedPkOnT[i] = $"t.{q}";
+            pkJoinParts[i] = $"t.{q} = w.{q}";
             orderAscParts[i] = $"{q} ASC";
             orderDescParts[i] = $"{q} DESC";
             lastRowSelectCols[i] = $"lr.{q}";
         }
 
         var pkColsList = string.Join(", ", quotedPkCols);
+        var pkJoinPredicate = string.Join(" AND ", pkJoinParts);
         var orderAsc = string.Join(", ", orderAscParts);
         var orderDesc = string.Join(", ", orderDescParts);
         var lastRowColsList = string.Join(", ", lastRowSelectCols);
-        var keyTextExpr =
-            $"{quotedCohortSchema}.{CohortHoldGuardSql.KeyTextFunctionName}({string.Join(", ", keyValueExprs)})";
+        var keyTextExprOnT = CohortHoldGuardSql.BuildKeyTextExpression(cohortSchema, quotedPkOnT);
 
-        var tenantPredicate = tenantParameter is not null
+        var tenantPredicate = tenantId is not null
             ? $"AND {CohortHoldGuardSql.QuoteIdentifier(entity.TenantColumn!.ColumnName)} = @tenantId"
             : string.Empty;
 
@@ -375,18 +338,9 @@ internal sealed class PostgresPurgeBatchStore(
             }
         }
 
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "candidates.__cohort_record_key",
-            "asOf"
-        );
-
-        var sql = $"""
-            WITH candidates AS (
-                SELECT ctid,
-                       {pkColsList},
-                       {keyTextExpr} AS __cohort_record_key
+        var statement1Sql = $"""
+            WITH win AS (
+                SELECT {pkColsList}
                 FROM {qualifiedTable}
                 WHERE {quotedAnchor} IS NOT NULL
                   AND {quotedAnchor} <= @cutoff
@@ -394,19 +348,58 @@ internal sealed class PostgresPurgeBatchStore(
                   {keysetPredicate}
                 ORDER BY {orderAsc}
                 LIMIT @batchSize
-                FOR UPDATE SKIP LOCKED
+            ),
+            locked AS (
+                SELECT t.ctid::text AS row_ctid,
+                       {keyTextExprOnT} AS __cohort_record_key
+                FROM win w
+                JOIN {qualifiedTable} t ON {pkJoinPredicate}
+                FOR UPDATE OF t SKIP LOCKED
+            ),
+            locked_agg AS (
+                SELECT
+                    COALESCE(array_agg(row_ctid), ARRAY[]::text[]) AS locked_ctids,
+                    COALESCE(array_agg(__cohort_record_key), ARRAY[]::text[]) AS locked_keys
+                FROM locked
+            ),
+            last_row AS (
+                SELECT {pkColsList}
+                FROM win
+                ORDER BY {orderDesc}
+                LIMIT 1
+            )
+            SELECT
+                (SELECT COUNT(*) FROM win)::bigint,
+                la.locked_ctids,
+                la.locked_keys,
+                {lastRowColsList}
+            FROM last_row lr
+            CROSS JOIN locked_agg la;
+            """;
+
+        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
+            cohortSchema,
+            "entityId",
+            "locked.__cohort_record_key",
+            "asOf"
+        );
+
+        var statement2Sql = $"""
+            WITH locked AS (
+                SELECT u.row_ctid::tid AS row_ctid,
+                       u.__cohort_record_key
+                FROM unnest(@lockedCtids, @lockedKeys) AS u(row_ctid, __cohort_record_key)
             ),
             classified AS (
-                SELECT candidates.ctid,
-                       {string.Join(", ", quotedPkCols.Select(c => $"candidates.{c}"))},
-                       candidates.__cohort_record_key,
+                SELECT locked.row_ctid,
+                       locked.__cohort_record_key,
                        {activeHoldExists} AS __cohort_is_held
-                FROM candidates
+                FROM locked
             ),
             deleted AS (
                 DELETE FROM {qualifiedTable} t
                 USING classified c
-                WHERE t.ctid = c.ctid
+                WHERE t.ctid = c.row_ctid
                   AND NOT c.__cohort_is_held
                 RETURNING c.__cohort_record_key
             ),
@@ -416,246 +409,264 @@ internal sealed class PostgresPurgeBatchStore(
                 FROM deleted d
                 ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
                 RETURNING 1
-            ),
-            last_row AS (
-                SELECT {pkColsList}
-                FROM classified
-                ORDER BY {orderDesc}
-                LIMIT 1
             )
             SELECT
-                (SELECT COUNT(*) FROM classified)::bigint,
                 (SELECT COUNT(*) FROM deleted)::bigint,
                 (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                (SELECT COUNT(*) FROM logged)::bigint,
-                {lastRowColsList}
-            FROM last_row lr;
+                (SELECT COUNT(*) FROM logged)::bigint;
             """;
 
-        await using var transaction = await connection
-            .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken)
+        await using var unitOfWork = await PostgresUnitOfWork
+            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
             .ConfigureAwait(false);
 
-        var lockTimeoutMs = (long)options.LockTimeout.TotalMilliseconds;
-        await using (
-            var lockCmd = new NpgsqlCommand(
-                $"SET LOCAL lock_timeout = '{lockTimeoutMs.ToString(CultureInfo.InvariantCulture)}ms';",
-                connection,
-                transaction
+        var statement1Succeeded = false;
+        long windowCount = 0;
+        string[] lockedCtids = [];
+        string[] lockedKeys = [];
+        object[]? nextPk = null;
+
+        try
+        {
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    statement1Sql,
+                    unitOfWork.Connection,
+                    unitOfWork.Transaction
+                )
             )
-        )
-        {
-            await lockCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        BatchOutcome outcome;
-        await using (var cmd = new NpgsqlCommand(sql, connection, transaction))
-        {
-            cmd.Parameters.Add(cutoffParameter.ToParameter("cutoff"));
-            cmd.Parameters.AddWithValue("batchSize", options.BatchSize);
-            cmd.Parameters.AddWithValue("entityId", entity.EntityId);
-            cmd.Parameters.AddWithValue("asOf", asOfUtc);
-            cmd.Parameters.AddWithValue("runId", runId);
-
-            if (tenantParameter is not null)
             {
-                cmd.Parameters.Add(tenantParameter.ToParameter("tenantId"));
-            }
+                lockCmd.Parameters.Add(
+                    PostgresParameterBinder.CreateCutoffParameter(
+                        entity.AnchorColumn,
+                        item.EffectiveCutoffUtc,
+                        item.EffectiveCutoffDate
+                    )
+                );
+                lockCmd.Parameters.Add(
+                    new NpgsqlParameter("batchSize", NpgsqlDbType.Integer)
+                    {
+                        Value = options.BatchSize,
+                    }
+                );
 
-            if (lastPkValues is not null)
-            {
-                for (var i = 0; i < pkCount; i++)
+                if (tenantId is { } tid)
                 {
-                    cmd.Parameters.AddWithValue(
-                        $"lastPk{i.ToString(CultureInfo.InvariantCulture)}",
-                        lastPkValues[i]
+                    lockCmd.Parameters.Add(
+                        PostgresParameterBinder.CreateTenantParameter(entity.TenantColumn!, tid)
                     );
                 }
-            }
 
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                outcome = new BatchOutcome(0, 0, 0, null);
-            }
-            else
-            {
-                var batchCount = reader.GetInt64(0);
-                var affected = reader.GetInt64(1);
-                var held = reader.GetInt64(2);
-                var nextPk = new object[pkCount];
-                for (var i = 0; i < pkCount; i++)
+                if (lastPkValues is not null)
                 {
-                    nextPk[i] = reader.GetValue(4 + i);
+                    for (var i = 0; i < pkCount; i++)
+                    {
+                        lockCmd.Parameters.Add(
+                            PostgresParameterBinder.CreateTypedParameter(
+                                entity.PrimaryKeyColumns[i],
+                                $"lastPk{i.ToString(CultureInfo.InvariantCulture)}",
+                                lastPkValues[i]
+                            )
+                        );
+                    }
                 }
 
-                outcome = new BatchOutcome(batchCount, affected, held, nextPk);
+                await using var reader = await lockCmd
+                    .ExecuteReaderAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    await reader.DisposeAsync().ConfigureAwait(false);
+                    await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return BatchOutcome.Empty;
+                }
+
+                windowCount = reader.GetInt64(0);
+                lockedCtids = reader.GetFieldValue<string[]>(1);
+                lockedKeys = reader.GetFieldValue<string[]>(2);
+                nextPk = new object[pkCount];
+                for (var i = 0; i < pkCount; i++)
+                {
+                    nextPk[i] = reader.GetValue(3 + i);
+                }
             }
-        }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return outcome;
-    }
+            statement1Succeeded = true;
 
-    private static async Task InsertEntitySummaryAsync(
-        NpgsqlConnection connection,
-        string cohortSchema,
-        Guid runId,
-        RetainedEntityMetadata entity,
-        long affected,
-        long held,
-        long nullAnchor,
-        CancellationToken cancellationToken
-    )
-    {
-        var summariesTable = QualifyTable(
-            cohortSchema,
-            CohortTableSchema.RetentionRunEntitySummariesTable
-        );
+            long affected = 0;
+            long held = 0;
+            var skipped = windowCount - lockedCtids.Length;
 
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            INSERT INTO {summariesTable}
-                (run_id, entity_id, category, strategy, affected, held, blocked, deferred, null_anchor)
-            VALUES
-                (@runId, @entityId, @category, 'purge', @affected, @held, 0, 0, @nullAnchor);
-            """,
-            connection
-        );
-        cmd.Parameters.AddWithValue("runId", runId);
-        cmd.Parameters.AddWithValue("entityId", entity.EntityId);
-        cmd.Parameters.AddWithValue("category", entity.Category);
-        cmd.Parameters.AddWithValue("affected", affected);
-        cmd.Parameters.AddWithValue("held", held);
-        cmd.Parameters.AddWithValue("nullAnchor", nullAnchor);
-
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static ParameterSpec CreateCutoffParameter(PurgeEntityWorkItem item)
-    {
-        var column = item.Entity.AnchorColumn;
-        var underlyingClrType = Nullable.GetUnderlyingType(column.ClrType) ?? column.ClrType;
-        var isTimestampWithoutTimeZone = IsTimestampWithoutTimeZone(column.StoreType);
-
-        object modelValue;
-        if (underlyingClrType == typeof(DateOnly))
-        {
-            modelValue = item.EffectiveCutoffDate;
-        }
-        else if (underlyingClrType == typeof(DateTime))
-        {
-            modelValue = isTimestampWithoutTimeZone
-                ? DateTime.SpecifyKind(
-                    item.EffectiveCutoffUtc.UtcDateTime,
-                    DateTimeKind.Unspecified
-                )
-                : item.EffectiveCutoffUtc.UtcDateTime;
-        }
-        else
-        {
-            modelValue = item.EffectiveCutoffUtc;
-        }
-
-        var providerValue = ConvertColumnValue(column, modelValue);
-
-        if (providerValue is DateOnly dateOnly)
-        {
-            return new ParameterSpec(dateOnly, NpgsqlDbType.Date);
-        }
-
-        if (providerValue is DateTime dateTime)
-        {
-            if (isTimestampWithoutTimeZone)
+            if (lockedCtids.Length > 0)
             {
-                return new ParameterSpec(
-                    DateTime.SpecifyKind(dateTime, DateTimeKind.Unspecified),
-                    NpgsqlDbType.Timestamp
+                // Statement 2 runs in its own statement after Statement 1's FOR UPDATE locks are
+                // held so READ COMMITTED takes a fresh snapshot and sees any PlaceHold committed
+                // before the row lock was acquired.
+                await using var deleteCmd = new NpgsqlCommand(
+                    statement2Sql,
+                    unitOfWork.Connection,
+                    unitOfWork.Transaction
                 );
+                deleteCmd.Parameters.Add(
+                    new NpgsqlParameter("lockedCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                    {
+                        Value = lockedCtids,
+                    }
+                );
+                deleteCmd.Parameters.Add(
+                    new NpgsqlParameter("lockedKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                    {
+                        Value = lockedKeys,
+                    }
+                );
+                deleteCmd.Parameters.Add(
+                    new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entity.EntityId }
+                );
+                deleteCmd.Parameters.Add(
+                    new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
+                );
+                deleteCmd.Parameters.Add(
+                    new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                );
+
+                await using var reader = await deleteCmd
+                    .ExecuteReaderAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    affected = reader.GetInt64(0);
+                    held = reader.GetInt64(1);
+                }
             }
 
-            return new ParameterSpec(
-                DateTime.SpecifyKind(dateTime, DateTimeKind.Utc),
-                NpgsqlDbType.TimestampTz
+            await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+            return new BatchOutcome(
+                Affected: affected,
+                Held: held,
+                Skipped: skipped,
+                Deferred: 0,
+                LastPkValues: nextPk,
+                BreakLoop: windowCount < options.BatchSize
             );
         }
-
-        if (providerValue is DateTimeOffset dto)
+        catch (PostgresException ex) when (IsDeferrableLockOrSerializationError(ex))
         {
-            if (isTimestampWithoutTimeZone)
+            await RollbackAndVerifyCallerTransactionAsync(unitOfWork, ex).ConfigureAwait(false);
+
+            if (!statement1Succeeded)
             {
-                return new ParameterSpec(
-                    DateTime.SpecifyKind(dto.UtcDateTime, DateTimeKind.Unspecified),
-                    NpgsqlDbType.Timestamp
+                return new BatchOutcome(
+                    Affected: 0,
+                    Held: 0,
+                    Skipped: 0,
+                    Deferred: 1,
+                    LastPkValues: null,
+                    BreakLoop: true
                 );
             }
 
-            return new ParameterSpec(dto.ToUniversalTime(), NpgsqlDbType.TimestampTz);
+            return new BatchOutcome(
+                Affected: 0,
+                Held: 0,
+                Skipped: windowCount - lockedCtids.Length,
+                Deferred: lockedCtids.Length,
+                LastPkValues: nextPk,
+                BreakLoop: windowCount < options.BatchSize
+            );
+        }
+    }
+
+    private static async Task RollbackAndVerifyCallerTransactionAsync(
+        PostgresUnitOfWork unitOfWork,
+        PostgresException originalException
+    )
+    {
+        try
+        {
+            await unitOfWork.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (PostgresException rollbackEx)
+            when (string.Equals(
+                    rollbackEx.SqlState,
+                    PostgresErrorCodes.InFailedSqlTransaction,
+                    StringComparison.Ordinal
+                )
+            )
+        {
+            ExceptionDispatchInfo.Capture(originalException).Throw();
         }
 
-        return new ParameterSpec(providerValue, null);
-    }
-
-    private static ParameterSpec CreateTenantParameter(ColumnMetadata tenantColumn, Guid tenantId)
-    {
-        var providerValue = ConvertColumnValue(tenantColumn, tenantId);
-        return new ParameterSpec(providerValue, providerValue is Guid ? NpgsqlDbType.Uuid : null);
-    }
-
-    private static bool IsTimestampWithoutTimeZone(string storeType)
-    {
-        if (string.IsNullOrWhiteSpace(storeType))
+        if (!unitOfWork.HasCallerTransaction)
         {
-            return false;
+            return;
         }
 
         if (
-            storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase)
-            || storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
+            string.Equals(
+                originalException.SqlState,
+                PostgresErrorCodes.SerializationFailure,
+                StringComparison.Ordinal
+            )
         )
         {
-            return false;
+            // A caller-owned SERIALIZABLE or REPEATABLE READ transaction cannot safely continue
+            // past 40001; propagate the original PostgresException rather than deferring or
+            // letting a subsequent command fail with 25P02.
+            ExceptionDispatchInfo.Capture(originalException).Throw();
         }
 
-        return storeType.Contains("timestamp", StringComparison.OrdinalIgnoreCase);
+        // PostgresUnitOfWork.RollbackAsync tolerates 25P02 during savepoint rollback. Probe the
+        // outer caller transaction so an aborted caller transaction propagates the original
+        // PostgresException instead of failing with 25P02 on the next call.
+        try
+        {
+            await using var probe = new NpgsqlCommand(
+                "SELECT 1;",
+                unitOfWork.Connection,
+                unitOfWork.Transaction
+            );
+            await probe.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (PostgresException probeEx)
+            when (string.Equals(
+                    probeEx.SqlState,
+                    PostgresErrorCodes.InFailedSqlTransaction,
+                    StringComparison.Ordinal
+                )
+            )
+        {
+            ExceptionDispatchInfo.Capture(originalException).Throw();
+        }
     }
 
-    private static object ConvertColumnValue(ColumnMetadata column, object value)
-    {
-        if (column.ValueConverter is not { } converter)
-        {
-            return value;
-        }
-
-        if (converter.ModelClrType.IsInstanceOfType(value))
-        {
-            return converter.ConvertToProvider(value) ?? value;
-        }
-
-        if (converter.ProviderClrType.IsInstanceOfType(value))
-        {
-            return value;
-        }
-
-        return converter.ConvertToProvider(value) ?? value;
-    }
+    private static bool IsDeferrableLockOrSerializationError(PostgresException ex) =>
+        string.Equals(ex.SqlState, PostgresErrorCodes.LockNotAvailable, StringComparison.Ordinal)
+        || string.Equals(ex.SqlState, PostgresErrorCodes.DeadlockDetected, StringComparison.Ordinal)
+        || string.Equals(
+            ex.SqlState,
+            PostgresErrorCodes.SerializationFailure,
+            StringComparison.Ordinal
+        );
 
     private static string QualifyTable(string schema, string table) =>
         $"{CohortHoldGuardSql.QuoteIdentifier(schema)}.{CohortHoldGuardSql.QuoteIdentifier(table)}";
 
-    private sealed record ParameterSpec(object Value, NpgsqlDbType? DbType)
-    {
-        public NpgsqlParameter ToParameter(string name) =>
-            DbType is { } dbType
-                ? new NpgsqlParameter(name, dbType) { Value = Value }
-                : new NpgsqlParameter(name, Value);
-    }
+    private sealed record NonDueCountsOutcome(
+        bool Deferred,
+        long NullAnchorCount,
+        long RetainedCount
+    );
 
     private sealed record BatchOutcome(
-        long BatchCount,
         long Affected,
         long Held,
-        object[]? LastPkValues
-    );
+        long Skipped,
+        long Deferred,
+        object[]? LastPkValues,
+        bool BreakLoop
+    )
+    {
+        public static readonly BatchOutcome Empty = new(0, 0, 0, 0, null, BreakLoop: true);
+    }
 }

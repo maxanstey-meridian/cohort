@@ -2,13 +2,14 @@ using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Application.Ports;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
-using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
+using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLease;
 
 namespace Cohort.Modules.Holds.Infrastructure;
 
@@ -84,10 +85,9 @@ internal sealed class PostgresHoldStore(
                     await using var lease = await CohortConnectionLease
                         .AcquireAsync(dbContext, cancellationToken)
                         .ConfigureAwait(false);
-
-                    var existingTransaction =
-                        dbContext.Database.CurrentTransaction?.GetDbTransaction()
-                        as NpgsqlTransaction;
+                    await using var unitOfWork = await PostgresUnitOfWork
+                        .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
+                        .ConfigureAwait(false);
 
                     var qualifiedHoldsTable = holdSqlContract.QualifiedHoldsTable(cohortSchema);
                     await using var cmd = new NpgsqlCommand(
@@ -97,13 +97,14 @@ internal sealed class PostgresHoldStore(
                         WHERE hold_id = @holdId
                           AND removed_at IS NULL;
                         """,
-                        lease.Connection,
-                        existingTransaction
+                        unitOfWork.Connection,
+                        unitOfWork.Transaction
                     );
                     cmd.Parameters.AddWithValue("now", removedAt.ToUniversalTime());
                     cmd.Parameters.AddWithValue("holdId", holdId);
 
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
                 },
                 cancellationToken
             )
@@ -123,148 +124,92 @@ internal sealed class PostgresHoldStore(
         await using var lease = await CohortConnectionLease
             .AcquireAsync(dbContext, cancellationToken)
             .ConfigureAwait(false);
+        await using var unitOfWork = await PostgresUnitOfWork
+            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
+            .ConfigureAwait(false);
 
-        var connection = lease.Connection;
-        var existingTransaction =
-            dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
+        await EnsureTableIsNotPartitionedAsync(
+                unitOfWork.Connection,
+                unitOfWork.Transaction,
+                entity,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
-        NpgsqlTransaction? ownedTransaction = null;
-        string? savepointName = null;
-        var transaction = existingTransaction;
+        var recordKey = await LockRowAndComputeRecordKeyAsync(
+                unitOfWork.Connection,
+                unitOfWork.Transaction,
+                cohortSchema,
+                entity,
+                request.Row,
+                isTenanted,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
-        if (transaction is null)
+        if (recordKey is null)
         {
-            ownedTransaction = await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
-            transaction = ownedTransaction;
+            await unitOfWork.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            return PlaceHoldOutcome.RowNotFound;
         }
-        else
+
+        var inserted = await InsertHoldAsync(
+                unitOfWork.Connection,
+                unitOfWork.Transaction,
+                cohortSchema,
+                request,
+                recordKey,
+                createdAt,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        if (inserted == 0)
         {
-            savepointName =
-                $"cohort_hold_{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)}";
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"SAVEPOINT {savepointName};",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
+            await unitOfWork.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            return PlaceHoldOutcome.HoldIdInUse;
         }
 
-        var unitCompleted = false;
-        try
+        await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return PlaceHoldOutcome.Placed;
+    }
+
+    private static async Task EnsureTableIsNotPartitionedAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        RetainedEntityMetadata entity,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var cmd = new NpgsqlCommand(
+            """
+            SELECT c.relkind::text
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = @schema
+              AND c.relname = @table;
+            """,
+            connection,
+            transaction
+        );
+        cmd.Parameters.Add(
+            new NpgsqlParameter("schema", NpgsqlDbType.Text) { Value = entity.Schema! }
+        );
+        cmd.Parameters.Add(
+            new NpgsqlParameter("table", NpgsqlDbType.Text) { Value = entity.TableName! }
+        );
+
+        var relkind =
+            await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        if (string.Equals(relkind, "p", StringComparison.Ordinal))
         {
-            string? previousLockTimeout = null;
-            if (savepointName is not null)
-            {
-                previousLockTimeout = await ReadLockTimeoutAsync(
-                        connection,
-                        transaction,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-
-            var lockTimeoutMs = (long)options.LockTimeout.TotalMilliseconds;
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"SET LOCAL lock_timeout = '{lockTimeoutMs.ToString(CultureInfo.InvariantCulture)}ms';",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            var recordKey = await LockRowAndComputeRecordKeyAsync(
-                    connection,
-                    transaction,
-                    cohortSchema,
-                    entity,
-                    request.Row,
-                    isTenanted,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            if (recordKey is null)
-            {
-                await RollbackUnitAsync(
-                        connection,
-                        transaction,
-                        ownedTransaction,
-                        savepointName,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                unitCompleted = true;
-                return PlaceHoldOutcome.RowNotFound;
-            }
-
-            var inserted = await InsertHoldAsync(
-                    connection,
-                    transaction,
-                    cohortSchema,
-                    request,
-                    recordKey,
-                    createdAt,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            if (inserted == 0)
-            {
-                await RollbackUnitAsync(
-                        connection,
-                        transaction,
-                        ownedTransaction,
-                        savepointName,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                unitCompleted = true;
-                return PlaceHoldOutcome.HoldIdInUse;
-            }
-
-            await CommitUnitAsync(
-                    connection,
-                    transaction,
-                    ownedTransaction,
-                    savepointName,
-                    previousLockTimeout,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-            unitCompleted = true;
-            return PlaceHoldOutcome.Placed;
-        }
-        catch
-        {
-            if (!unitCompleted)
-            {
-                await RollbackUnitAsync(
-                        connection,
-                        transaction,
-                        ownedTransaction,
-                        savepointName,
-                        CancellationToken.None
-                    )
-                    .ConfigureAwait(false);
-            }
-
-            throw;
-        }
-        finally
-        {
-            if (ownedTransaction is not null)
-            {
-                await ownedTransaction.DisposeAsync().ConfigureAwait(false);
-            }
+            throw new NotImplementedException("Not implemented: slice 'sweep-purge'");
         }
     }
 
     private static async Task<string?> LockRowAndComputeRecordKeyAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
+        NpgsqlTransaction? transaction,
         string cohortSchema,
         RetainedEntityMetadata entity,
         RetainedRow row,
@@ -272,11 +217,10 @@ internal sealed class PostgresHoldStore(
         CancellationToken cancellationToken
     )
     {
-        var quotedCohortSchema = CohortHoldGuardSql.QuoteIdentifier(cohortSchema);
         var quotedTableSchema = CohortHoldGuardSql.QuoteIdentifier(entity.Schema!);
         var quotedTable = CohortHoldGuardSql.QuoteIdentifier(entity.TableName!);
 
-        var keyValueExprs = new string[entity.PrimaryKeyColumns.Count];
+        var quotedPkColumns = new string[entity.PrimaryKeyColumns.Count];
         var predicates = new List<string>(entity.PrimaryKeyColumns.Count + (isTenanted ? 1 : 0));
 
         for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
@@ -284,8 +228,7 @@ internal sealed class PostgresHoldStore(
             var quotedColumn = CohortHoldGuardSql.QuoteIdentifier(
                 entity.PrimaryKeyColumns[i].ColumnName
             );
-            keyValueExprs[i] =
-                $"{quotedCohortSchema}.{CohortHoldGuardSql.KeyValueFunctionName}({quotedColumn})";
+            quotedPkColumns[i] = quotedColumn;
             predicates.Add($"{quotedColumn} = @pk{i.ToString(CultureInfo.InvariantCulture)}");
         }
 
@@ -297,8 +240,7 @@ internal sealed class PostgresHoldStore(
             predicates.Add($"{quotedTenantColumn} = @tenantId");
         }
 
-        var keyTextExpr =
-            $"{quotedCohortSchema}.{CohortHoldGuardSql.KeyTextFunctionName}({string.Join(", ", keyValueExprs)})";
+        var keyTextExpr = CohortHoldGuardSql.BuildKeyTextExpression(cohortSchema, quotedPkColumns);
         var whereClause = string.Join(" AND ", predicates);
 
         await using var cmd = new NpgsqlCommand(
@@ -314,17 +256,23 @@ internal sealed class PostgresHoldStore(
 
         for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
         {
-            var convertedValue = ConvertColumnValue(entity.PrimaryKeyColumns[i], row.KeyValues[i]);
-            cmd.Parameters.AddWithValue(
-                $"pk{i.ToString(CultureInfo.InvariantCulture)}",
-                convertedValue
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTypedParameter(
+                    entity.PrimaryKeyColumns[i],
+                    $"pk{i.ToString(CultureInfo.InvariantCulture)}",
+                    row.KeyValues[i]
+                )
             );
         }
 
         if (isTenanted)
         {
-            var convertedTenant = ConvertColumnValue(entity.TenantColumn!, row.TenantId!.Value);
-            cmd.Parameters.AddWithValue("tenantId", convertedTenant);
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTenantParameter(
+                    entity.TenantColumn!,
+                    row.TenantId!.Value
+                )
+            );
         }
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
@@ -339,7 +287,7 @@ internal sealed class PostgresHoldStore(
 
     private async Task<int> InsertHoldAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
+        NpgsqlTransaction? transaction,
         string cohortSchema,
         PlaceHoldRequest request,
         string recordKey,
@@ -380,115 +328,5 @@ internal sealed class PostgresHoldStore(
         );
 
         return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static object ConvertColumnValue(ColumnMetadata column, object value)
-    {
-        if (column.ValueConverter is not { } converter)
-        {
-            return value;
-        }
-
-        if (converter.ModelClrType.IsInstanceOfType(value))
-        {
-            return converter.ConvertToProvider(value) ?? value;
-        }
-
-        if (converter.ProviderClrType.IsInstanceOfType(value))
-        {
-            return value;
-        }
-
-        return converter.ConvertToProvider(value) ?? value;
-    }
-
-    private static async Task<string> ReadLockTimeoutAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var cmd = new NpgsqlCommand(
-            "SELECT current_setting('lock_timeout');",
-            connection,
-            transaction
-        );
-        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result as string ?? "0";
-    }
-
-    private static async Task CommitUnitAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        NpgsqlTransaction? ownedTransaction,
-        string? savepointName,
-        string? previousLockTimeout,
-        CancellationToken cancellationToken
-    )
-    {
-        if (ownedTransaction is not null)
-        {
-            await ownedTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        if (savepointName is not null)
-        {
-            if (previousLockTimeout is not null)
-            {
-                await using var restoreCmd = new NpgsqlCommand(
-                    "SELECT set_config('lock_timeout', @previousLockTimeout, true);",
-                    connection,
-                    transaction
-                );
-                restoreCmd.Parameters.AddWithValue("previousLockTimeout", previousLockTimeout);
-                await restoreCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"RELEASE SAVEPOINT {savepointName};",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-    }
-
-    private static async Task RollbackUnitAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        NpgsqlTransaction? ownedTransaction,
-        string? savepointName,
-        CancellationToken cancellationToken
-    )
-    {
-        if (ownedTransaction is not null)
-        {
-            await ownedTransaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        if (savepointName is not null)
-        {
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"ROLLBACK TO SAVEPOINT {savepointName}; RELEASE SAVEPOINT {savepointName};",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-    }
-
-    private static async Task ExecuteNonQueryAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        string sql,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var cmd = new NpgsqlCommand(sql, connection, transaction);
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 }

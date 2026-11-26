@@ -2,7 +2,7 @@ using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 
-namespace Cohort.Modules.Registry.Contracts;
+namespace Cohort.Infrastructure.Postgres;
 
 internal sealed class CohortConnectionLease : IAsyncDisposable
 {

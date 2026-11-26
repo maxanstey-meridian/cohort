@@ -11,6 +11,7 @@ using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -257,22 +258,18 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Begin_Read_Committed() =>
         await ProveSweepEnlistsInCallerEfTransactionAsync(DataIsolationLevel.ReadCommitted);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Begin_Repeatable_Read() =>
         await ProveSweepEnlistsInCallerEfTransactionAsync(DataIsolationLevel.RepeatableRead);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Begin_Serializable() =>
         await ProveSweepEnlistsInCallerEfTransactionAsync(DataIsolationLevel.Serializable);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Raw_Connection() =>
         await ProveCallerTransactionAsync(
             async (db, shouldCommit, runAndAssertAsync) =>
@@ -313,7 +310,6 @@ public sealed class RuntimeOracleTests(
         );
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Transaction_Scope() =>
         await ProveCallerTransactionAsync(
             async (db, shouldCommit, runAndAssertAsync) =>
@@ -347,7 +343,6 @@ public sealed class RuntimeOracleTests(
         );
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Caller_Tx_Use_Transaction() =>
         await ProveCallerTransactionAsync(
             async (db, shouldCommit, runAndAssertAsync) =>
@@ -383,22 +378,18 @@ public sealed class RuntimeOracleTests(
         );
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Lock_For_No_Key_Update() =>
         await ProveLockContentionAsync(RowLockMode.ForNoKeyUpdate);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Lock_For_Share() =>
         await ProveLockContentionAsync(RowLockMode.ForShare);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Lock_For_Update() =>
         await ProveLockContentionAsync(RowLockMode.ForUpdate);
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Owned_Tx()
     {
         await using var db = await CreateRuntimeDatabaseAsync(extraSql: OwnedTxFailureTriggerSql);
@@ -511,6 +502,7 @@ public sealed class RuntimeOracleTests(
             )
             {
                 await adminConnection.OpenAsync();
+                await InstallRuntimeHoldGuardsAsync(adminConnection);
                 await SeedTenantRowsAsync(
                     adminConnection,
                     (firstSubjectRowId, Guid.NewGuid(), subjectId, "pgbouncer-one"),
@@ -573,14 +565,13 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Rls_System_Role()
     {
         const string rlsSql = """
             ALTER TABLE public.runtime_tenantless_records ENABLE ROW LEVEL SECURITY;
             CREATE POLICY runtime_system_role_only ON public.runtime_tenantless_records
                 USING (current_user = 'cohort_app_system');
-            GRANT DELETE ON public.runtime_tenantless_records TO cohort_app_system;
+            GRANT UPDATE, DELETE ON public.runtime_tenantless_records TO cohort_app_system;
             """;
         await using var db = await CreateRuntimeDatabaseAsync(extraSql: rlsSql);
 
@@ -633,7 +624,6 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Rls_Tenant_Role()
     {
         const string rlsSql = """
@@ -696,7 +686,6 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Savepoint()
     {
         await using var db = await CreateRuntimeDatabaseAsync();
@@ -753,7 +742,6 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Execution_Scope()
     {
         await using var db = await CreateRuntimeDatabaseAsync();
@@ -816,7 +804,6 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Lock_Contention()
     {
         await using var db = await CreateRuntimeDatabaseAsync();
@@ -936,6 +923,7 @@ public sealed class RuntimeOracleTests(
         var templateName = await postgres.CreateTemplateDatabaseAsync(async connection =>
         {
             await ExecuteConnectionSqlAsync(connection, RuntimeSchemaSql);
+            await InstallRuntimeHoldGuardsAsync(connection);
             if (!string.IsNullOrWhiteSpace(extraSql))
             {
                 await ExecuteConnectionSqlAsync(connection, extraSql);
@@ -943,6 +931,29 @@ public sealed class RuntimeOracleTests(
         });
 
         return await postgres.CreateDatabaseAsync(templateName);
+    }
+
+    private static Task InstallRuntimeHoldGuardsAsync(NpgsqlConnection connection)
+    {
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
+        migrationBuilder
+            .CreateCohortHoldGuard("public")
+            .GuardHeldRows(
+                "runtime_records",
+                Guid.Parse("5d3a9e6c-2f14-4b8a-9d07-6e1c2b3a4d01"),
+                schema: "public",
+                cohortSchema: "public"
+            )
+            .GuardHeldRows(
+                "runtime_tenantless_records",
+                Guid.Parse("5d3a9e6c-2f14-4b8a-9d07-6e1c2b3a4d02"),
+                schema: "public",
+                cohortSchema: "public"
+            );
+        return CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            connection,
+            migrationBuilder.Operations
+        );
     }
 
     private async Task ProveSweepEnlistsInCallerEfTransactionAsync(
@@ -1178,6 +1189,10 @@ public sealed class RuntimeOracleTests(
 
     private static async Task<bool> RowExistsAsync(string adminConnectionString, Guid id)
     {
+        using var suppressAmbient = new TransactionScope(
+            TransactionScopeOption.Suppress,
+            TransactionScopeAsyncFlowOption.Enabled
+        );
         await using var connection = new NpgsqlConnection(adminConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(

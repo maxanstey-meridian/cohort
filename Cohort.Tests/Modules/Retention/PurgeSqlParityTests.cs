@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
@@ -15,7 +16,10 @@ using Xunit;
 namespace Cohort.Tests.Modules.Retention;
 
 [Collection(PostgresCollection.Name)]
-public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
+public sealed class PurgeSqlParityTests(
+    PostgresContainerFixture fixture,
+    PgbouncerContainerFixture pgbouncer
+) : IClassFixture<PgbouncerContainerFixture>
 {
     private static readonly Guid _timestampEntityId = Guid.Parse(
         "d5000000-0000-0000-0000-000000000001"
@@ -545,6 +549,610 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task Future_asOf_with_hold_expiring_between_clock_timestamp_and_asOf_counts_held_without_CH001()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var futureAsOf = now.AddDays(30);
+        var holdExpiresAt = now.AddDays(5);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", null),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(futureAsOf)
+        );
+
+        host.Context.Set<TimestampParityRow>()
+            .Add(new TimestampParityRow { Id = 1, Anchor = now.AddDays(-60) });
+        await host.Context.SaveChangesAsync();
+
+        var placeOutcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_timestampEntityId, null, 1),
+                "expires between clock_timestamp() and future asOf",
+                holdExpiresAt
+            )
+        );
+        placeOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(futureAsOf));
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
+            .Subject;
+        count.HeldCount.Should().Be(1);
+        count.Affected.Should().Be(0);
+        count.SkippedCount.Should().Be(0);
+        count.DeferredCount.Should().Be(0);
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_timestamp_rows"
+            )
+        )
+            .Should()
+            .Equal(1);
+    }
+
+    [Fact]
+    public async Task Concurrent_PlaceHold_and_Purge_under_read_committed_never_raises_CH001_and_preserves_durable_invariant()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-30);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", null),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant().BatchSize(1),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        // Prime readiness before racing PlaceHold and Purge across separate scopes.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        for (var round = 1; round <= 12; round++)
+        {
+            var rowId = round;
+            await ExecuteSqlAsync(
+                host.Database.AdminConnectionString,
+                $"""
+                DELETE FROM public.retention_holds;
+                DELETE FROM public.parity_timestamp_rows;
+                INSERT INTO public.parity_timestamp_rows ("Id", "Anchor")
+                VALUES ({rowId.ToString(CultureInfo.InvariantCulture)}, '2025-05-31T00:00:00Z');
+                """
+            );
+
+            using var barrier = new Barrier(2);
+
+            var purgeTask = Task.Run(async () =>
+            {
+                await using var sweepScope = host.Provider.CreateAsyncScope();
+                var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+                barrier.SignalAndWait();
+                return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+            });
+
+            var placeTask = Task.Run(async () =>
+            {
+                await using var holdScope = host.Provider.CreateAsyncScope();
+                var holds = holdScope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+                barrier.SignalAndWait();
+                return await holds.PlaceAsync(
+                    new PlaceHoldRequest(
+                        Guid.NewGuid(),
+                        RetainedRow.ForKey(_timestampEntityId, null, rowId),
+                        $"concurrent race round {rowId}"
+                    )
+                );
+            });
+
+            var sweepResult = await purgeTask;
+            var placeOutcome = await placeTask;
+
+            var count = sweepResult
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
+                .Subject;
+            var remainingIds = await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_timestamp_rows"
+            );
+
+            if (placeOutcome == PlaceHoldOutcome.Placed)
+            {
+                remainingIds.Should().Equal(rowId);
+                count.Affected.Should().Be(0);
+                (count.HeldCount + count.SkippedCount).Should().Be(1);
+            }
+            else
+            {
+                placeOutcome.Should().Be(PlaceHoldOutcome.RowNotFound);
+                remainingIds.Should().BeEmpty();
+                count.Affected.Should().Be(1);
+                count.HeldCount.Should().Be(0);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Lock_contention_with_composite_pk_and_small_batches_accounts_skipped_rows_and_advances_keyset_pagination()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var dueAnchor = asOf.AddDays(-30);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<CompositeParityDbContext>(
+            new StaticRuleProvider(("parity-composite", rule)),
+            options => options.SingleTenant().BatchSize(2),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<CompositeParityRow>()
+            .AddRange([
+                new CompositeParityRow
+                {
+                    PartA = 1,
+                    PartB = "a",
+                    Anchor = dueAnchor,
+                },
+                new CompositeParityRow
+                {
+                    PartA = 1,
+                    PartB = "b",
+                    Anchor = dueAnchor,
+                },
+                new CompositeParityRow
+                {
+                    PartA = 2,
+                    PartB = "a",
+                    Anchor = dueAnchor,
+                },
+                new CompositeParityRow
+                {
+                    PartA = 2,
+                    PartB = "b",
+                    Anchor = dueAnchor,
+                },
+                new CompositeParityRow
+                {
+                    PartA = 3,
+                    PartB = "a",
+                    Anchor = dueAnchor,
+                },
+                new CompositeParityRow
+                {
+                    PartA = 3,
+                    PartB = "b",
+                    Anchor = dueAnchor,
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before holding row locks on a separate connection.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using (var lockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await lockerConn.OpenAsync();
+            await using var lockerTx = await lockerConn.BeginTransactionAsync();
+
+            // Lock one row in batch 1 and the entire batch 2 to prove all-locked windows still
+            // advance composite-PK keyset pagination to batch 3 without spinning or dropping rows.
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    """
+                    SELECT "PartA", "PartB"
+                    FROM public.parity_composite_rows
+                    WHERE ("PartA" = 1 AND "PartB" = 'b')
+                       OR ("PartA" = 2 AND "PartB" IN ('a', 'b'))
+                    FOR UPDATE;
+                    """,
+                    lockerConn,
+                    lockerTx
+                )
+            )
+            {
+                await using var reader = await lockCmd.ExecuteReaderAsync();
+                var lockedCount = 0;
+                while (await reader.ReadAsync())
+                {
+                    lockedCount++;
+                }
+
+                lockedCount.Should().Be(3);
+            }
+
+            var firstSweep = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+            var firstCount = firstSweep
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(CompositeParityRow))
+                .Subject;
+            firstCount.Affected.Should().Be(3);
+            firstCount.SkippedCount.Should().Be(3);
+            firstCount.DeferredCount.Should().Be(0);
+
+            var remainingAfterFirst = await ReadRemainingCompositeKeysAsync(
+                host.Database.AdminConnectionString
+            );
+            remainingAfterFirst.Should().Equal((1, "b"), (2, "a"), (2, "b"));
+
+            await lockerTx.RollbackAsync();
+        }
+
+        // After lock release, a follow-up sweep retires the 3 previously skipped rows.
+        var secondSweep = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        var secondCount = secondSweep
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(CompositeParityRow))
+            .Subject;
+        secondCount.Affected.Should().Be(3);
+        secondCount.SkippedCount.Should().Be(0);
+        secondCount.DeferredCount.Should().Be(0);
+
+        (await ReadRemainingCompositeKeysAsync(host.Database.AdminConnectionString))
+            .Should()
+            .BeEmpty();
+    }
+
+    [Fact]
+    public async Task Lock_timeout_55P03_defers_blocked_entity_and_retires_unrelated_entities()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", rule),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TimestampParityRow>()
+            .Add(new TimestampParityRow { Id = 1, Anchor = asOf.AddDays(-30) });
+        host.Context.Set<DateOnlyParityRow>()
+            .Add(new DateOnlyParityRow { Id = 10, Anchor = new DateOnly(2025, 5, 1) });
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before holding an ACCESS EXCLUSIVE lock on parity_timestamp_rows.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await blockerConn.OpenAsync();
+            await using var blockerTx = await blockerConn.BeginTransactionAsync();
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    "LOCK TABLE public.parity_timestamp_rows IN ACCESS EXCLUSIVE MODE;",
+                    blockerConn,
+                    blockerTx
+                )
+            )
+            {
+                await lockCmd.ExecuteNonQueryAsync();
+            }
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+            var blockedCount = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
+                .Subject;
+            blockedCount.DeferredCount.Should().Be(1);
+            blockedCount.Affected.Should().Be(0);
+
+            var unrelatedCount = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(DateOnlyParityRow))
+                .Subject;
+            unrelatedCount.Affected.Should().Be(1);
+            unrelatedCount.DeferredCount.Should().Be(0);
+
+            await blockerTx.RollbackAsync();
+        }
+
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_timestamp_rows"
+            )
+        )
+            .Should()
+            .Equal(1);
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_dateonly_rows"
+            )
+        )
+            .Should()
+            .BeEmpty();
+    }
+
+    [Fact]
+    public async Task Caller_serializable_40001_propagates_original_PostgresException_instead_of_25P02()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", null),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TimestampParityRow>()
+            .Add(new TimestampParityRow { Id = 1, Anchor = asOf.AddDays(-30) });
+        await host.Context.SaveChangesAsync();
+
+        // Prime readiness before entering the caller SERIALIZABLE transaction.
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
+
+        await using var callerTx = await host.Context.Database.BeginTransactionAsync(
+            IsolationLevel.Serializable
+        );
+
+        // Establish the SERIALIZABLE snapshot before a concurrent writer modifies the due row.
+        var initialCount = await host.Context.Set<TimestampParityRow>().CountAsync();
+        initialCount.Should().Be(1);
+
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            UPDATE public.parity_timestamp_rows
+            SET "Anchor" = "Anchor" - interval '1 second'
+            WHERE "Id" = 1;
+            """
+        );
+
+        var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        var thrown = await act.Should().ThrowAsync<PostgresException>();
+        thrown.Which.SqlState.Should().Be(PostgresErrorCodes.SerializationFailure);
+        thrown.Which.SqlState.Should().NotBe(PostgresErrorCodes.InFailedSqlTransaction);
+
+        await callerTx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task RuleProvider_ResolveAsync_executes_inside_IRetentionExecutionScope_RunAsync()
+    {
+        var tenantA = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+        var scope = new RecordingExecutionScope();
+        var ruleProvider = new ScopeTrackingRuleProvider(
+            scope,
+            ("mt-tenanted", rule),
+            ("mt-tenantless", rule)
+        );
+
+        await using var host = await CreateHostAsync<MultiTenantParityDbContext>(
+            ruleProvider,
+            options => options.MultiTenant("TenantId"),
+            executionScope: scope
+        );
+
+        await host.Sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(tenantA), asOf)
+        );
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        ruleProvider
+            .ObservedResolutions.Should()
+            .Equal(
+                (
+                    "mt-tenanted",
+                    true,
+                    (RetentionExecutionContext?)new RetentionExecutionContext.Tenant(tenantA)
+                ),
+                (
+                    "mt-tenantless",
+                    true,
+                    (RetentionExecutionContext?)
+                        new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass)
+                )
+            );
+    }
+
+    [Fact]
+    public async Task Unhandled_trigger_error_mid_sweep_rolls_back_batch_and_marks_run_failed()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<ParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-ts", rule),
+                ("parity-date", null),
+                ("parity-uns", null)
+            ),
+            options => options.SingleTenant(),
+            clock: new FixedTimeProvider(asOf)
+        );
+
+        host.Context.Set<TimestampParityRow>()
+            .Add(new TimestampParityRow { Id = 1, Anchor = asOf.AddDays(-30) });
+        await host.Context.SaveChangesAsync();
+
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            CREATE OR REPLACE FUNCTION public.parity_fail_delete()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                RAISE EXCEPTION 'simulated mid-sweep trigger failure' USING ERRCODE = 'P0001';
+            END;
+            $$;
+
+            CREATE TRIGGER parity_fail_delete_trg
+                BEFORE DELETE ON public.parity_timestamp_rows
+                FOR EACH ROW
+                EXECUTE FUNCTION public.parity_fail_delete();
+            """
+        );
+
+        var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        var thrown = await act.Should().ThrowAsync<PostgresException>();
+        thrown.Which.SqlState.Should().Be("P0001");
+
+        // The batch rolled back so the row remains intact.
+        (
+            await ReadRemainingIdsAsync(
+                host.Database.AdminConnectionString,
+                "public",
+                "parity_timestamp_rows"
+            )
+        )
+            .Should()
+            .Equal(1);
+
+        // The retention_runs row was marked failed with a non-null completed_at.
+        await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT status, completed_at FROM public.retention_runs;",
+            conn
+        );
+        await using var reader = await cmd.ExecuteReaderAsync();
+        (await reader.ReadAsync()).Should().BeTrue();
+        reader.GetString(0).Should().Be("failed");
+        reader.IsDBNull(1).Should().BeFalse();
+        (await reader.ReadAsync()).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Pgbouncer_transaction_pooling_retires_multiple_rows_with_BatchSize_1()
+    {
+        var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+        var dbName = await pgbouncer.CreateDatabaseAsync();
+
+        try
+        {
+            var adminConnStr = pgbouncer.BuildAdminConnectionString(dbName);
+            var pgbouncerConnStr = pgbouncer.BuildPgBouncerConnectionString(dbName);
+
+            // Create schema on direct admin connection.
+            await using (
+                var setupContext = new ParityDbContext(
+                    new DbContextOptionsBuilder<ParityDbContext>().UseNpgsql(adminConnStr).Options
+                )
+            )
+            {
+                await setupContext.Database.EnsureCreatedAsync();
+                setupContext
+                    .Set<TimestampParityRow>()
+                    .AddRange([
+                        new TimestampParityRow { Id = 1, Anchor = asOf.AddDays(-40) },
+                        new TimestampParityRow { Id = 2, Anchor = asOf.AddDays(-35) },
+                        new TimestampParityRow { Id = 3, Anchor = asOf.AddDays(-30) },
+                        new TimestampParityRow { Id = 4, Anchor = asOf.AddDays(-25) },
+                        new TimestampParityRow { Id = 5, Anchor = asOf.AddDays(-20) },
+                        new TimestampParityRow { Id = 6, Anchor = asOf.AddDays(-15) }, // held
+                        new TimestampParityRow { Id = 7, Anchor = asOf.AddDays(-2) }, // retained
+                    ]);
+                await setupContext.SaveChangesAsync();
+            }
+
+            var services = new ServiceCollection();
+            services.AddDbContext<ParityDbContext>(options => options.UseNpgsql(pgbouncerConnStr));
+            services.AddSingleton<TimeProvider>(new FixedTimeProvider(asOf));
+            services.AddSingleton<IRetentionRuleProvider>(
+                new StaticRuleProvider(
+                    ("parity-ts", rule),
+                    ("parity-date", null),
+                    ("parity-uns", null)
+                )
+            );
+            services.AddCohort<ParityDbContext>(options => options.SingleTenant().BatchSize(1));
+
+            await using var provider = services.BuildServiceProvider();
+            await using var scope = provider.CreateAsyncScope();
+            var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+
+            var holdOutcome = await holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_timestampEntityId, null, 6),
+                    "held through pgbouncer"
+                )
+            );
+            holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+            var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+            var count = result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
+                .Subject;
+            count.Affected.Should().Be(5);
+            count.HeldCount.Should().Be(1);
+            count.RetainedCount.Should().Be(1);
+            count.SkippedCount.Should().Be(0);
+            count.DeferredCount.Should().Be(0);
+
+            (await ReadRemainingIdsAsync(adminConnStr, "public", "parity_timestamp_rows"))
+                .Should()
+                .Equal(6, 7);
+
+            var ledgerJudge = new LedgerJudge(adminConnStr);
+            var judgement = await ledgerJudge.VerifyRunAsync(
+                "public",
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: null,
+                    "sweep",
+                    "completed",
+                    RequireCompletedAt: true,
+                    [
+                        new ExpectedEntitySummary(
+                            _timestampEntityId.ToString("D", CultureInfo.InvariantCulture),
+                            "parity-ts",
+                            "purge",
+                            Affected: 5,
+                            Held: 1,
+                            Blocked: 0,
+                            Deferred: 0,
+                            NullAnchor: 0,
+                            ExpectedRecordKeys: ["1", "2", "3", "4", "5"]
+                        ),
+                    ]
+                )
+            );
+            judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
+        }
+        finally
+        {
+            await pgbouncer.DropDatabaseAsync(dbName);
+        }
+    }
+
     private static bool IsHoldActive(HoldKind hold) =>
         hold is HoldKind.ActiveIndefinite or HoldKind.ActiveFuture;
 
@@ -681,6 +1289,30 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
         return ids;
     }
 
+    private static async Task<List<(int PartA, string PartB)>> ReadRemainingCompositeKeysAsync(
+        string connectionString
+    )
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            """
+            SELECT "PartA", "PartB"
+            FROM public.parity_composite_rows
+            ORDER BY "PartA" ASC, "PartB" ASC;
+            """,
+            conn
+        );
+        var keys = new List<(int, string)>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            keys.Add((reader.GetInt32(0), reader.GetString(1)));
+        }
+
+        return keys;
+    }
+
     private static async Task<long> CountRunRowsAsync(string connectionString)
     {
         await using var conn = new NpgsqlConnection(connectionString);
@@ -719,6 +1351,8 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
     {
         public TestPostgresDatabase Database { get; } = database;
 
+        public ServiceProvider Provider { get; } = provider;
+
         public TContext Context { get; } = context;
 
         public IRetentionSweep Sweep => scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
@@ -728,7 +1362,7 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
         public async ValueTask DisposeAsync()
         {
             await scope.DisposeAsync();
-            await provider.DisposeAsync();
+            await Provider.DisposeAsync();
             await Database.DisposeAsync();
         }
     }
@@ -757,14 +1391,55 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
     {
         public List<RetentionExecutionContext> Contexts { get; } = [];
 
-        public Task RunAsync(
+        public bool IsInsideScope { get; private set; }
+
+        public RetentionExecutionContext? CurrentContext { get; private set; }
+
+        public async Task RunAsync(
             RetentionExecutionContext context,
             Func<Task> action,
             CancellationToken cancellationToken = default
         )
         {
             Contexts.Add(context);
-            return action();
+            IsInsideScope = true;
+            CurrentContext = context;
+            try
+            {
+                await action();
+            }
+            finally
+            {
+                IsInsideScope = false;
+                CurrentContext = null;
+            }
+        }
+    }
+
+    private sealed class ScopeTrackingRuleProvider(
+        RecordingExecutionScope scope,
+        params (string Category, RetentionRule? Rule)[] rules
+    ) : IRetentionRuleProvider
+    {
+        private readonly Dictionary<string, RetentionRule?> _rules = rules.ToDictionary(
+            r => r.Category,
+            r => r.Rule,
+            StringComparer.Ordinal
+        );
+
+        public List<(
+            string Category,
+            bool WasInsideScope,
+            RetentionExecutionContext? Context
+        )> ObservedResolutions { get; } = [];
+
+        public Task<RetentionRule?> ResolveAsync(
+            RetentionResolutionContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            ObservedResolutions.Add((context.Category, scope.IsInsideScope, scope.CurrentContext));
+            return Task.FromResult(_rules.GetValueOrDefault(context.Category));
         }
     }
 
@@ -947,6 +1622,32 @@ public sealed class PurgeSqlParityTests(PostgresContainerFixture fixture)
             {
                 entity.ToTable("parity_partitioned_rows");
                 entity.HasKey(e => new { e.Id, e.Anchor });
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000009")]
+    [Retain("parity-composite", "Anchor")]
+    private sealed class CompositeParityRow
+    {
+        public int PartA { get; set; }
+
+        public string PartB { get; set; } = string.Empty;
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class CompositeParityDbContext(
+        DbContextOptions<CompositeParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<CompositeParityRow>(entity =>
+            {
+                entity.ToTable("parity_composite_rows");
+                entity.HasKey(e => new { e.PartA, e.PartB });
             });
             modelBuilder.ConfigureCohortTables();
         }

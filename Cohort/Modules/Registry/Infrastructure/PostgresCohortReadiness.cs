@@ -1,6 +1,6 @@
-using System.Globalization;
 using Cohort.Application;
 using Cohort.Hosting;
+using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Application;
 using Cohort.Modules.Registry.Contracts;
@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
+using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLease;
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
@@ -125,8 +126,10 @@ internal sealed class PostgresCohortReadiness(
 
         var npgsqlConnection = lease.Connection;
 
-        // Covers EF Core transactions; raw NpgsqlTransaction / TransactionScope will be widened
-        // in the Phase 4 runtime slice.
+        var hasCallerTransaction = await PostgresUnitOfWork
+            .HasActiveCallerTransactionAsync(dbContext, lease, cancellationToken)
+            .ConfigureAwait(false);
+
         var existingTransaction =
             dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
 
@@ -166,11 +169,10 @@ internal sealed class PostgresCohortReadiness(
         if (needsFunctions || entitiesNeedingTriggers.Count > 0)
         {
             await InstallMissingHoldGuardsAsync(
-                    npgsqlConnection,
-                    existingTransaction,
+                    dbContext,
+                    lease,
                     registry.CohortSchema,
-                    needsFunctions,
-                    entitiesNeedingTriggers,
+                    registry.Entities,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
@@ -178,7 +180,7 @@ internal sealed class PostgresCohortReadiness(
 
         // Skip caching when readiness ran inside an active caller transaction so a subsequent
         // caller rollback cannot leave stale readiness cached in this DI scope.
-        return existingTransaction is null;
+        return !hasCallerTransaction;
     }
 
     private static async Task VerifyCohortTablesAsync(
@@ -361,102 +363,130 @@ internal sealed class PostgresCohortReadiness(
             }
         }
 
+        var missingTables = new List<string>();
         var missing = new List<RetainedEntityMetadata>();
         foreach (var entity in plainEntities)
         {
             var key = (entity.Schema!, entity.TableName!);
-            if (tableInfo.TryGetValue(key, out var state))
+            if (!tableInfo.TryGetValue(key, out var state))
             {
-                // Skip declaratively partitioned tables so Phase 4 sweep-purge boundaries
-                // are not pre-empted by PG 0A000 transition-table restrictions.
-                if (string.Equals(state.RelKind, "p", StringComparison.Ordinal))
-                {
-                    continue;
-                }
+                missingTables.Add(
+                    $"Retained entity '{entity.EntityType.Name}' table '{entity.Schema}.{entity.TableName}' does not exist in PostgreSQL."
+                );
+                continue;
+            }
 
-                var deleteTriggerName = CohortHoldGuardSql.DeleteTriggerName(entity.EntityId);
-                var truncateTriggerName = CohortHoldGuardSql.TruncateTriggerName(entity.EntityId);
+            // Skip declaratively partitioned tables so Phase 4 sweep-purge boundaries
+            // are not pre-empted by PG 0A000 transition-table restrictions.
+            if (string.Equals(state.RelKind, "p", StringComparison.Ordinal))
+            {
+                continue;
+            }
 
-                var hasActiveDelete =
-                    state.Triggers.TryGetValue(deleteTriggerName, out var deleteEnabled)
-                    && !string.Equals(deleteEnabled, "D", StringComparison.Ordinal);
-                var hasActiveTruncate =
-                    state.Triggers.TryGetValue(truncateTriggerName, out var truncateEnabled)
-                    && !string.Equals(truncateEnabled, "D", StringComparison.Ordinal);
+            var deleteTriggerName = CohortHoldGuardSql.DeleteTriggerName(entity.EntityId);
+            var truncateTriggerName = CohortHoldGuardSql.TruncateTriggerName(entity.EntityId);
 
-                if (hasActiveDelete && hasActiveTruncate)
-                {
-                    continue;
-                }
+            var hasActiveDelete =
+                state.Triggers.TryGetValue(deleteTriggerName, out var deleteEnabled)
+                && !string.Equals(deleteEnabled, "D", StringComparison.Ordinal);
+            var hasActiveTruncate =
+                state.Triggers.TryGetValue(truncateTriggerName, out var truncateEnabled)
+                && !string.Equals(truncateEnabled, "D", StringComparison.Ordinal);
+
+            if (hasActiveDelete && hasActiveTruncate)
+            {
+                continue;
             }
 
             missing.Add(entity);
+        }
+
+        if (missingTables.Count > 0)
+        {
+            throw new CohortReadinessException(missingTables);
         }
 
         return missing;
     }
 
     private async Task InstallMissingHoldGuardsAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? existingTransaction,
+        DbContext dbContext,
+        CohortConnectionLease lease,
         string cohortSchema,
-        bool needsFunctions,
-        List<RetainedEntityMetadata> entitiesNeedingTriggers,
+        IReadOnlyList<RetainedEntityMetadata> entities,
         CancellationToken cancellationToken
     )
     {
-        var lockTimeoutMs = (long)options.LockTimeout.TotalMilliseconds;
         var currentTarget = $"{cohortSchema} hold-guard functions";
 
-        NpgsqlTransaction? ownedTransaction = null;
-        string? savepointName = null;
-        string? previousLockTimeout = null;
-        var savepointReleased = false;
-        var transaction = existingTransaction;
-
-        if (transaction is null)
-        {
-            ownedTransaction = await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
-            transaction = ownedTransaction;
-        }
-        else
-        {
-            previousLockTimeout = await ReadLockTimeoutAsync(
-                    connection,
-                    transaction,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            savepointName =
-                $"cohort_readiness_{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)}";
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"SAVEPOINT {savepointName};",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
+        await using var uow = await PostgresUnitOfWork
+            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
+            .ConfigureAwait(false);
 
         try
         {
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"SET LOCAL lock_timeout = '{lockTimeoutMs.ToString(CultureInfo.InvariantCulture)}ms';",
+            await using (
+                var lockCmd = new NpgsqlCommand(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(@lockKey, 0));",
+                    uow.Connection,
+                    uow.Transaction
+                )
+            )
+            {
+                lockCmd.Parameters.AddWithValue("lockKey", $"cohort:readiness:{cohortSchema}");
+                await lockCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            var needsFunctions = await HasMissingHoldGuardFunctionsAsync(
+                    uow.Connection,
+                    uow.Transaction,
+                    cohortSchema,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
 
+            var entitiesNeedingTriggers = await FindEntitiesNeedingTriggersAsync(
+                    uow.Connection,
+                    uow.Transaction,
+                    entities,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+
+            entitiesNeedingTriggers.Sort(
+                static (a, b) =>
+                {
+                    var cmp = StringComparer.Ordinal.Compare(a.Schema, b.Schema);
+                    if (cmp != 0)
+                    {
+                        return cmp;
+                    }
+
+                    cmp = StringComparer.Ordinal.Compare(a.TableName, b.TableName);
+                    if (cmp != 0)
+                    {
+                        return cmp;
+                    }
+
+                    return StringComparer.Ordinal.Compare(
+                        a.EntityId.ToString("D"),
+                        b.EntityId.ToString("D")
+                    );
+                }
+            );
+
             if (needsFunctions)
             {
+                currentTarget = $"{cohortSchema} hold-guard functions";
                 var functionsSql = CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql(
                     cohortSchema
                 );
-                await ExecuteNonQueryAsync(connection, transaction, functionsSql, cancellationToken)
+                await ExecuteNonQueryAsync(
+                        uow.Connection,
+                        uow.Transaction,
+                        functionsSql,
+                        cancellationToken
+                    )
                     .ConfigureAwait(false);
             }
 
@@ -469,38 +499,20 @@ internal sealed class PostgresCohortReadiness(
                     entity.Schema,
                     cohortSchema
                 );
-                await ExecuteNonQueryAsync(connection, transaction, triggerSql, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            if (ownedTransaction is not null)
-            {
-                await ownedTransaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else if (savepointName is not null)
-            {
                 await ExecuteNonQueryAsync(
-                        connection,
-                        transaction,
-                        $"RELEASE SAVEPOINT {savepointName};",
+                        uow.Connection,
+                        uow.Transaction,
+                        triggerSql,
                         cancellationToken
                     )
                     .ConfigureAwait(false);
-                savepointReleased = true;
             }
+
+            await uow.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (PostgresException ex)
         {
-            if (!savepointReleased)
-            {
-                await RollbackInstallUnitAsync(
-                        connection,
-                        transaction,
-                        ownedTransaction,
-                        savepointName
-                    )
-                    .ConfigureAwait(false);
-            }
+            await uow.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
 
             if (
                 string.Equals(
@@ -532,103 +544,11 @@ internal sealed class PostgresCohortReadiness(
                 $"Failed to install Cohort hold-guard objects for '{currentTarget}' (SQLSTATE {ex.SqlState}): {ex.MessageText}",
             ]);
         }
-        catch
-        {
-            if (!savepointReleased)
-            {
-                await RollbackInstallUnitAsync(
-                        connection,
-                        transaction,
-                        ownedTransaction,
-                        savepointName
-                    )
-                    .ConfigureAwait(false);
-            }
-
-            throw;
-        }
-        finally
-        {
-            // In PostgreSQL, ROLLBACK TO SAVEPOINT reverts SET LOCAL lock_timeout automatically,
-            // whereas RELEASE SAVEPOINT leaves it active for the rest of the caller's transaction.
-            if (savepointReleased && previousLockTimeout is not null)
-            {
-                await RestoreLockTimeoutAsync(connection, transaction, previousLockTimeout)
-                    .ConfigureAwait(false);
-            }
-
-            if (ownedTransaction is not null)
-            {
-                await ownedTransaction.DisposeAsync().ConfigureAwait(false);
-            }
-        }
-    }
-
-    private static async Task<string> ReadLockTimeoutAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var cmd = new NpgsqlCommand(
-            "SELECT current_setting('lock_timeout');",
-            connection,
-            transaction
-        );
-        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result as string ?? "0";
-    }
-
-    private static async Task RestoreLockTimeoutAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        string previousLockTimeout
-    )
-    {
-        await using var cmd = new NpgsqlCommand(
-            "SELECT set_config('lock_timeout', @previousLockTimeout, true);",
-            connection,
-            transaction
-        );
-        cmd.Parameters.AddWithValue("previousLockTimeout", previousLockTimeout);
-        await cmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
-    }
-
-    private static async Task RollbackInstallUnitAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        NpgsqlTransaction? ownedTransaction,
-        string? savepointName
-    )
-    {
-        if (ownedTransaction is not null)
-        {
-            await ownedTransaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            return;
-        }
-
-        if (savepointName is not null)
-        {
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"ROLLBACK TO SAVEPOINT {savepointName};",
-                    CancellationToken.None
-                )
-                .ConfigureAwait(false);
-            await ExecuteNonQueryAsync(
-                    connection,
-                    transaction,
-                    $"RELEASE SAVEPOINT {savepointName};",
-                    CancellationToken.None
-                )
-                .ConfigureAwait(false);
-        }
     }
 
     private static async Task ExecuteNonQueryAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
+        NpgsqlTransaction? transaction,
         string sql,
         CancellationToken cancellationToken
     )

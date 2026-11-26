@@ -10,6 +10,7 @@ internal static class RetentionModule
 {
     internal static IServiceCollection AddRetentionModule(this IServiceCollection services)
     {
+        services.AddScoped<IRetentionRunLedger, PostgresRetentionRunLedger>();
         services.AddScoped<IPurgeBatchStore, PostgresPurgeBatchStore>();
         services.AddScoped<IRetentionSweep, RetentionSweepService>();
         services.AddScoped<IHostDeleteGuard, StubHostDeleteGuard>();

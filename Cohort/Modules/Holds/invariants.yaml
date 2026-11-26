@@ -1,32 +1,42 @@
 invariants:
   - id: HOLD-001
-    title: PostgreSQL CH001 triggers block DELETE and TRUNCATE on rows with active holds regardless of caller
-    rule: Statement-level AFTER DELETE and BEFORE TRUNCATE triggers on guarded tables raise SQLSTATE CH001 whenever any targeted row has an active hold (removed_at IS NULL and expires_at IS NULL or in the future) in retention_holds.
-    why: Enforcing holds inside PostgreSQL guarantees that direct SQL, host deletes, and Cohort sweeps cannot delete held rows even if application code is bypassed.
+    title: PostgreSQL CH001 triggers block DELETE and TRUNCATE on held rows, unguarded tables are refused, and sweep hold predicates align with clock_timestamp()
+    rule: Statement-level AFTER DELETE and BEFORE TRUNCATE triggers on guarded tables raise SQLSTATE CH001 whenever any targeted row has an active hold (removed_at IS NULL and expires_at IS NULL or in the future) in retention_holds; HoldSqlContract.ActiveHoldPredicate compares expires_at against LEAST(@asOf, clock_timestamp()) so sweeps never delete rows the trigger considers held; and PlaceAsync refuses unguarded non-Plain entity mappings and declaratively partitioned tables with NotImplementedException.
+    why: Enforcing holds inside PostgreSQL guarantees that direct SQL, host deletes, and Cohort sweeps cannot delete held rows even if application code is bypassed, aligning hold expiry with LEAST(@asOf, clock_timestamp()) eliminates unhandled CH001 under future asOf or clock skew, and refusing unguarded tables prevents silently placing unenforced holds.
     owner:
       - CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql
       - CohortHoldGuardSql.BuildGuardHeldRowsSql
       - cohort_guard_delete
       - cohort_guard_truncate
+      - HoldSqlContract.ActiveHoldPredicate
+      - RetentionHoldsService.PlaceAsync
+      - PostgresHoldStore.PlaceAsync
     proof:
       - CohortHoldGuardSqlTests.GuardHeldRows_blocks_delete_and_truncate_with_CH001_and_allows_unheld_expired_and_removed
       - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Create_Cohort_Hold_Guard
       - HoldsOracleTests.Api_Ext_Cohort_Migration_Builder_Extensions_Guard_Held_Rows
       - HoldsOracleTests.Api_Port_Retention_Holds_Remove_Async
+      - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
+      - RetentionHoldsTests.PlaceAsync_throws_NotImplementedException_on_tph_entity
+      - RetentionHoldsTests.PlaceAsync_throws_NotImplementedException_on_partitioned_table
+      - PurgeSqlParityTests.Future_asOf_with_hold_expiring_between_clock_timestamp_and_asOf_counts_held_without_CH001
     related:
       - RET-002
   - id: HOLD-002
-    title: Hold placement locks the target row with SELECT FOR UPDATE and arbitrates duplicate hold IDs with ON CONFLICT DO NOTHING
-    rule: Placing a hold validates tenant compatibility, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside a transaction or caller savepoint, and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse.
-    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, while ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary.
+    title: Hold placement validates inputs, locks the target row with SELECT FOR UPDATE, and arbitrates duplicate hold IDs, while removal runs under PostgresUnitOfWork
+    rule: Placing a hold rejects empty HoldId, blank Reason, and incompatible tenancy, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside PostgresUnitOfWork (owned transaction or caller savepoint with lock_timeout save/restore), and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse; removing a hold also runs inside PostgresUnitOfWork so lock_timeout is applied and restored.
+    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary, and PostgresUnitOfWork keeps lock_timeout and caller transactions intact for both placement and removal.
     owner:
       - RetentionHoldsService.PlaceAsync
       - PostgresHoldStore.PlaceAsync
+      - PostgresHoldStore.RemoveAsync
     proof:
       - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_in_single_tenant_mode
       - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_on_tenantless_entity_in_multi_tenant_mode
       - RetentionHoldsTests.PlaceAsync_rejects_null_or_empty_tenant_on_tenanted_entity_in_multi_tenant_mode
+      - RetentionHoldsTests.PlaceAsync_rejects_empty_hold_id_and_blank_reason
       - RetentionHoldsTests.PlaceAsync_locks_with_for_update_without_firing_update_triggers_or_touching_identity_columns
       - RetentionHoldsTests.PlaceAsync_inside_caller_transaction_uses_savepoints_for_commit_and_rollback
+      - RetentionHoldsTests.RemoveAsync_enlists_in_caller_transaction_and_restores_lock_timeout
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Row_Not_Found

@@ -10,24 +10,19 @@ internal sealed record PurgeEntityWorkItem(
     DateOnly EffectiveCutoffDate
 );
 
-internal sealed record PurgeSweepPlan(
-    string CohortSchema,
-    Guid? TenantId,
-    DateTimeOffset AsOf,
-    IReadOnlyList<PurgeEntityWorkItem> Entities
-);
-
-internal sealed record PurgeSweepRunOutcome(
-    Guid SweepId,
-    DateTimeOffset StartedAt,
-    DateTimeOffset CompletedAt,
-    IReadOnlyList<EntitySweepCount> Counts
-);
-
 internal interface IPurgeBatchStore
 {
-    public Task<PurgeSweepRunOutcome> ExecuteAsync(
-        PurgeSweepPlan plan,
+    public Task EnsureTablesSupportedAsync(
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        CancellationToken cancellationToken = default
+    );
+
+    public Task<EntitySweepCount> ExecuteEntityAsync(
+        string cohortSchema,
+        Guid runId,
+        Guid? tenantId,
+        DateTimeOffset asOfUtc,
+        PurgeEntityWorkItem item,
         CancellationToken cancellationToken = default
     );
 }

@@ -28,6 +28,33 @@ internal static class CohortHoldGuardSql
         return $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
     }
 
+    internal static string BuildKeyTextExpression(
+        string cohortSchema,
+        IEnumerable<string> quotedColumnExpressions
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
+        ArgumentNullException.ThrowIfNull(quotedColumnExpressions);
+
+        var quotedCohortSchema = QuoteIdentifier(cohortSchema);
+        var keyValueExpressions = new List<string>();
+        foreach (var expression in quotedColumnExpressions)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(expression);
+            keyValueExpressions.Add($"{quotedCohortSchema}.{KeyValueFunctionName}({expression})");
+        }
+
+        if (keyValueExpressions.Count == 0)
+        {
+            throw new ArgumentException(
+                "At least one quoted column expression is required.",
+                nameof(quotedColumnExpressions)
+            );
+        }
+
+        return $"{quotedCohortSchema}.{KeyTextFunctionName}({string.Join(", ", keyValueExpressions)})";
+    }
+
     internal static string BuildCreateHoldGuardFunctionsSql(
         string cohortSchema = CohortTableSchema.DefaultSchema
     )

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -1283,9 +1284,42 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         }
 
         // 3. Concurrent PlaceAsync and Purge sweep targeting due TPT child row 5 serialise
-        //    deadlock-free and leave a consistent durable outcome.
+        //    deadlock-free and leave a consistent durable outcome. Install a test-only RLS
+        //    advisory-lock gate on public.tpt_child_hold_items so sweepTask pauses at Statement 1
+        //    (FOR UPDATE OF t, a0 SKIP LOCKED) while placeTask waits on the row lock on Id = 5;
+        //    rolling back gateTx then releases both tasks in PostgreSQL simultaneously.
+        const long sweepGateAdvisoryLockKey = 88776655;
+        var sweepGateKeyLiteral = sweepGateAdvisoryLockKey.ToString(CultureInfo.InvariantCulture);
+        await ExecuteSqlAsync(
+            database.AdminConnectionString,
+            $"""
+            CREATE OR REPLACE FUNCTION public.tpt_sweep_gate()
+            RETURNS boolean
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF current_query() LIKE '%FOR UPDATE OF t, a0 SKIP LOCKED%'
+                   AND COALESCE(current_setting('cohort_test.tpt_sweep_gated', true), '') <> '1' THEN
+                    PERFORM set_config('cohort_test.tpt_sweep_gated', '1', true);
+                    PERFORM pg_advisory_lock_shared({sweepGateKeyLiteral});
+                    PERFORM pg_advisory_unlock_shared({sweepGateKeyLiteral});
+                END IF;
+                RETURN true;
+            END;
+            $$;
+
+            ALTER TABLE public.tpt_child_hold_items ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.tpt_child_hold_items FORCE ROW LEVEL SECURITY;
+            CREATE POLICY tpt_sweep_gate_all ON public.tpt_child_hold_items
+                FOR ALL USING (true) WITH CHECK (true);
+            CREATE POLICY tpt_sweep_gate_select ON public.tpt_child_hold_items
+                AS RESTRICTIVE FOR SELECT USING (public.tpt_sweep_gate());
+            """
+        );
+
         var concurrentHoldId = Guid.NewGuid();
         PlaceHoldOutcome concurrentPlaceOutcome;
+        RetentionSweepResult sweepResult;
 
         await using (var gateConn = new NpgsqlConnection(database.AdminConnectionString))
         {
@@ -1293,13 +1327,16 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             await using var gateTx = await gateConn.BeginTransactionAsync();
             await using (
                 var gateCmd = new NpgsqlCommand(
-                    """SELECT 1 FROM public.tpt_child_hold_items WHERE "Id" = 5 FOR UPDATE;""",
+                    $"""
+                    SELECT 1 FROM public.tpt_child_hold_items WHERE "Id" = 5 FOR UPDATE;
+                    SELECT pg_advisory_xact_lock({sweepGateKeyLiteral});
+                    """,
                     gateConn,
                     gateTx
                 )
             )
             {
-                await gateCmd.ExecuteScalarAsync();
+                await gateCmd.ExecuteNonQueryAsync();
             }
 
             var placeTask = Task.Run(async () =>
@@ -1326,12 +1363,25 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 );
             });
 
+            await WaitForUnGrantedAdvisoryLockAsync(
+                database.AdminConnectionString,
+                sweepGateAdvisoryLockKey
+            );
+            placeTask.IsCompleted.Should().BeFalse();
+            sweepTask.IsCompleted.Should().BeFalse();
+
             await gateTx.RollbackAsync();
 
             concurrentPlaceOutcome = await placeTask;
-            var sweepResult = await sweepTask;
-            sweepResult.Should().NotBeNull();
+            sweepResult = await sweepTask;
         }
+
+        sweepResult.EntityFailures.Should().BeEmpty();
+        var childCount = sweepResult
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TptChildHoldItem))
+            .Subject;
+        (childCount.Affected + childCount.HeldCount + childCount.SkippedCount).Should().Be(1);
 
         var baseExists = await RowExistsAsync(
             database.AdminConnectionString,
@@ -1345,6 +1395,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
 
         if (concurrentPlaceOutcome == PlaceHoldOutcome.Placed)
         {
+            childCount.Affected.Should().Be(0);
             holdExists.Should().BeTrue();
             baseExists.Should().BeTrue();
             childExists.Should().BeTrue();
@@ -1352,6 +1403,8 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         else
         {
             concurrentPlaceOutcome.Should().Be(PlaceHoldOutcome.RowNotFound);
+            childCount.Affected.Should().Be(1);
+            childCount.HeldCount.Should().Be(0);
             holdExists.Should().BeFalse();
             baseExists.Should().BeFalse();
             childExists.Should().BeFalse();
@@ -1902,6 +1955,45 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         }
 
         throw new TimeoutException("Timed out waiting for PlaceAsync to block on the row lock.");
+    }
+
+    private static async Task WaitForUnGrantedAdvisoryLockAsync(
+        string connectionString,
+        long advisoryLockKey
+    )
+    {
+        var keyLiteral = advisoryLockKey.ToString(CultureInfo.InvariantCulture);
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+
+        while (DateTime.UtcNow < deadline)
+        {
+            await using var cmd = new NpgsqlCommand(
+                $"""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
+                      AND l.locktype = 'advisory'
+                      AND l.objid = {keyLiteral}
+                      AND NOT l.granted
+                );
+                """,
+                conn
+            );
+            if ((bool)(await cmd.ExecuteScalarAsync())!)
+            {
+                return;
+            }
+
+            await Task.Yield();
+        }
+
+        throw new TimeoutException(
+            "Timed out waiting for Purge sweep Statement 1 to reach the advisory-lock gate."
+        );
     }
 
     private static async Task<string> WaitForBlockedQueryAsync(string connectionString)

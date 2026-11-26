@@ -23,15 +23,39 @@ public sealed record RetainedRow
     public static RetainedRow ForKey(Guid entityId, Guid? tenantId, params object[] keyValues)
     {
         ArgumentNullException.ThrowIfNull(keyValues);
-        return new RetainedRow(entityId, tenantId, keyValues.ToArray());
+
+        var copied = new object[keyValues.Length];
+        for (var i = 0; i < keyValues.Length; i++)
+        {
+            copied[i] = keyValues[i] is byte[] bytes ? bytes.ToArray() : keyValues[i];
+        }
+
+        return new RetainedRow(entityId, tenantId, copied);
     }
 
     /// <inheritdoc />
-    public bool Equals(RetainedRow? other) =>
-        other is not null
-        && EntityId == other.EntityId
-        && TenantId == other.TenantId
-        && KeyValues.SequenceEqual(other.KeyValues);
+    public bool Equals(RetainedRow? other)
+    {
+        if (
+            other is null
+            || EntityId != other.EntityId
+            || TenantId != other.TenantId
+            || KeyValues.Count != other.KeyValues.Count
+        )
+        {
+            return false;
+        }
+
+        for (var i = 0; i < KeyValues.Count; i++)
+        {
+            if (!KeyValuesEqual(KeyValues[i], other.KeyValues[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     /// <inheritdoc />
     public override int GetHashCode()
@@ -41,9 +65,21 @@ public sealed record RetainedRow
         hash.Add(TenantId);
         foreach (var keyValue in KeyValues)
         {
-            hash.Add(keyValue);
+            if (keyValue is byte[] bytes)
+            {
+                hash.AddBytes(bytes);
+            }
+            else
+            {
+                hash.Add(keyValue);
+            }
         }
 
         return hash.ToHashCode();
     }
+
+    private static bool KeyValuesEqual(object? left, object? right) =>
+        left is byte[] leftBytes && right is byte[] rightBytes
+            ? leftBytes.AsSpan().SequenceEqual(rightBytes)
+            : Equals(left, right);
 }

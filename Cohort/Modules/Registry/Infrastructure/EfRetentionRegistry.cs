@@ -283,20 +283,51 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             switch (mappingKind)
             {
                 case EntityMappingKind.Tph:
-                    physicalTables =
-                        tableName is not null && resolvedSchema is not null
-                            ?
-                            [
-                                new PhysicalTableTarget(
-                                    resolvedSchema,
-                                    tableName,
-                                    pkColumns,
-                                    anchorColumn,
-                                    tenantColumn
-                                ),
-                            ]
-                            : [];
-                    tphFilter = BuildTphFilter(entityType, storeObject);
+                    if (tableName is not null && resolvedSchema is not null)
+                    {
+                        physicalTables =
+                        [
+                            new PhysicalTableTarget(
+                                resolvedSchema,
+                                tableName,
+                                pkColumns,
+                                anchorColumn,
+                                tenantColumn
+                            ),
+                        ];
+                        tphFilter = BuildTphFilter(entityType, storeObject);
+                    }
+                    else
+                    {
+                        physicalTables = BuildOwnedConcreteTables(
+                            entityType,
+                            defaultSchema,
+                            retainAttr.AnchorMember,
+                            tenantProperty
+                        );
+
+                        if (physicalTables.Count == 1)
+                        {
+                            var singleTarget = physicalTables[0];
+                            tableName = singleTarget.TableName;
+                            resolvedSchema = singleTarget.Schema;
+                            pkColumns = [.. singleTarget.PrimaryKeyColumns];
+                            anchorColumn = singleTarget.AnchorColumn ?? anchorColumn;
+                            tenantColumn = singleTarget.TenantColumn;
+                            tphFilter = BuildTphFilter(
+                                entityType,
+                                StoreObjectIdentifier.Table(
+                                    singleTarget.TableName,
+                                    singleTarget.Schema
+                                )
+                            );
+                        }
+                        else
+                        {
+                            tphFilter = BuildTphFilter(entityType, storeObject);
+                        }
+                    }
+
                     break;
 
                 case EntityMappingKind.Tpt:
@@ -314,7 +345,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     break;
 
                 case EntityMappingKind.Tpc:
-                    physicalTables = BuildTpcPhysicalTables(
+                    physicalTables = BuildOwnedConcreteTables(
                         entityType,
                         defaultSchema,
                         retainAttr.AnchorMember,
@@ -601,7 +632,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         return (hierarchy, physicalTables);
     }
 
-    private static List<PhysicalTableTarget> BuildTpcPhysicalTables(
+    private static List<PhysicalTableTarget> BuildOwnedConcreteTables(
         IEntityType entityType,
         string defaultSchema,
         string anchorMemberName,
@@ -611,7 +642,10 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         var candidates = new List<IEntityType> { entityType };
         candidates.AddRange(entityType.GetDerivedTypes());
 
-        var targets = new List<PhysicalTableTarget>();
+        var distinctTargets = new Dictionary<
+            (string Schema, string TableName),
+            PhysicalTableTarget
+        >(SchemaTableComparer.Instance);
         foreach (var candidate in candidates)
         {
             if (candidate.ClrType.IsAbstract)
@@ -642,13 +676,17 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     ? CreateColumnMetadata(concreteTenantProp, candidateStoreObject)
                     : null;
 
-            targets.Add(
-                BuildPhysicalTableTarget(candidate, defaultSchema, candidateAnchor, candidateTenant)
+            var target = BuildPhysicalTableTarget(
+                candidate,
+                defaultSchema,
+                candidateAnchor,
+                candidateTenant
             );
+            distinctTargets.TryAdd((target.Schema, target.TableName), target);
         }
 
-        return targets
-            .OrderBy(t => t.Schema, StringComparer.Ordinal)
+        return distinctTargets
+            .Values.OrderBy(t => t.Schema, StringComparer.Ordinal)
             .ThenBy(t => t.TableName, StringComparer.Ordinal)
             .ToList();
     }

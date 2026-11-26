@@ -21,6 +21,7 @@ invariants:
     rule: RetentionSweepService resolves rules inside IRetentionExecutionScope.RunAsync and marks retention_runs as failed via PostgresRetentionRunLedger.FailRunAsync on unhandled errors; each Purge batch runs inside PostgresUnitOfWork using Statement 1 to lock a deterministic PK-ordered window with FOR UPDATE OF ... SKIP LOCKED (accounting window_count - locked_count in SkippedCount, advancing keyset pagination to the window's MAX(pk), and identifying non-TPT tuples by (tableoid, ctid)) and Statement 2 to re-check active holds via HoldSqlContract.ActiveHoldExistsPredicate, delete only unheld rows (filtering TPH by nearest-[Retain] discriminator values, deleting TPT sequentially leaf-to-root by parameterized VALUES PK joins while excluding only exact TPT inheritance-link FKs from the fk-graph guard, and aggregating TPC concrete tables into one EntitySweepCount and summary row), and insert deleted record keys into retention_run_rows.
     why: Locking in Statement 1 before checking holds in Statement 2 eliminates the READ COMMITTED PlaceHold race that raised unhandled CH001 while keeping unlocked rows retiring and locked rows accounted without infinite loops, (tableoid, ctid) prevents cross-partition ctid collisions on partitioned tables, leaf-to-root TPT deletes honour RESTRICT/NO ACTION FKs without CTE ordering hazards, in-scope rule resolution exposes active RLS context to tenant rule providers, and explicit failure marking prevents orphaned running rows in retention_runs.
     owner:
+      - PostgresPurgeBatchStore.EnsureTablesSupportedAsync
       - PostgresPurgeBatchStore.ExecuteEntityAsync
       - RetentionSweepService.ExecuteAsync
       - PostgresRetentionRunLedger.FailRunAsync
@@ -36,7 +37,11 @@ invariants:
       - PurgeSqlParityTests.Partitioned_table_ctid_collision_deletes_only_due_unheld_row_across_partitions
       - PurgeSqlParityTests.Tpc_abstract_base_aggregates_counts_and_single_summary_across_concrete_tables
       - PurgeSqlParityTests.Tpt_dual_marked_sweep_respects_holds_on_base_and_subtype_and_deletes_leaf_to_root
+      - PurgeSqlParityTests.Tph_abstract_base_with_all_concrete_subtypes_separately_retained_sweeps_with_zero_counts
+      - PurgeSqlParityTests.Tph_dual_marked_sweep_isolates_counts_holds_and_deletes_by_discriminator
       - PurgeSqlParityTests.Incoming_fk_tables_including_tpt_external_and_non_inheritance_fks_throw_NotImplementedException_before_creating_run
+      - SweepPurgeOracleTests.Cap_Ef_Tph_Both
+      - SweepPurgeOracleTests.Cap_Ef_Table_Splitting
       - RetentionHoldsTests.HoldSqlContract_builds_active_hold_predicates_and_matches_active_only_in_postgres
     related:
       - HOLD-001

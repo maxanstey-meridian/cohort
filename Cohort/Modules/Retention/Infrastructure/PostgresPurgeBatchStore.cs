@@ -69,6 +69,11 @@ internal sealed class PostgresPurgeBatchStore(
             tenantId is not null && !entity.IsTenantless && entity.TenantColumn is not null;
         var scopedTenantId = isTenanted ? tenantId : null;
 
+        if (entity.PhysicalTables.Count == 0)
+        {
+            return ZeroCount(entity, scopedTenantId);
+        }
+
         if (
             entity.MappingKind == EntityMappingKind.Tph
             && entity.TphFilter is { MatchesAllRows: false } emptyFilter
@@ -148,6 +153,23 @@ internal sealed class PostgresPurgeBatchStore(
         {
             await using var cmd = new NpgsqlCommand(
                 """
+                WITH RECURSIVE target_hierarchy AS (
+                    SELECT c.oid, c.relname, c.relnamespace, c.relkind
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n
+                      ON n.oid = c.relnamespace
+                    WHERE n.nspname = @schema
+                      AND c.relname = @table
+                    UNION ALL
+                    SELECT child.oid, child.relname, child.relnamespace, child.relkind
+                    FROM target_hierarchy parent
+                    JOIN pg_catalog.pg_inherits inh
+                      ON inh.inhparent = parent.oid
+                    JOIN pg_catalog.pg_class child
+                      ON child.oid = inh.inhrelid
+                    WHERE parent.relkind = 'p'
+                      AND child.relkind IN ('p', 'r')
+                )
                 SELECT
                     child_ns.nspname::text AS child_schema,
                     child_cls.relname::text AS child_table,
@@ -167,7 +189,7 @@ internal sealed class PostgresPurgeBatchStore(
                           ON a.attrelid = con.confrelid
                          AND a.attnum = u.attnum
                     ) AS parent_cols
-                FROM pg_catalog.pg_class parent_cls
+                FROM target_hierarchy parent_cls
                 JOIN pg_catalog.pg_namespace parent_ns
                   ON parent_ns.oid = parent_cls.relnamespace
                 JOIN pg_catalog.pg_constraint con
@@ -176,9 +198,7 @@ internal sealed class PostgresPurgeBatchStore(
                 JOIN pg_catalog.pg_class child_cls
                   ON child_cls.oid = con.conrelid
                 JOIN pg_catalog.pg_namespace child_ns
-                  ON child_ns.oid = child_cls.relnamespace
-                WHERE parent_ns.nspname = @schema
-                  AND parent_cls.relname = @table;
+                  ON child_ns.oid = child_cls.relnamespace;
                 """,
                 connection,
                 transaction

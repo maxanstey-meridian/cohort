@@ -14,11 +14,10 @@ using static Cohort.Tests.Support.TestSqlHelpers;
 namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/sweep-purge.oracle.yaml (Decision D1). Test method names
-// normalise (lowercase, alphanumeric only) to their row id (Decision D4). Active rows assert
-// delivered behaviour; shortfall rows carry [Trait("OracleStatus", "shortfall")] (Decision D3),
-// assert the locked expect, and fail plainly against today's Phase 0 stubs. Every sweep scenario
-// wires ConfigureCohortTables("cohort") into its host model so the cohort ledger tables exist for
-// the sweep's run recording (Decision D2: the locked oracle files are never edited).
+// normalise (lowercase, alphanumeric only) to their row id (Decision D4). All rows are active and
+// assert delivered behaviour. Every sweep scenario wires ConfigureCohortTables("cohort") into its
+// host model so the cohort ledger tables exist for the sweep's run recording (Decision D2: the
+// locked oracle files are never edited).
 [Collection(PostgresCollection.Name)]
 public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
 {
@@ -275,7 +274,7 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         matched!.At.Should().Be(_sweepAt);
     }
 
-    // --- Shortfall rows: locked expects that today's Phase 0 stubs do not deliver yet. ---
+    // --- Active rows: delivered Purge sweep execution, mapping shapes, and rulings. ---
 
     [Fact]
     public async Task Api_Port_Retention_Sweep_Execute_Async()

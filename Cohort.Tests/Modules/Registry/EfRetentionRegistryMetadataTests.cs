@@ -98,6 +98,52 @@ public sealed class EfRetentionRegistryMetadataTests
     }
 
     [Fact]
+    public void Tph_unmapped_abstract_base_with_has_no_discriminator_discovers_owned_concrete_table_and_handles_dual_marked_empty_base()
+    {
+        using var ownedContext = CreateContext<TphNoDiscAbstractBaseOwnedContext>();
+        var ownedRegistry = EfRetentionRegistry.Build(
+            ownedContext.Model,
+            MultiTenantOptions("TenantId")
+        );
+
+        var ownedBase = ownedRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TphNoDiscOwnedBase)
+        );
+        ownedBase.MappingKind.Should().Be(EntityMappingKind.Tph);
+        ownedBase.TphFilter.Should().BeNull();
+        ownedBase.Schema.Should().Be("public");
+        ownedBase.TableName.Should().Be("tph_no_disc_base_owned");
+        ownedBase.PhysicalTables.Should().ContainSingle();
+        ownedBase.PhysicalTables[0].Schema.Should().Be("public");
+        ownedBase.PhysicalTables[0].TableName.Should().Be("tph_no_disc_base_owned");
+        ownedBase
+            .PhysicalTables[0]
+            .PrimaryKeyColumns.Select(c => c.ColumnName)
+            .Should()
+            .Equal("Id");
+        ownedBase.PhysicalTables[0].AnchorColumn!.ColumnName.Should().Be("created_at");
+        ownedBase.PhysicalTables[0].TenantColumn!.ColumnName.Should().Be("tenant_key");
+
+        using var dualContext = CreateContext<TphNoDiscDualMarkedContext>();
+        var dualRegistry = EfRetentionRegistry.Build(dualContext.Model, SingleTenantOptions());
+
+        var dualBase = dualRegistry.Entities.Single(e => e.EntityType == typeof(TphNoDiscDualBase));
+        dualBase.MappingKind.Should().Be(EntityMappingKind.Tph);
+        dualBase.TphFilter.Should().BeNull();
+        dualBase.TableName.Should().BeNull();
+        dualBase.Schema.Should().BeNull();
+        dualBase.PhysicalTables.Should().BeEmpty();
+
+        var dualChild = dualRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TphNoDiscDualChild)
+        );
+        dualChild.MappingKind.Should().Be(EntityMappingKind.Tph);
+        dualChild.TphFilter.Should().BeNull();
+        dualChild.PhysicalTables.Should().ContainSingle();
+        dualChild.PhysicalTables[0].TableName.Should().Be("tph_no_disc_dual");
+    }
+
+    [Fact]
     public void Tpt_base_collects_leaf_to_root_descendants_links_and_physical_tables()
     {
         using var context = CreateContext<TptBaseHierarchyContext>();
@@ -482,6 +528,67 @@ public sealed class EfRetentionRegistryMetadataTests
             modelBuilder.ConfigureCohortTables();
             modelBuilder.Entity<TphNoDiscChild>(e => e.ToTable("tph_no_disc"));
             modelBuilder.Entity<TphNoDiscBase>(e =>
+            {
+                e.ToTable((string?)null);
+                e.HasNoDiscriminator();
+            });
+        }
+    }
+
+    // --- TPH with HasNoDiscriminator() and [Retain] on unmapped abstract base ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000018")]
+    [Retain("tph-no-disc-base", nameof(CreatedAt))]
+    private abstract class TphNoDiscOwnedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    private sealed class TphNoDiscOwnedChild : TphNoDiscOwnedBase;
+
+    private sealed class TphNoDiscAbstractBaseOwnedContext(
+        DbContextOptions<TphNoDiscAbstractBaseOwnedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphNoDiscOwnedChild>(e =>
+            {
+                e.ToTable("tph_no_disc_base_owned");
+                e.Property(x => x.CreatedAt).HasColumnName("created_at");
+                e.Property(x => x.TenantId).HasColumnName("tenant_key");
+            });
+            modelBuilder.Entity<TphNoDiscOwnedBase>(e =>
+            {
+                e.ToTable((string?)null);
+                e.HasNoDiscriminator();
+            });
+        }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000019")]
+    [Retain("tph-no-disc-dual-base", nameof(CreatedAt))]
+    private abstract class TphNoDiscDualBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000020")]
+    [Retain("tph-no-disc-dual-child", nameof(CreatedAt))]
+    private sealed class TphNoDiscDualChild : TphNoDiscDualBase;
+
+    private sealed class TphNoDiscDualMarkedContext(
+        DbContextOptions<TphNoDiscDualMarkedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TphNoDiscDualChild>(e => e.ToTable("tph_no_disc_dual"));
+            modelBuilder.Entity<TphNoDiscDualBase>(e =>
             {
                 e.ToTable((string?)null);
                 e.HasNoDiscriminator();

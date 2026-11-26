@@ -34,6 +34,8 @@ internal sealed class RetentionHoldsService(
             return PlaceHoldOutcome.RowNotFound;
         }
 
+        ValidateTenantCompatibility(entity, request.Row.TenantId);
+
         if (
             entity.PhysicalTables.Count == 0
             || request.Row.KeyValues.Count != entity.PrimaryKeyColumns.Count
@@ -41,8 +43,6 @@ internal sealed class RetentionHoldsService(
         {
             return PlaceHoldOutcome.RowNotFound;
         }
-
-        ValidateTenantCompatibility(entity, request.Row.TenantId);
 
         var createdAt = timeProvider.GetUtcNow();
         return await holdStore

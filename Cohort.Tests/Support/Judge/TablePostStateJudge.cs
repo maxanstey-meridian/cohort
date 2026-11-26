@@ -38,7 +38,7 @@ public sealed class TablePostStateJudge
         );
     }
 
-    public static async Task<JudgeResult> VerifyAsync(
+    private static async Task<JudgeResult> VerifyAsync(
         NpgsqlConnection adminConnection,
         string schema,
         string table,
@@ -109,7 +109,30 @@ public sealed class TablePostStateJudge
 
         if (strictRowCount)
         {
-            var expectedSurvivingRows = expectations.Count(e => e is not PurgedRowExpectation);
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var expectation in expectations)
+            {
+                var formattedKey = FormatKey(expectation.KeyValues);
+                if (!seenKeys.Add(formattedKey))
+                {
+                    mismatches.Add(
+                        new JudgeMismatch(
+                            displayTable,
+                            formattedKey,
+                            "*",
+                            "unique expectation key",
+                            "duplicate expectation key",
+                            $"Duplicate row expectation for key '{formattedKey}' under strictRowCount."
+                        )
+                    );
+                }
+            }
+
+            var expectedSurvivingRows = expectations
+                .Where(e => e is not PurgedRowExpectation)
+                .Select(e => FormatKey(e.KeyValues))
+                .Distinct(StringComparer.Ordinal)
+                .Count();
             var actualTotalRows = await CountAllRowsAsync(
                 adminConnection,
                 qualifiedTable,
@@ -216,45 +239,23 @@ public sealed class TablePostStateJudge
             return;
         }
 
-        var rows = await SelectMatchingRowsAsync(
+        var actualRow = await SelectSingleMatchingRowAsync(
             connection,
             qualifiedTable,
+            displayTable,
+            keyDisplay,
             expectation.KeyValues,
             columns,
+            missingExpected: "row present",
+            missingReason: "Expected row to be present, but no matching row was found.",
+            mismatches,
             cancellationToken
         );
-
-        if (rows.Count == 0)
+        if (actualRow is null)
         {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "row present",
-                    "row missing",
-                    "Expected row to be present, but no matching row was found."
-                )
-            );
             return;
         }
 
-        if (rows.Count > 1)
-        {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "1 matching row",
-                    string.Format(CultureInfo.InvariantCulture, "{0} matching rows", rows.Count),
-                    "Key matched multiple rows."
-                )
-            );
-            return;
-        }
-
-        var actualRow = rows[0];
         foreach (var (column, expectedValue) in expectation.ExpectedColumnValues)
         {
             var actualValue = actualRow[column];
@@ -290,45 +291,23 @@ public sealed class TablePostStateJudge
             columns.Add(expectation.FlagColumn);
         }
 
-        var rows = await SelectMatchingRowsAsync(
+        var actualRow = await SelectSingleMatchingRowAsync(
             connection,
             qualifiedTable,
+            displayTable,
+            keyDisplay,
             expectation.KeyValues,
             columns,
+            missingExpected: "soft-deleted row present",
+            missingReason: "Expected soft-deleted row to remain present, but no matching row was found.",
+            mismatches,
             cancellationToken
         );
-
-        if (rows.Count == 0)
+        if (actualRow is null)
         {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "soft-deleted row present",
-                    "row missing",
-                    "Expected soft-deleted row to remain present, but no matching row was found."
-                )
-            );
             return;
         }
 
-        if (rows.Count > 1)
-        {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "1 matching row",
-                    string.Format(CultureInfo.InvariantCulture, "{0} matching rows", rows.Count),
-                    "Key matched multiple rows."
-                )
-            );
-            return;
-        }
-
-        var actualRow = rows[0];
         if (expectation.FlagColumn is not null)
         {
             var flagValue = actualRow[expectation.FlagColumn];
@@ -397,45 +376,23 @@ public sealed class TablePostStateJudge
             columns.Add(expectation.AnonymisedAtColumn);
         }
 
-        var rows = await SelectMatchingRowsAsync(
+        var actualRow = await SelectSingleMatchingRowAsync(
             connection,
             qualifiedTable,
+            displayTable,
+            keyDisplay,
             expectation.KeyValues,
             columns,
+            missingExpected: "anonymised row present",
+            missingReason: "Expected anonymised row to remain present, but no matching row was found.",
+            mismatches,
             cancellationToken
         );
-
-        if (rows.Count == 0)
+        if (actualRow is null)
         {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "anonymised row present",
-                    "row missing",
-                    "Expected anonymised row to remain present, but no matching row was found."
-                )
-            );
             return;
         }
 
-        if (rows.Count > 1)
-        {
-            mismatches.Add(
-                new JudgeMismatch(
-                    displayTable,
-                    keyDisplay,
-                    "*",
-                    "1 matching row",
-                    string.Format(CultureInfo.InvariantCulture, "{0} matching rows", rows.Count),
-                    "Key matched multiple rows."
-                )
-            );
-            return;
-        }
-
-        var actualRow = rows[0];
         var anonymisedAtValue = actualRow[expectation.AnonymisedAtColumn];
         if (!TryConvertTimestamp(anonymisedAtValue, out _))
         {
@@ -468,6 +425,60 @@ public sealed class TablePostStateJudge
                 );
             }
         }
+    }
+
+    private static async Task<Dictionary<string, object?>?> SelectSingleMatchingRowAsync(
+        NpgsqlConnection connection,
+        string qualifiedTable,
+        string displayTable,
+        string keyDisplay,
+        IReadOnlyDictionary<string, object?> keyValues,
+        List<string> columns,
+        string missingExpected,
+        string missingReason,
+        List<JudgeMismatch> mismatches,
+        CancellationToken cancellationToken
+    )
+    {
+        var rows = await SelectMatchingRowsAsync(
+            connection,
+            qualifiedTable,
+            keyValues,
+            columns,
+            cancellationToken
+        );
+
+        if (rows.Count == 0)
+        {
+            mismatches.Add(
+                new JudgeMismatch(
+                    displayTable,
+                    keyDisplay,
+                    "*",
+                    missingExpected,
+                    "row missing",
+                    missingReason
+                )
+            );
+            return null;
+        }
+
+        if (rows.Count > 1)
+        {
+            mismatches.Add(
+                new JudgeMismatch(
+                    displayTable,
+                    keyDisplay,
+                    "*",
+                    "1 matching row",
+                    string.Format(CultureInfo.InvariantCulture, "{0} matching rows", rows.Count),
+                    "Key matched multiple rows."
+                )
+            );
+            return null;
+        }
+
+        return rows[0];
     }
 
     private static async Task<long> CountAllRowsAsync(

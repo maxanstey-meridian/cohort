@@ -1,14 +1,15 @@
-using System.Data;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
-using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Xunit;
 
 namespace Cohort.Tests.JudgeSelfTests;
 
 [Collection(PostgresCollection.Name)]
-public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
+public sealed class PostgresHarnessSelfTests(
+    PostgresContainerFixture fixture,
+    PgbouncerContainerFixture pgbouncer
+) : IClassFixture<PgbouncerContainerFixture>
 {
     [Fact]
     public async Task SharedContainer_ProvidesIsolatedPerTestDatabases_AndDropsOnDispose()
@@ -89,47 +90,6 @@ public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
 
         count1.Should().Be(2);
         count2.Should().Be(1);
-    }
-
-    [Fact]
-    public async Task RespawnReset_ClearsTableRows_WhilePreservingSchema()
-    {
-        await using var db = await fixture.CreateDatabaseAsync();
-        await ExecuteNonQueryAsync(
-            db.MigratorConnectionString,
-            """
-            CREATE TABLE records (
-                id INT PRIMARY KEY,
-                payload TEXT NOT NULL
-            );
-            """
-        );
-
-        var respawner = await db.CreateRespawnerAsync();
-
-        await ExecuteNonQueryAsync(
-            db.TenantRoleConnectionString,
-            "INSERT INTO records (id, payload) VALUES (1, 'first'), (2, 'second');"
-        );
-
-        (await ExecuteScalarLongAsync(db.AdminConnectionString, "SELECT COUNT(*) FROM records;"))
-            .Should()
-            .Be(2);
-
-        await db.ResetAsync(respawner);
-
-        (await ExecuteScalarLongAsync(db.AdminConnectionString, "SELECT COUNT(*) FROM records;"))
-            .Should()
-            .Be(0);
-
-        // Verify schema survived reset by inserting again.
-        await ExecuteNonQueryAsync(
-            db.TenantRoleConnectionString,
-            "INSERT INTO records (id, payload) VALUES (3, 'after-reset');"
-        );
-        (await ExecuteScalarLongAsync(db.AdminConnectionString, "SELECT COUNT(*) FROM records;"))
-            .Should()
-            .Be(1);
     }
 
     [Fact]
@@ -285,7 +245,7 @@ public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
             """
         );
 
-        await using var probe = await LockProbe.AcquireAsync(
+        var probe = await LockProbe.AcquireAsync(
             db.AdminConnectionString,
             "public.lock_targets",
             "id = @id",
@@ -293,60 +253,56 @@ public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
             new Dictionary<string, object?> { ["id"] = 1 }
         );
 
-        probe.Acquired.IsCompletedSuccessfully.Should().BeTrue();
-        probe.BackendPid.Should().BeGreaterThan(0);
-
-        // Competing FOR UPDATE NOWAIT must fail immediately with 55P03 (lock_not_available).
-        var nowaitAttempt = async () =>
+        try
         {
-            await using var competitor = new NpgsqlConnection(db.AdminConnectionString);
-            await competitor.OpenAsync();
-            await using var tx = await competitor.BeginTransactionAsync();
-            await using var cmd = new NpgsqlCommand(
-                "SELECT 1 FROM public.lock_targets WHERE id = 1 FOR UPDATE NOWAIT;",
-                competitor,
-                tx
-            );
-            await cmd.ExecuteScalarAsync();
-        };
-
-        var lockEx = await nowaitAttempt.Should().ThrowAsync<PostgresException>();
-        lockEx.Which.SqlState.Should().Be("55P03");
-
-        // Start a competing blocking FOR UPDATE, wait deterministically via pg_locks, then release.
-        using var waiterCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var blockingCompetitorTask = Task.Run(
-            async () =>
+            // Competing FOR UPDATE NOWAIT must fail immediately with 55P03 (lock_not_available).
+            var nowaitAttempt = async () =>
             {
                 await using var competitor = new NpgsqlConnection(db.AdminConnectionString);
-                await competitor.OpenAsync(waiterCts.Token);
-                await using var tx = await competitor.BeginTransactionAsync(waiterCts.Token);
+                await competitor.OpenAsync();
+                await using var tx = await competitor.BeginTransactionAsync();
                 await using var cmd = new NpgsqlCommand(
-                    "SELECT 1 FROM public.lock_targets WHERE id = 1 FOR UPDATE;",
+                    "SELECT 1 FROM public.lock_targets WHERE id = 1 FOR UPDATE NOWAIT;",
                     competitor,
                     tx
                 );
-                var result = await cmd.ExecuteScalarAsync(waiterCts.Token);
-                await tx.CommitAsync(waiterCts.Token);
-                return result;
-            },
-            waiterCts.Token
-        );
+                await cmd.ExecuteScalarAsync();
+            };
 
-        await probe.WaitForWaiterAsync(waiterCts.Token);
-        blockingCompetitorTask.IsCompleted.Should().BeFalse();
+            var lockEx = await nowaitAttempt.Should().ThrowAsync<PostgresException>();
+            lockEx.Which.SqlState.Should().Be("55P03");
 
-        if (lockMode is RowLockMode.ForUpdate or RowLockMode.ForShare)
-        {
-            await probe.CommitAsync(waiterCts.Token);
+            if (lockMode is RowLockMode.ForUpdate or RowLockMode.ForShare)
+            {
+                await probe.CommitAsync();
+            }
+            else
+            {
+                await probe.DisposeAsync();
+            }
+
+            // Once released via CommitAsync or DisposeAsync, a competing FOR UPDATE NOWAIT
+            // succeeds.
+            await using var afterRelease = new NpgsqlConnection(db.AdminConnectionString);
+            await afterRelease.OpenAsync();
+            await using var afterTx = await afterRelease.BeginTransactionAsync();
+            await using var afterCmd = new NpgsqlCommand(
+                "SELECT 1 FROM public.lock_targets WHERE id = 1 FOR UPDATE NOWAIT;",
+                afterRelease,
+                afterTx
+            );
+            var acquiredAfterRelease = Convert.ToInt32(
+                await afterCmd.ExecuteScalarAsync(),
+                System.Globalization.CultureInfo.InvariantCulture
+            );
+            await afterTx.CommitAsync();
+
+            acquiredAfterRelease.Should().Be(1);
         }
-        else
+        finally
         {
-            await probe.RollbackAsync(waiterCts.Token);
+            await probe.DisposeAsync();
         }
-
-        var competitorResult = await blockingCompetitorTask;
-        competitorResult.Should().Be(1);
     }
 
     [Fact]
@@ -370,129 +326,106 @@ public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task CallerTransactionProbe_PreservesUsabilityAndLockTimeout_AcrossAllModesAndIsolationLevels()
+    public async Task GrantSchemaPrivilegesAsync_GrantsTenantAndSystemAccessOnNonPublicSchema()
     {
         await using var db = await fixture.CreateDatabaseAsync();
+
         await ExecuteNonQueryAsync(
             db.MigratorConnectionString,
             """
-            CREATE TABLE probe_notes (
+            CREATE SCHEMA ordering;
+            CREATE TABLE ordering.existing_orders (
                 id SERIAL PRIMARY KEY,
-                note TEXT NOT NULL
+                label TEXT NOT NULL
             );
             """
         );
 
-        var probe = new CallerTransactionProbe<ProbeDbContext>(
-            db.AdminConnectionString,
-            options => new ProbeDbContext(options)
+        await db.GrantSchemaPrivilegesAsync("ordering");
+
+        // Create a second table after granting to prove ALTER DEFAULT PRIVILEGES also applies.
+        await ExecuteNonQueryAsync(
+            db.MigratorConnectionString,
+            """
+            CREATE TABLE ordering.future_orders (
+                id SERIAL PRIMARY KEY,
+                label TEXT NOT NULL
+            );
+            """
         );
 
-        var results = await probe.RunAllAsync(
-            async (context, connection, ct) =>
-            {
-                await using var cmd = new NpgsqlCommand(
-                    "INSERT INTO probe_notes (note) VALUES (@note);",
-                    connection
-                );
-                cmd.Parameters.AddWithValue(
-                    "note",
-                    context.Database.CurrentTransaction is null ? "no-ef-tx" : "with-ef-tx"
-                );
-                await cmd.ExecuteNonQueryAsync(ct);
-            }
+        // Tenant role can DML and use sequences on both pre-existing and post-grant tables.
+        await ExecuteNonQueryAsync(
+            db.TenantRoleConnectionString,
+            """
+            INSERT INTO ordering.existing_orders (label) VALUES ('before-grant');
+            UPDATE ordering.existing_orders SET label = 'updated' WHERE label = 'before-grant';
+            INSERT INTO ordering.future_orders (label) VALUES ('after-grant');
+            """
         );
 
-        results.Should().HaveCount(12);
-        results.Should().OnlyContain(r => r.LockTimeoutAfter == r.LockTimeoutBefore);
-        results
-            .Select(r => r.Mode)
-            .Distinct()
+        // System role can SELECT from both tables, and cannot INSERT.
+        (
+            await ExecuteScalarLongAsync(
+                db.SystemRoleConnectionString,
+                "SELECT COUNT(*) FROM ordering.existing_orders;"
+            )
+        )
             .Should()
-            .BeEquivalentTo(CallerTransactionProbe.AllModes);
-        results
-            .Select(r => r.IsolationLevel)
-            .Distinct()
+            .Be(1);
+        (
+            await ExecuteScalarLongAsync(
+                db.SystemRoleConnectionString,
+                "SELECT COUNT(*) FROM ordering.future_orders;"
+            )
+        )
             .Should()
-            .BeEquivalentTo(CallerTransactionProbe.AllIsolationLevels);
+            .Be(1);
 
-        // Verify RawConnection specifically leaves DbContext.Database.CurrentTransaction null.
-        await probe.RunAsync(
-            CallerTransactionMode.RawConnection,
-            IsolationLevel.ReadCommitted,
-            (context, _, _) =>
-            {
-                context.Database.CurrentTransaction.Should().BeNull();
-                return Task.CompletedTask;
-            }
-        );
+        var systemInsert = async () =>
+            await ExecuteNonQueryAsync(
+                db.SystemRoleConnectionString,
+                "INSERT INTO ordering.future_orders (label) VALUES ('denied');"
+            );
+        var systemInsertEx = await systemInsert.Should().ThrowAsync<PostgresException>();
+        systemInsertEx.Which.SqlState.Should().Be("42501");
 
-        var committedCount = await ExecuteScalarLongAsync(
-            db.AdminConnectionString,
-            "SELECT COUNT(*) FROM probe_notes;"
-        );
-        committedCount.Should().Be(12);
+        // Tenant role cannot CREATE objects in the non-public schema.
+        var tenantCreate = async () =>
+            await ExecuteNonQueryAsync(
+                db.TenantRoleConnectionString,
+                "CREATE TABLE ordering.unauthorized_table (id INT);"
+            );
+        var tenantCreateEx = await tenantCreate.Should().ThrowAsync<PostgresException>();
+        tenantCreateEx.Which.SqlState.Should().Be("42501");
     }
 
     [Fact]
-    public async Task CallerTransactionProbe_FailsWhenDelegateAltersLockTimeoutWithoutRestoring()
+    public async Task PgbouncerContainerFixture_CreateAndDropDatabaseAsync_RemovesDatabaseFromPgDatabase()
     {
-        await using var db = await fixture.CreateDatabaseAsync();
-        var probe = new CallerTransactionProbe<ProbeDbContext>(
-            db.AdminConnectionString,
-            options => new ProbeDbContext(options)
+        var dbName = await pgbouncer.CreateDatabaseAsync();
+
+        var existsBeforeDrop = await ExecuteScalarBoolAsync(
+            pgbouncer.BuildAdminConnectionString("postgres"),
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = @name);",
+            new Dictionary<string, object?> { ["name"] = dbName }
         );
+        existsBeforeDrop.Should().BeTrue();
 
-        var run = async () =>
-            await probe.RunAsync(
-                CallerTransactionMode.BeginTransactionAsync,
-                IsolationLevel.ReadCommitted,
-                async (_, connection, ct) =>
-                {
-                    await using var cmd = new NpgsqlCommand(
-                        "SET LOCAL lock_timeout = '1234ms';",
-                        connection
-                    );
-                    await cmd.ExecuteNonQueryAsync(ct);
-                }
-            );
-
-        await run.Should().ThrowAsync<InvalidOperationException>().WithMessage("*lock_timeout*");
-    }
-
-    [Fact]
-    public async Task CallerTransactionProbe_FailsWhenDelegateLeavesTransactionAborted()
-    {
-        await using var db = await fixture.CreateDatabaseAsync();
-        var probe = new CallerTransactionProbe<ProbeDbContext>(
-            db.AdminConnectionString,
-            options => new ProbeDbContext(options)
+        var proxyPing = await ExecuteScalarLongAsync(
+            pgbouncer.BuildPgBouncerConnectionString(dbName),
+            "SELECT 1;"
         );
+        proxyPing.Should().Be(1);
 
-        var run = async () =>
-            await probe.RunAsync(
-                CallerTransactionMode.UseTransactionAsync,
-                IsolationLevel.ReadCommitted,
-                async (_, connection, ct) =>
-                {
-                    try
-                    {
-                        await using var cmd = new NpgsqlCommand(
-                            "SELECT * FROM nonexistent_table_aborts_tx;",
-                            connection
-                        );
-                        await cmd.ExecuteNonQueryAsync(ct);
-                    }
-                    catch (PostgresException)
-                    {
-                        // Swallow the error without rolling back to a savepoint, leaving the
-                        // transaction aborted.
-                    }
-                }
-            );
+        await pgbouncer.DropDatabaseAsync(dbName);
 
-        var ex = await run.Should().ThrowAsync<PostgresException>();
-        ex.Which.SqlState.Should().Be("25P02");
+        var existsAfterDrop = await ExecuteScalarBoolAsync(
+            pgbouncer.BuildAdminConnectionString("postgres"),
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = @name);",
+            new Dictionary<string, object?> { ["name"] = dbName }
+        );
+        existsAfterDrop.Should().BeFalse();
     }
 
     private static async Task ExecuteNonQueryAsync(string connectionString, string sql)
@@ -529,7 +462,4 @@ public sealed class PostgresHarnessSelfTests(PostgresContainerFixture fixture)
         var result = await command.ExecuteScalarAsync();
         return Convert.ToBoolean(result, System.Globalization.CultureInfo.InvariantCulture);
     }
-
-    private sealed class ProbeDbContext(DbContextOptions<ProbeDbContext> options)
-        : DbContext(options);
 }

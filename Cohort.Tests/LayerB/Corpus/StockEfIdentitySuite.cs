@@ -538,7 +538,7 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
                             expectedRecordKey: "10",
                             expectedTenantId: null,
                             expectedReason: "Litigation hold on user claim",
-                            cancellationToken
+                            cancellationToken: cancellationToken
                         ),
                         "Active hold on AspNetUserClaims"
                     );

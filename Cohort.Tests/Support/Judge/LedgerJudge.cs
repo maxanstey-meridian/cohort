@@ -8,10 +8,10 @@ public sealed record ExpectedEntitySummary(
     string Category,
     string Strategy,
     long Affected,
-    long Held,
-    long Blocked,
-    long Deferred,
-    long NullAnchor,
+    long Held = 0,
+    long Blocked = 0,
+    long Deferred = 0,
+    long NullAnchor = 0,
     IReadOnlyCollection<string>? ExpectedRecordKeys = null
 );
 
@@ -237,7 +237,19 @@ public sealed class LedgerJudge
                     reader.GetInt64(6),
                     reader.GetInt64(7)
                 );
-                actualByEntity[summary.EntityId] = summary;
+                if (!actualByEntity.TryAdd(summary.EntityId, summary))
+                {
+                    mismatches.Add(
+                        new JudgeMismatch(
+                            tableDisplay,
+                            $"run_id={expected.RunId}, entity_id={summary.EntityId}",
+                            "entity_id",
+                            "1 summary row per (run_id, entity_id)",
+                            "duplicate summary row",
+                            $"Found duplicate entity summary row for entity '{summary.EntityId}' in run '{expected.RunId}'."
+                        )
+                    );
+                }
             }
         }
 

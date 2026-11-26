@@ -2,14 +2,13 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
-using Npgsql;
-using NSubstitute;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Oracle;
 
@@ -211,8 +210,9 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Fk_No_Action()
     {
-        // Parent 1 is due while its referencing child rows are not; parent 2 is due together
-        // with its referencing child row, so the sweep must retire the child first.
+        // Parent 1 is due while its non-deferrable referencing child row is not; parent 2 is due
+        // together with its referencing child row so the sweep must retire the child first;
+        // parent 3 is due while its DEFERRABLE INITIALLY DEFERRED referencing child row is not.
         await using var scenario = await CreateScenarioAsync<FkNoActionContext>(
             RuleProvider(
                 (
@@ -221,6 +221,10 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
                 ),
                 (
                     "fk-no-action-child",
+                    new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "fk-no-action-deferred-child",
                     new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge)
                 ),
                 (
@@ -236,6 +240,7 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
                     .AddRange([
                         new FkNoActionParent { Id = 1, Anchor = _dueAnchor },
                         new FkNoActionParent { Id = 2, Anchor = _dueAnchor },
+                        new FkNoActionParent { Id = 3, Anchor = _dueAnchor },
                     ]);
                 context
                     .Set<FkNoActionChild>()
@@ -254,30 +259,63 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
                         },
                     ]);
                 context
+                    .Set<FkNoActionDeferredChild>()
+                    .Add(
+                        new FkNoActionDeferredChild
+                        {
+                            Id = 1,
+                            ParentId = 3,
+                            Anchor = _notDueAnchor,
+                        }
+                    );
+                context
                     .Set<FkNoActionOther>()
                     .AddRange([
                         new FkNoActionOther { Id = 1, Anchor = _dueAnchor },
                         new FkNoActionOther { Id = 2, Anchor = _notDueAnchor },
                     ]);
                 await context.SaveChangesAsync();
+            },
+            adjustSchemaAsync: async database =>
+            {
+                // EF Core cannot declare DEFERRABLE INITIALLY DEFERRED in the model; replace the
+                // generated constraint with a deferred ON DELETE NO ACTION foreign key.
+                await ExecuteSqlAsync(
+                    database.AdminConnectionString,
+                    """
+                    ALTER TABLE oracle_fk_no_action_deferred_child
+                        DROP CONSTRAINT "FK_oracle_fk_no_action_deferred_child_parent";
+                    ALTER TABLE oracle_fk_no_action_deferred_child
+                        ADD CONSTRAINT "FK_oracle_fk_no_action_deferred_child_parent"
+                        FOREIGN KEY ("ParentId")
+                        REFERENCES oracle_fk_no_action_parent ("Id")
+                        ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED;
+                    """
+                );
             }
         );
 
         var result = await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        // Parent 1 is blocked at the NO ACTION constraint's check time and survives in place;
-        // parent 2 purges once its referencing child row retired first; unrelated rows are
-        // neither lost nor left behind.
+        // Parents 1 and 3 are blocked at their NO ACTION constraints' check times (statement time
+        // for parent 1, transaction check for deferred parent 3) and survive in place; parent 2
+        // purges once its referencing child row retired first; unrelated rows are neither lost
+        // nor left behind.
         result
             .Counts.Should()
             .Contain(count =>
                 count.EntityType == typeof(FkNoActionParent)
                 && count.Affected == 1
-                && count.BlockedCount == 1
+                && count.BlockedCount == 2
             );
         result
             .Counts.Should()
             .Contain(count => count.EntityType == typeof(FkNoActionChild) && count.Affected == 1);
+        result
+            .Counts.Should()
+            .Contain(count =>
+                count.EntityType == typeof(FkNoActionDeferredChild) && count.Affected == 0
+            );
         result
             .Counts.Should()
             .Contain(count => count.EntityType == typeof(FkNoActionOther) && count.Affected == 1);
@@ -286,13 +324,19 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
         await AssertTableStateAsync(
             scenario.Judge,
             "oracle_fk_no_action_parent",
-            [PresentRow(Row(1)), RowExpectation.Purged(Row(2))],
+            [PresentRow(Row(1)), RowExpectation.Purged(Row(2)), PresentRow(Row(3))],
             strictRowCount: true
         );
         await AssertTableStateAsync(
             scenario.Judge,
             "oracle_fk_no_action_child",
             [PresentRow(Row(1)), RowExpectation.Purged(Row(2))],
+            strictRowCount: true
+        );
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_fk_no_action_deferred_child",
+            [PresentRow(Row(1))],
             strictRowCount: true
         );
         await AssertTableStateAsync(
@@ -625,166 +669,29 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
 
     // --- Helpers. ---
 
-    private static IRetentionRuleProvider RuleProvider(
+    private static StaticRuleProvider RuleProvider(
         params (string Category, RetentionRule? Rule)[] rules
-    )
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        foreach (var (category, rule) in rules)
-        {
-            provider
-                .ResolveAsync(
-                    Arg.Is<RetentionResolutionContext>(context => context.Category == category),
-                    Arg.Any<CancellationToken>()
-                )
-                .Returns(rule);
-        }
+    ) => new(rules);
 
-        return provider;
-    }
-
-    private async Task<Scenario<TContext>> CreateScenarioAsync<TContext>(
+    private Task<OracleScenario<TContext>> CreateScenarioAsync<TContext>(
         IRetentionRuleProvider ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
         Func<TContext, Task> seedAsync,
         Func<TestPostgresDatabase, Task>? adjustSchemaAsync = null
     )
-        where TContext : DbContext
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<TContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<TContext>(configureOptions);
-            services.AddSingleton(ruleProvider);
-
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context = scope.Value.ServiceProvider.GetRequiredService<TContext>();
-            await context.Database.EnsureCreatedAsync();
-            if (adjustSchemaAsync is not null)
-            {
-                await adjustSchemaAsync(database);
-            }
-
-            await seedAsync(context);
-
-            return new Scenario<TContext>(database, provider, scope.Value, context);
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
-
-    private static async Task AssertTableStateAsync(
-        TablePostStateJudge judge,
-        string table,
-        IReadOnlyList<RowExpectation> expectations,
-        bool strictRowCount = false
-    )
-    {
-        var schema = table.Contains('.', StringComparison.Ordinal)
-            ? table[..table.IndexOf('.', StringComparison.Ordinal)]
-            : "public";
-        var tableName = table.Contains('.', StringComparison.Ordinal)
-            ? table[(table.IndexOf('.', StringComparison.Ordinal) + 1)..]
-            : table;
-        var judgement = await judge.VerifyAsync(schema, tableName, expectations, strictRowCount);
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
-    }
-
-    private static async Task ExecuteSqlAsync(string connectionString, string sql)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync();
-    }
-
-    private static Dictionary<string, object?> Row(int id) => new() { ["Id"] = id };
-
-    private static RowExpectation PresentRow(Dictionary<string, object?> keyValues) =>
-        RowExpectation.Present(keyValues, Columns());
+        where TContext : DbContext =>
+        OracleScenario.CreateAsync(
+            fixture,
+            ruleProvider,
+            configureOptions,
+            seedAsync: seedAsync,
+            adjustSchemaAsync: adjustSchemaAsync
+        );
 
     private static RowExpectation PresentRow(
         Dictionary<string, object?> keyValues,
-        Dictionary<string, object?> expectedColumns
-    ) => RowExpectation.Present(keyValues, expectedColumns);
-
-    private static Dictionary<string, object?> Columns(params (string Name, object? Value)[] values)
-    {
-        var columns = new Dictionary<string, object?>();
-        foreach (var (name, value) in values)
-        {
-            columns[name] = value;
-        }
-
-        return columns;
-    }
-
-    private sealed class Scenario<TContext> : IAsyncDisposable
-        where TContext : DbContext
-    {
-        private readonly ServiceProvider _provider;
-
-        public Scenario(
-            TestPostgresDatabase database,
-            ServiceProvider provider,
-            AsyncServiceScope scope,
-            TContext context
-        )
-        {
-            _provider = provider;
-            Database = database;
-            Scope = scope;
-            Context = context;
-            Judge = new TablePostStateJudge(database.AdminConnectionString);
-        }
-
-        public TestPostgresDatabase Database { get; }
-
-        public AsyncServiceScope Scope { get; }
-
-        public TContext Context { get; }
-
-        public TablePostStateJudge Judge { get; }
-
-        public async Task<RetentionSweepResult> SweepAsync(RetentionSweepRequest request)
-        {
-            var sweep = Scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(request);
-        }
-
-        public async Task<PlaceHoldOutcome> PlaceHoldAsync(RetainedRow row, string reason)
-        {
-            var holds = Scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
-            return await holds.PlaceAsync(new PlaceHoldRequest(Guid.NewGuid(), row, reason));
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Scope.DisposeAsync();
-            await _provider.DisposeAsync();
-            await Database.DisposeAsync();
-        }
-    }
+        Dictionary<string, object?>? expectedColumns = null
+    ) => RowExpectation.Present(keyValues, expectedColumns ?? Columns());
 
     // --- Scenario entities and contexts. ---
 
@@ -883,6 +790,19 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
         public DateTimeOffset Anchor { get; set; }
     }
 
+    [RetentionEntityId("30000000-0000-0000-0000-000000000043")]
+    [Retain("fk-no-action-deferred-child", "Anchor")]
+    private sealed class FkNoActionDeferredChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public FkNoActionParent? Parent { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
     [RetentionEntityId("30000000-0000-0000-0000-000000000035")]
     [Retain("fk-no-action-other", "Anchor")]
     private sealed class FkNoActionOther
@@ -911,6 +831,17 @@ public sealed class FkGraphOracleTests(PostgresContainerFixture fixture)
                     .WithMany()
                     .HasForeignKey(e => e.ParentId)
                     .OnDelete(DeleteBehavior.NoAction);
+            });
+            modelBuilder.Entity<FkNoActionDeferredChild>(entity =>
+            {
+                entity.ToTable("oracle_fk_no_action_deferred_child");
+                entity.HasKey(e => e.Id);
+                entity
+                    .HasOne(e => e.Parent)
+                    .WithMany()
+                    .HasForeignKey(e => e.ParentId)
+                    .OnDelete(DeleteBehavior.NoAction)
+                    .HasConstraintName("FK_oracle_fk_no_action_deferred_child_parent");
             });
             modelBuilder.Entity<FkNoActionOther>(entity =>
             {

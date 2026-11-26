@@ -163,6 +163,40 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         return stderr;
     }
 
+    public async Task GrantSchemaPrivilegesAsync(
+        string databaseName,
+        string schema,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
+
+        var dbAdminConnectionString = BuildConnectionString(databaseName);
+        await using var connection = new NpgsqlConnection(dbAdminConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        var quotedSchema = QuoteIdentifier(schema);
+        var quotedMigrator = QuoteIdentifier(MigratorRole);
+        var quotedTenant = QuoteIdentifier(TenantRole);
+        var quotedSystem = QuoteIdentifier(SystemRole);
+        var quotedAdmin = QuoteIdentifier(_adminUser ?? "postgres");
+
+        var sql = BuildSchemaPrivilegeSql(
+            quotedSchema,
+            quotedMigrator,
+            quotedTenant,
+            quotedSystem,
+            quotedAdmin
+        );
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+
+        await connection.CloseAsync();
+        NpgsqlConnection.ClearPool(connection);
+    }
+
     internal async Task DropDatabaseAsync(
         string databaseName,
         CancellationToken cancellationToken = default
@@ -244,30 +278,14 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
 
         var sql = $"""
             ALTER SCHEMA public OWNER TO {quotedMigrator};
-            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-            REVOKE CREATE ON SCHEMA public FROM {quotedTenant};
-            REVOKE CREATE ON SCHEMA public FROM {quotedSystem};
-
             GRANT CONNECT ON DATABASE {quotedDatabase} TO {quotedMigrator}, {quotedTenant}, {quotedSystem};
-            GRANT USAGE ON SCHEMA public TO {quotedTenant}, {quotedSystem};
-
-            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {quotedTenant};
-            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {quotedTenant};
-            GRANT SELECT ON ALL TABLES IN SCHEMA public TO {quotedSystem};
-
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA public
-                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {quotedTenant};
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA public
-                GRANT USAGE, SELECT ON SEQUENCES TO {quotedTenant};
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA public
-                GRANT SELECT ON TABLES TO {quotedSystem};
-
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA public
-                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {quotedTenant};
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA public
-                GRANT USAGE, SELECT ON SEQUENCES TO {quotedTenant};
-            ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA public
-                GRANT SELECT ON TABLES TO {quotedSystem};
+            {BuildSchemaPrivilegeSql(
+                "public",
+                quotedMigrator,
+                quotedTenant,
+                quotedSystem,
+                quotedAdmin
+            )}
             """;
 
         await using var command = new NpgsqlCommand(sql, connection);
@@ -276,6 +294,38 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         await connection.CloseAsync();
         NpgsqlConnection.ClearPool(connection);
     }
+
+    private static string BuildSchemaPrivilegeSql(
+        string quotedSchema,
+        string quotedMigrator,
+        string quotedTenant,
+        string quotedSystem,
+        string quotedAdmin
+    ) => $"""
+        REVOKE CREATE ON SCHEMA {quotedSchema} FROM PUBLIC;
+        REVOKE CREATE ON SCHEMA {quotedSchema} FROM {quotedTenant};
+        REVOKE CREATE ON SCHEMA {quotedSchema} FROM {quotedSystem};
+
+        GRANT USAGE ON SCHEMA {quotedSchema} TO {quotedTenant}, {quotedSystem};
+
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {quotedSchema} TO {quotedTenant};
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {quotedSchema} TO {quotedTenant};
+        GRANT SELECT ON ALL TABLES IN SCHEMA {quotedSchema} TO {quotedSystem};
+
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA {quotedSchema}
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {quotedTenant};
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA {quotedSchema}
+            GRANT USAGE, SELECT ON SEQUENCES TO {quotedTenant};
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedMigrator} IN SCHEMA {quotedSchema}
+            GRANT SELECT ON TABLES TO {quotedSystem};
+
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA {quotedSchema}
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {quotedTenant};
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA {quotedSchema}
+            GRANT USAGE, SELECT ON SEQUENCES TO {quotedTenant};
+        ALTER DEFAULT PRIVILEGES FOR ROLE {quotedAdmin} IN SCHEMA {quotedSchema}
+            GRANT SELECT ON TABLES TO {quotedSystem};
+        """;
 
     private async Task TerminateDatabaseConnectionsAsync(
         string databaseName,

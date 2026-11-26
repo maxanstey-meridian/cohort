@@ -20,7 +20,8 @@ namespace Cohort.Domain;
 /// The number of rows deferred by a foreign-key dependency cycle or ordering constraint.
 /// </param>
 /// <param name="BlockedCount">
-/// The number of rows blocked by referencing rows under a restricting foreign key.
+/// The number of rows blocked by referencing rows under a restricting foreign key or by a protected
+/// child reachable via <c>ON DELETE CASCADE</c>.
 /// </param>
 public sealed record EntitySweepCount(
     Type EntityType,

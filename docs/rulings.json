@@ -95,9 +95,9 @@
     {
       "id": "ruling-dropped-attributes",
       "slice": "readiness",
-      "title": "Exactly eleven marker attributes form the public attribute surface",
-      "summary": "RetentionRecordId, HeldWith, and HeldWithReferencing are dropped in favour of native PostgreSQL key encoding and per-row holds.",
-      "rule": "Cohort exposes only Retain, RetentionEntityId, ExemptFromRetention, Anonymise, AnonymiseWith, ErasureSubject, RetentionTenant, RetentionSoftDelete, RetentionDeletedAt, RetentionAnonymisedAt, and RetentionTenantless; single and composite PostgreSQL primary keys are encoded natively via cohort_key_text and holds are strictly per-row plus pg_constraint cascade blocking."
+      "title": "Exactly nine marker attributes form the public attribute surface",
+      "summary": "RetentionRecordId, HeldWith, HeldWithReferencing, RetentionSoftDelete, and RetentionDeletedAt are dropped in favour of native PostgreSQL key encoding, per-row holds, and composition-root soft-delete writers.",
+      "rule": "Cohort exposes only Retain, RetentionEntityId, ExemptFromRetention, Anonymise, AnonymiseWith, ErasureSubject, RetentionTenant, RetentionAnonymisedAt, and RetentionTenantless; single and composite PostgreSQL primary keys are encoded natively via cohort_key_text, soft-delete columns are configured via SoftDeleteWriters and CohortOptionsBuilder, and holds are strictly per-row plus pg_constraint cascade blocking."
     },
     {
       "id": "ruling-soft-delete-config",
@@ -123,9 +123,9 @@
     {
       "id": "ruling-erasure-strict",
       "slice": "erasure",
-      "title": "Erasure never soft-deletes and records per-table counts only",
-      "summary": "AllowSoftDeleteAsErasure is dropped, and the erasure ledger never stores erased row keys.",
-      "rule": "Erasure always purges matching rows (or anonymises them when the entity has anonymise members), even when the entity's retention rule uses RetentionStrategy.SoftDelete, and records only per-table counts in the erasure ledger without storing erased row keys."
+      "title": "Erasure never soft-deletes, yields to positive LegalMin, and records per-table counts only",
+      "summary": "AllowSoftDeleteAsErasure is dropped, positive LegalMin protects rows from erasure, and the erasure ledger never stores erased row keys.",
+      "rule": "Erasure always purges matching rows (or anonymises them when the entity has anonymise members), even when the entity's retention rule uses RetentionStrategy.SoftDelete, protects any row whose anchor is still within a positive RetentionRule.LegalMin period, and records only per-table counts in the erasure ledger without storing erased row keys."
     }
   ]
 }

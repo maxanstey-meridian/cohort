@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using DotNet.Testcontainers.Networks;
@@ -16,6 +17,9 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
     public const string PgbouncerNetworkAlias = "cohort-runtime-oracle-pgbouncer";
 
     private readonly SemaphoreSlim _startGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, byte> _createdDatabases = new(
+        StringComparer.Ordinal
+    );
 
     private INetwork? _network;
     private PostgreSqlContainer? _postgres;
@@ -28,6 +32,14 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
 
     public async Task DisposeAsync()
     {
+        if (_postgres is not null)
+        {
+            foreach (var databaseName in _createdDatabases.Keys.ToArray())
+            {
+                await DropDatabaseAsync(databaseName);
+            }
+        }
+
         if (_pgbouncer is not null)
         {
             await _pgbouncer.DisposeAsync();
@@ -89,7 +101,6 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
             // AUTH_TYPE scram-sha-256 keeps the plain password in the generated userlist so
             // PgBouncer can authenticate upstream to a SCRAM-requiring PostgreSQL 17 server.
             _pgbouncer = new ContainerBuilder(PgBouncerImage)
-                .WithImage(PgBouncerImage)
                 .WithNetwork(_network)
                 .WithNetworkAliases(PgbouncerNetworkAlias)
                 .WithPortBinding(5432, true)
@@ -134,7 +145,31 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         );
         await command.ExecuteNonQueryAsync(cancellationToken);
 
+        _createdDatabases.TryAdd(databaseName, 0);
         return databaseName;
+    }
+
+    public async Task DropDatabaseAsync(
+        string databaseName,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
+
+        _createdDatabases.TryRemove(databaseName, out _);
+
+        if (_postgres is null)
+        {
+            return;
+        }
+
+        await using var connection = new NpgsqlConnection(BuildAdminConnectionString("postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"DROP DATABASE IF EXISTS {PostgresContainerFixture.QuoteIdentifier(databaseName)} WITH (FORCE);",
+            connection
+        );
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     public string BuildAdminConnectionString(string databaseName) =>

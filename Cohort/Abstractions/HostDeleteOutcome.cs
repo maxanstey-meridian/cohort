@@ -5,11 +5,15 @@ namespace Cohort.Application;
 /// </summary>
 public enum HostDeleteOutcome
 {
-    /// <summary>None of the target rows were held and the host delete action ran.</summary>
+    /// <summary>
+    /// None of the target rows (or cascade-reachable retained children) were protected by an active
+    /// hold or positive legal-minimum retention period, and the host delete action ran.
+    /// </summary>
     Executed = 0,
 
     /// <summary>
-    /// At least one target row was held and the host delete action was suppressed.
+    /// At least one target row (or cascade-reachable retained child) was protected by an active
+    /// hold or positive legal-minimum retention period, and the host delete action was suppressed.
     /// </summary>
     Protected = 1,
 }

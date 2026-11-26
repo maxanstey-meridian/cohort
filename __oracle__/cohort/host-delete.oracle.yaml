@@ -24,11 +24,11 @@ rows:
   - id: api_port_host_delete_guard_execute_async
     where: Cohort/Abstractions/IHostDeleteGuard.cs
     status: shortfall
-    when: "AddCohort<TestDbContext> is configured and the harness resolves IHostDeleteGuard from the container and calls ExecuteAsync with a set of RetainedRow targets and a delete action to run."
-    expect: "exit 0; ExecuteAsync checks each target row and any cascade-reachable retained child of one for an active hold or a positive LegalMin, runs the delete action once and returns HostDeleteOutcome.Executed when none is protected, and runs no delete action and returns HostDeleteOutcome.Protected when any is held or inside a positive LegalMin."
+    when: "AddCohort<TestDbContext> is configured and the harness resolves IHostDeleteGuard from the container and calls ExecuteAsync(rows, deleteAction, tenant, cancellationToken) with a set of RetainedRow targets, a delete action to run, and an optional TenantContext? tenant = null (omitted in single-tenant runs, or populated with Jurisdiction and Tags in multi-tenant runs)."
+    expect: "exit 0; ExecuteAsync forwards the supplied TenantContext? (or null when omitted) into RetentionResolutionContext when calling IRetentionRuleProvider.ResolveAsync for LegalMin checks, checks each target row and any cascade-reachable retained child for an active hold or a positive LegalMin, runs the delete action once and returns HostDeleteOutcome.Executed when none is protected, and runs no delete action and returns HostDeleteOutcome.Protected when any is held or inside a positive LegalMin."
     source: ruling
     sourceRef: docs/rulings.json#ruling-host-deletes
-    shortfall: "Today's only registered IHostDeleteGuard is StubHostDeleteGuard, which throws NotImplementedException with message \"Not implemented: slice 'host-delete'\" for every ExecuteAsync call, so the delete action never runs under the guard and no outcome is returned."
+    shortfall: "Today's only registered IHostDeleteGuard is StubHostDeleteGuard, which throws NotImplementedException with message \"Not implemented: slice 'host-delete'\" for every ExecuteAsync call, so the delete action never runs under the guard, no TenantContext is forwarded, and no outcome is returned."
     reason: null
     question: null
   - id: ruling_host_deletes

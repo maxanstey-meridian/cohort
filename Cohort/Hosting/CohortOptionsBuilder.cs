@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using Cohort.Application;
 using Cohort.Domain;
 
@@ -72,16 +71,17 @@ public sealed class CohortOptionsBuilder
     ) => SoftDelete(SoftDeleteWriters.TimestampOnly(deletedAtPropertyName, extraAssignments));
 
     /// <summary>
+    /// Configures the default anonymised-at property name without an update hook.
+    /// </summary>
+    public CohortOptionsBuilder Anonymise(string anonymisedAtPropertyName) =>
+        Anonymise(anonymisedAtPropertyName, (IAnonymiseUpdateHook?)null);
+
+    /// <summary>
     /// Configures the default anonymised-at property name and an optional update hook.
     /// </summary>
-    [SuppressMessage(
-        "Design",
-        "RS0027:API with optional parameter(s) should have the most parameters amongst its public overloads",
-        Justification = "Pinned v2 public API overload pair (Decision D5)."
-    )]
     public CohortOptionsBuilder Anonymise(
         string anonymisedAtPropertyName,
-        IAnonymiseUpdateHook? updateHook = null
+        IAnonymiseUpdateHook? updateHook
     )
     {
         ArgumentNullException.ThrowIfNull(anonymisedAtPropertyName);

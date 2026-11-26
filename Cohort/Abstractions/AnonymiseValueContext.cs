@@ -8,7 +8,7 @@ namespace Cohort.Domain;
 /// <param name="OriginalValue">
 /// The original property value when requested by the factory's execution mode.
 /// </param>
-/// <param name="Now">The UTC timestamp of the retirement operation.</param>
+/// <param name="Now">The timestamp of the retirement operation.</param>
 /// <param name="TenantId">The optional tenant identifier owning the row.</param>
 public sealed record AnonymiseValueContext(
     Type EntityType,

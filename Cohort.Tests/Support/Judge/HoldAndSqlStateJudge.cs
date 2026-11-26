@@ -22,10 +22,19 @@ public sealed class HoldAndSqlStateJudge
         string? expectedRecordKey = null,
         string? expectedTenantId = null,
         string? expectedReason = null,
+        DateTimeOffset? asOf = null,
+        bool requireNullTenantId = false,
         CancellationToken cancellationToken = default
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(schema);
+        if (expectedTenantId is not null && requireNullTenantId)
+        {
+            throw new ArgumentException(
+                "Cannot specify both expectedTenantId and requireNullTenantId.",
+                nameof(requireNullTenantId)
+            );
+        }
 
         var tableDisplay = $"{schema}.retention_holds";
         var keyDisplay = $"hold_id={holdId}";
@@ -57,6 +66,35 @@ public sealed class HoldAndSqlStateJudge
                     "null",
                     TablePostStateJudge.FormatValue(hold.RemovedAt),
                     "Expected hold to be active (removed_at IS NULL), but removed_at is populated."
+                )
+            );
+        }
+
+        var effectiveAsOf = asOf ?? DateTimeOffset.UtcNow;
+        if (hold.ExpiresAt is { } exp && exp <= effectiveAsOf)
+        {
+            mismatches.Add(
+                new JudgeMismatch(
+                    tableDisplay,
+                    keyDisplay,
+                    "expires_at",
+                    $"null or > {TablePostStateJudge.FormatValue(effectiveAsOf)}",
+                    TablePostStateJudge.FormatValue(exp),
+                    "Expected hold to be active (unexpired), but expires_at is at or before asOf."
+                )
+            );
+        }
+
+        if (requireNullTenantId && hold.TenantId is not null)
+        {
+            mismatches.Add(
+                new JudgeMismatch(
+                    tableDisplay,
+                    keyDisplay,
+                    "tenant_id",
+                    "null",
+                    hold.TenantId,
+                    "Expected single-tenant hold to have tenant_id IS NULL, but tenant_id is populated."
                 )
             );
         }
@@ -100,7 +138,6 @@ public sealed class HoldAndSqlStateJudge
     public async Task<JudgeResult> VerifyRemovedHoldAsync(
         string schema,
         Guid holdId,
-        DateTimeOffset? expectedRemovedAt = null,
         CancellationToken cancellationToken = default
     )
     {
@@ -139,42 +176,8 @@ public sealed class HoldAndSqlStateJudge
                 )
             );
         }
-        else if (
-            expectedRemovedAt is { } expected
-            && !TablePostStateJudge.ValuesEqual(expected, hold.RemovedAt.Value)
-        )
-        {
-            mismatches.Add(
-                new JudgeMismatch(
-                    tableDisplay,
-                    keyDisplay,
-                    "removed_at",
-                    TablePostStateJudge.FormatValue(expected),
-                    TablePostStateJudge.FormatValue(hold.RemovedAt.Value),
-                    "Expected repeat removal to preserve the original removed_at timestamp."
-                )
-            );
-        }
 
         return JudgeResult.FromMismatches(mismatches);
-    }
-
-    public Task<JudgeResult> VerifyRepeatRemovalPreservedAsync(
-        string schema,
-        Guid holdId,
-        DateTimeOffset firstRemovedAt,
-        CancellationToken cancellationToken = default
-    ) => VerifyRemovedHoldAsync(schema, holdId, firstRemovedAt, cancellationToken);
-
-    public async Task<DateTimeOffset?> GetHoldRemovedAtAsync(
-        string schema,
-        Guid holdId,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-        var hold = await ReadHoldAsync(schema, holdId, cancellationToken);
-        return hold?.RemovedAt;
     }
 
     public async Task<JudgeResult> AssertStatementBlockedWithSqlStateAsync(
@@ -339,6 +342,14 @@ public sealed class HoldAndSqlStateJudge
             return null;
         }
 
+        var expiresAtRaw = reader.IsDBNull(6) ? null : reader.GetValue(6);
+        DateTimeOffset? expiresAt = TablePostStateJudge.TryConvertTimestamp(
+            expiresAtRaw,
+            out var parsedExpiresAt
+        )
+            ? parsedExpiresAt
+            : null;
+
         var removedAtRaw = reader.IsDBNull(7) ? null : reader.GetValue(7);
         DateTimeOffset? removedAt = TablePostStateJudge.TryConvertTimestamp(
             removedAtRaw,
@@ -353,6 +364,7 @@ public sealed class HoldAndSqlStateJudge
             reader.GetString(2),
             reader.IsDBNull(3) ? null : reader.GetString(3),
             reader.IsDBNull(4) ? null : reader.GetString(4),
+            expiresAt,
             removedAt
         );
     }
@@ -387,6 +399,7 @@ public sealed class HoldAndSqlStateJudge
         string RecordKey,
         string? TenantId,
         string? Reason,
+        DateTimeOffset? ExpiresAt,
         DateTimeOffset? RemovedAt
     );
 }

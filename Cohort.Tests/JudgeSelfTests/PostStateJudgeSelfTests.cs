@@ -2,10 +2,10 @@ using ArchUnitNET.Domain;
 using ArchUnitNET.Loader;
 using ArchUnitNET.xUnit;
 using Cohort.Domain;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
-using Npgsql;
 using Xunit;
 using static ArchUnitNET.Fluent.ArchRuleDefinition;
 
@@ -40,6 +40,27 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
     }
 
     [Fact]
+    public void TestRepoPaths_HasZeroDependencyOnCohortAssembly()
+    {
+        var repoPathTypes = Types()
+            .That()
+            .Are(typeof(TestRepoPaths))
+            .As("Cohort.Tests.Support.TestRepoPaths");
+
+        var cohortTypes = Types().That().ResideInAssembly(typeof(HoldGuard).Assembly).As("Cohort");
+
+        repoPathTypes.GetObjects(_judgeAndCohortArchitecture).Should().NotBeEmpty();
+        cohortTypes.GetObjects(_judgeAndCohortArchitecture).Should().NotBeEmpty();
+
+        Types()
+            .That()
+            .Are(repoPathTypes)
+            .Should()
+            .NotDependOnAny(cohortTypes)
+            .Check(_judgeAndCohortArchitecture);
+    }
+
+    [Fact]
     public async Task TablePostStateJudge_GreenPath_MatchesPresentPurgedSoftDeletedAndAnonymised()
     {
         await using var db = await postgres.CreateDatabaseAsync();
@@ -47,7 +68,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var deletedAt = new DateTimeOffset(2026, 5, 1, 12, 0, 0, TimeSpan.Zero);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -114,9 +135,8 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var activeHoldId = Guid.NewGuid();
         var removedHoldId = Guid.NewGuid();
-        var firstRemovedAt = new DateTimeOffset(2026, 5, 3, 9, 15, 0, TimeSpan.Zero);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO public.protected_records (id, held) VALUES (1, true), (2, false);
@@ -143,26 +163,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var removedResult = await judge.VerifyRemovedHoldAsync("cohort", removedHoldId);
         removedResult.IsMatch.Should().BeTrue(removedResult.FormatDiagnostics());
-
-        var capturedRemovedAt = await judge.GetHoldRemovedAtAsync("cohort", removedHoldId);
-        capturedRemovedAt.Should().Be(firstRemovedAt);
-
-        // Simulate idempotent repeat-removal that preserves the original removed_at.
-        await ExecuteSqlAsync(
-            db.AdminConnectionString,
-            $"""
-            UPDATE cohort.retention_holds
-            SET removed_at = COALESCE(removed_at, '2026-05-04T10:00:00Z')
-            WHERE hold_id = '{removedHoldId}';
-            """
-        );
-
-        var repeatRemovalResult = await judge.VerifyRepeatRemovalPreservedAsync(
-            "cohort",
-            removedHoldId,
-            firstRemovedAt
-        );
-        repeatRemovalResult.IsMatch.Should().BeTrue(repeatRemovalResult.FormatDiagnostics());
 
         var deleteBlockedResult = await judge.AssertStatementBlockedWithSqlStateAsync(
             db.AdminConnectionString,
@@ -200,7 +200,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         var sweepRunId = Guid.NewGuid();
         var erasureRunId = Guid.NewGuid();
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO cohort.retention_runs (run_id, tenant_id, run_kind, status, started_at, completed_at)
@@ -279,7 +279,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await using var db = await postgres.CreateDatabaseAsync();
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -306,7 +306,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
         // Bug: tenant-a's row (id=1) was purged instead of tenant-b's row (id=2).
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -344,7 +344,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await using var db = await postgres.CreateDatabaseAsync();
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -384,7 +384,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await using var db = await postgres.CreateDatabaseAsync();
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -422,7 +422,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
     public async Task PlantedBug5_ExpectedCh001OnDelete_FailsWhenDeleteSucceedsOrRaisesWrongSqlState()
     {
         await using var db = await postgres.CreateDatabaseAsync();
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             CREATE TABLE public.unprotected_records (id integer PRIMARY KEY);
@@ -478,7 +478,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await CreateLedgerSchemaAsync(db.AdminConnectionString);
 
         var runId = Guid.NewGuid();
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO cohort.retention_runs (run_id, tenant_id, run_kind, status, started_at, completed_at)
@@ -531,7 +531,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         await CreateLedgerSchemaAsync(db.AdminConnectionString);
 
         var runId = Guid.NewGuid();
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO cohort.retention_runs (run_id, tenant_id, run_kind, status, started_at, completed_at)
@@ -578,35 +578,17 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
     }
 
     [Fact]
-    public async Task HoldAndSqlStateJudge_DetectsOverwrittenRepeatRemovalAndUnexpectedBlock()
+    public async Task HoldAndSqlStateJudge_DetectsUnexpectedBlock()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await CreateHoldAndTriggerSchemaAsync(db.AdminConnectionString);
 
-        var holdId = Guid.NewGuid();
-        var originalRemovedAt = new DateTimeOffset(2026, 5, 3, 9, 15, 0, TimeSpan.Zero);
-
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
-            $"""
-            INSERT INTO public.protected_records (id, held) VALUES (1, true);
-
-            INSERT INTO cohort.retention_holds
-                (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
-            VALUES
-                ('{holdId}', 'records', '1', 'tenant-a', 'audit', '2026-05-01T00:00:00Z', NULL, '2026-05-04T10:00:00Z');
-            """
+            "INSERT INTO public.protected_records (id, held) VALUES (1, true);"
         );
 
         var judge = new HoldAndSqlStateJudge(db.AdminConnectionString);
-
-        var overwrittenResult = await judge.VerifyRepeatRemovalPreservedAsync(
-            "cohort",
-            holdId,
-            originalRemovedAt
-        );
-        overwrittenResult.IsMatch.Should().BeFalse();
-        overwrittenResult.Mismatches.Should().Contain(m => m.Column == "removed_at");
 
         var unexpectedBlockResult = await judge.AssertStatementSucceedsAsync(
             db.AdminConnectionString,
@@ -617,12 +599,214 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
     }
 
     [Fact]
+    public async Task PlantedBug8_ExpiredHold_FailsVerifyActiveHoldAsync()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await CreateHoldAndTriggerSchemaAsync(db.AdminConnectionString);
+
+        var expiredHoldId = Guid.NewGuid();
+        var boundaryExpiredHoldId = Guid.NewGuid();
+        var futureHoldId = Guid.NewGuid();
+        var asOf = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            $"""
+            INSERT INTO cohort.retention_holds
+                (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
+            VALUES
+                ('{expiredHoldId}', 'records', '1', 'tenant-a', 'expired', '2026-05-01T00:00:00Z', '2026-06-01T11:59:59Z', NULL),
+                ('{boundaryExpiredHoldId}', 'records', '2', 'tenant-a', 'boundary', '2026-05-01T00:00:00Z', '2026-06-01T12:00:00Z', NULL),
+                ('{futureHoldId}', 'records', '3', 'tenant-a', 'active', '2026-05-01T00:00:00Z', '2026-06-01T12:00:01Z', NULL);
+            """
+        );
+
+        var judge = new HoldAndSqlStateJudge(db.AdminConnectionString);
+
+        var expiredResult = await judge.VerifyActiveHoldAsync("cohort", expiredHoldId, asOf: asOf);
+        expiredResult.IsMatch.Should().BeFalse();
+        expiredResult.Mismatches.Should().Contain(m => m.Column == "expires_at");
+
+        var boundaryResult = await judge.VerifyActiveHoldAsync(
+            "cohort",
+            boundaryExpiredHoldId,
+            asOf: asOf
+        );
+        boundaryResult.IsMatch.Should().BeFalse();
+        boundaryResult.Mismatches.Should().Contain(m => m.Column == "expires_at");
+
+        var futureResult = await judge.VerifyActiveHoldAsync("cohort", futureHoldId, asOf: asOf);
+        futureResult.IsMatch.Should().BeTrue(futureResult.FormatDiagnostics());
+    }
+
+    [Fact]
+    public async Task PlantedBug9_SingleTenantHoldWithNonNullTenantId_FailsVerifyActiveHoldAsync()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await CreateHoldAndTriggerSchemaAsync(db.AdminConnectionString);
+
+        var nonNullTenantHoldId = Guid.NewGuid();
+        var nullTenantHoldId = Guid.NewGuid();
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            $"""
+            INSERT INTO cohort.retention_holds
+                (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
+            VALUES
+                ('{nonNullTenantHoldId}', 'records', '1', 'tenant-a', 'litigation', '2026-05-01T00:00:00Z', NULL, NULL),
+                ('{nullTenantHoldId}', 'records', '2', NULL, 'litigation', '2026-05-01T00:00:00Z', NULL, NULL);
+            """
+        );
+
+        var judge = new HoldAndSqlStateJudge(db.AdminConnectionString);
+
+        var nonNullResult = await judge.VerifyActiveHoldAsync(
+            "cohort",
+            nonNullTenantHoldId,
+            requireNullTenantId: true
+        );
+        nonNullResult.IsMatch.Should().BeFalse();
+        nonNullResult
+            .Mismatches.Should()
+            .Contain(m =>
+                m.Column == "tenant_id" && m.Expected == "null" && m.Actual == "tenant-a"
+            );
+
+        var nullResult = await judge.VerifyActiveHoldAsync(
+            "cohort",
+            nullTenantHoldId,
+            requireNullTenantId: true
+        );
+        nullResult.IsMatch.Should().BeTrue(nullResult.FormatDiagnostics());
+
+        var conflictingAct = () =>
+            judge.VerifyActiveHoldAsync(
+                "cohort",
+                nullTenantHoldId,
+                expectedTenantId: "tenant-a",
+                requireNullTenantId: true
+            );
+        await conflictingAct.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task PlantedBug10_DuplicateLedgerEntitySummaryRows_FailsLedgerJudge()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            """
+            CREATE SCHEMA cohort_dup;
+
+            CREATE TABLE cohort_dup.retention_runs (
+                run_id uuid PRIMARY KEY,
+                tenant_id text NULL,
+                run_kind text NOT NULL,
+                status text NOT NULL,
+                started_at timestamptz NOT NULL,
+                completed_at timestamptz NULL
+            );
+
+            CREATE TABLE cohort_dup.retention_run_entity_summaries (
+                run_id uuid NOT NULL,
+                entity_id text NOT NULL,
+                category text NOT NULL,
+                strategy text NOT NULL,
+                affected bigint NOT NULL,
+                held bigint NOT NULL,
+                blocked bigint NOT NULL,
+                deferred bigint NOT NULL,
+                null_anchor bigint NOT NULL
+            );
+
+            CREATE TABLE cohort_dup.retention_run_rows (
+                run_id uuid NOT NULL,
+                entity_id text NOT NULL,
+                record_key text NOT NULL
+            );
+            """
+        );
+
+        var runId = Guid.NewGuid();
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            $"""
+            INSERT INTO cohort_dup.retention_runs (run_id, tenant_id, run_kind, status, started_at, completed_at)
+            VALUES ('{runId}', 'tenant-a', 'sweep', 'completed', '2026-05-01T02:00:00Z', '2026-05-01T02:01:00Z');
+
+            INSERT INTO cohort_dup.retention_run_entity_summaries
+                (run_id, entity_id, category, strategy, affected, held, blocked, deferred, null_anchor)
+            VALUES
+                ('{runId}', 'invoices', 'financial', 'purge', 1, 0, 0, 0, 0),
+                ('{runId}', 'invoices', 'financial', 'purge', 1, 0, 0, 0, 0);
+            """
+        );
+
+        var judge = new LedgerJudge(db.AdminConnectionString);
+        var result = await judge.VerifyRunAsync(
+            "cohort_dup",
+            new ExpectedRetentionRun(
+                runId,
+                "tenant-a",
+                "sweep",
+                "completed",
+                RequireCompletedAt: true,
+                [new ExpectedEntitySummary("invoices", "financial", "purge", Affected: 1)]
+            )
+        );
+
+        result.IsMatch.Should().BeFalse();
+        result
+            .Mismatches.Should()
+            .Contain(m => m.Column == "entity_id" && m.Actual == "duplicate summary row");
+    }
+
+    [Fact]
+    public async Task PlantedBug11_DuplicateExpectationKeysUnderStrictRowCount_FailsTablePostStateJudge()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            """
+            INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
+            VALUES
+                (1, 'tenant-a', 'alice@example.test', false, NULL, NULL),
+                (2, 'tenant-a', 'unaccounted@example.test', false, NULL, NULL);
+            """
+        );
+
+        var judge = new TablePostStateJudge(db.AdminConnectionString);
+        var result = await judge.VerifyAsync(
+            "public",
+            "records",
+            [
+                RowExpectation.Present(
+                    new Dictionary<string, object?> { ["id"] = 1 },
+                    new Dictionary<string, object?> { ["email"] = "alice@example.test" }
+                ),
+                RowExpectation.Present(
+                    new Dictionary<string, object?> { ["id"] = 1 },
+                    new Dictionary<string, object?> { ["email"] = "alice@example.test" }
+                ),
+            ],
+            strictRowCount: true
+        );
+
+        result.IsMatch.Should().BeFalse();
+        result.Mismatches.Should().Contain(m => m.Actual == "duplicate expectation key");
+        result.Mismatches.Should().Contain(m => m.Column == "COUNT(*)");
+    }
+
+    [Fact]
     public async Task TablePostStateJudge_DetectsPresentColumnValueMismatchAndSoftDeletedEarlierThanMin()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await CreateJudgeSampleTablesAsync(db.AdminConnectionString);
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             """
             INSERT INTO public.records (id, tenant_id, email, is_deleted, deleted_at, anonymised_at)
@@ -677,7 +861,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         var activeHoldId = Guid.NewGuid();
         var removedHoldId = Guid.NewGuid();
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO cohort.retention_holds
@@ -728,7 +912,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         var mismatchedRunId = Guid.NewGuid();
         var invertedTimestampsRunId = Guid.NewGuid();
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             db.AdminConnectionString,
             $"""
             INSERT INTO cohort.retention_runs (run_id, tenant_id, run_kind, status, started_at, completed_at)
@@ -794,7 +978,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
     private static async Task CreateJudgeSampleTablesAsync(string connectionString)
     {
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             connectionString,
             """
             CREATE TABLE public.records (
@@ -816,7 +1000,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
     private static async Task CreateHoldAndTriggerSchemaAsync(string connectionString)
     {
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             connectionString,
             """
             CREATE SCHEMA IF NOT EXISTS cohort;
@@ -865,7 +1049,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
     private static async Task CreateLedgerSchemaAsync(string connectionString)
     {
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             connectionString,
             """
             CREATE SCHEMA IF NOT EXISTS cohort;
@@ -912,7 +1096,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         var entityId = Guid.NewGuid();
         var tenantId = Guid.NewGuid();
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             database.MigratorConnectionString,
             $"""
             CREATE SCHEMA cohort_uuid;
@@ -1013,13 +1197,5 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
             )
         );
         ledgerResult.IsMatch.Should().BeTrue(ledgerResult.FormatDiagnostics());
-    }
-
-    private static async Task ExecuteSqlAsync(string connectionString, string sql)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync();
     }
 }

@@ -2,8 +2,8 @@ namespace Cohort.Domain;
 
 /// <summary>Reports the outcome of a data-subject erasure request.</summary>
 /// <param name="SweepId">The unique identifier for the erasure run.</param>
-/// <param name="StartedAt">The UTC timestamp when the erasure began.</param>
-/// <param name="CompletedAt">The UTC timestamp when the erasure finished.</param>
+/// <param name="StartedAt">The timestamp when the erasure began.</param>
+/// <param name="CompletedAt">The timestamp when the erasure finished.</param>
 /// <param name="Scope">The data-subject scope targeted by the erasure.</param>
 /// <param name="Counts">Per-entity row counts produced during the erasure.</param>
 /// <param name="EntityFailures">

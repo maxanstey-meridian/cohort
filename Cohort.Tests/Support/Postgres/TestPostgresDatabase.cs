@@ -1,5 +1,4 @@
 using Npgsql;
-using Respawn;
 
 namespace Cohort.Tests.Support.Postgres;
 
@@ -35,33 +34,10 @@ public sealed class TestPostgresDatabase : IAsyncDisposable
 
     public string SystemRoleConnectionString { get; }
 
-    public async Task<Respawner> CreateRespawnerAsync(
-        string[]? schemasToInclude = null,
+    public Task GrantSchemaPrivilegesAsync(
+        string schema,
         CancellationToken cancellationToken = default
-    )
-    {
-        await using var connection = new NpgsqlConnection(AdminConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        return await Respawner.CreateAsync(
-            connection,
-            new RespawnerOptions
-            {
-                DbAdapter = DbAdapter.Postgres,
-                SchemasToInclude = schemasToInclude ?? ["public"],
-            }
-        );
-    }
-
-    public async Task ResetAsync(Respawner respawner, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(respawner);
-
-        await using var connection = new NpgsqlConnection(AdminConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        await respawner.ResetAsync(connection);
-    }
+    ) => _fixture.GrantSchemaPrivilegesAsync(DatabaseName, schema, cancellationToken);
 
     public async ValueTask DisposeAsync()
     {

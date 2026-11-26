@@ -5,6 +5,7 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -34,7 +35,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     );
     private static readonly DateTimeOffset _sampleNow = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
-    // Active rows: the eleven marker attributes and the tenancy enum.
+    // Active rows: the nine marker attributes and the tenancy enum.
 
     [Fact]
     public void Api_Attr_Exempt_From_Retention()
@@ -73,10 +74,27 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     {
         var attribute = new RetentionEntityIdAttribute(_sampleEntityId.ToString());
 
-        attribute.Id.Should().Be(_sampleEntityId);
+        attribute.Id.Should().Be(_sampleEntityId.ToString());
+        typeof(RetentionEntityIdAttribute).IsSealed.Should().BeTrue();
 
-        var construct = () => new RetentionEntityIdAttribute("not-a-guid");
-        construct.Should().Throw<FormatException>();
+        var usage =
+            typeof(RetentionEntityIdAttribute).GetCustomAttribute<AttributeUsageAttribute>();
+        usage.Should().NotBeNull();
+        usage!.ValidOn.Should().Be(AttributeTargets.Class);
+        usage.Inherited.Should().BeFalse();
+        usage.AllowMultiple.Should().BeFalse();
+
+        var idProperty = typeof(RetentionEntityIdAttribute).GetProperty(
+            nameof(RetentionEntityIdAttribute.Id)
+        );
+        idProperty.Should().NotBeNull();
+        idProperty!.CanWrite.Should().BeFalse();
+
+        new RetentionEntityIdAttribute(Guid.Empty.ToString()).Id.Should().Be(Guid.Empty.ToString());
+        new RetentionEntityIdAttribute("not-a-guid").Id.Should().Be("not-a-guid");
+        new RetentionEntityIdAttribute("").Id.Should().Be("");
+        new RetentionEntityIdAttribute("   ").Id.Should().Be("   ");
+        new RetentionEntityIdAttribute(null!).Id.Should().BeNull();
     }
 
     [Fact]
@@ -262,7 +280,16 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         var hook = new ReadinessAnonymiseHook();
 
         var builder = new CohortOptionsBuilder();
+        builder.Anonymise("AnonymisedAt").Should().BeSameAs(builder);
         builder.Anonymise("AnonymisedAt", hook).Should().BeSameAs(builder);
+        builder
+            .Anonymise("AnonymisedAt", _ => [new ColumnAssignment.Increment("Version")])
+            .Should()
+            .BeSameAs(builder);
+
+        var singleArgOptions = ResolveOptions(o => o.Anonymise("AnonymisedAt"));
+        singleArgOptions.AnonymisedAtPropertyName.Should().Be("AnonymisedAt");
+        singleArgOptions.AnonymiseUpdateHook.Should().BeNull();
 
         var hookOptions = ResolveOptions(o => o.Anonymise("AnonymisedAt", hook));
         hookOptions.AnonymisedAtPropertyName.Should().Be("AnonymisedAt");
@@ -275,7 +302,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         nullHookOptions.AnonymiseUpdateHook.Should().BeNull();
 
         var delegateOptions = ResolveOptions(o =>
-            o.Anonymise("AnonymisedAt", context => [new ColumnAssignment.Increment("Version")])
+            o.Anonymise("AnonymisedAt", _ => [new ColumnAssignment.Increment("Version")])
         );
         delegateOptions.AnonymisedAtPropertyName.Should().Be("AnonymisedAt");
         delegateOptions.AnonymiseUpdateHook.Should().NotBeNull();
@@ -362,7 +389,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             );
 
         var withExtra = ResolveOptions(o =>
-            o.SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt", context =>
+            o.SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt", _ =>
                 [new ColumnAssignment.Increment("Version")]
             )
         );
@@ -389,9 +416,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .Equal(new ColumnAssignment.Set("DeletedAt", _sampleNow));
 
         var withExtra = ResolveOptions(o =>
-            o.SoftDeleteTimestampOnly("DeletedAt", context =>
-                [new ColumnAssignment.Increment("Version")]
-            )
+            o.SoftDeleteTimestampOnly("DeletedAt", _ => [new ColumnAssignment.Increment("Version")])
         );
         withExtra.SoftDeleteWriter.Should().NotBeNull();
         withExtra
@@ -437,6 +462,13 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         keyValues[0] = "mutated";
         row.KeyValues.Should().Equal("key-1", 42);
 
+        var equalRow = RetainedRow.ForKey(_sampleEntityId, _sampleTenantId, "key-1", 42);
+        row.Should().Be(equalRow, "two RetainedRow instances with equal keys are equal by value");
+        row.GetHashCode().Should().Be(equalRow.GetHashCode());
+
+        var differentRow = RetainedRow.ForKey(_sampleEntityId, _sampleTenantId, "key-2", 42);
+        row.Should().NotBe(differentRow);
+
         typeof(RetainedRow).IsSealed.Should().BeTrue();
         typeof(RetainedRow)
             .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
@@ -448,14 +480,14 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Ambiguous_Shared_Table()
+    public async Task Cap_Readiness_Ambiguous_Shared_Table()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessSharedTableContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessSharedTableContext>(
+        await AssertReadinessRefusalAsync<ReadinessSharedTableContext>(
             services,
             o => o.SingleTenant(),
             error => error.Contains(SharedTableName, StringComparison.Ordinal),
@@ -465,14 +497,35 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Duplicate_Entity_Id()
+    public async Task Cap_Readiness_Conflicting_Retain_And_Exempt()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<ReadinessConflictingRetainAndExemptContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
+        );
+
+        await AssertReadinessRefusalAsync<ReadinessConflictingRetainAndExemptContext>(
+            services,
+            o => o.SingleTenant(),
+            error =>
+                error.Contains(
+                    "ReadinessConflictingRetainAndExemptEntity",
+                    StringComparison.Ordinal
+                ),
+            "readiness must name the entity carrying both [Retain] and [ExemptFromRetention]"
+        );
+    }
+
+    [Fact]
+    [Trait("OracleStatus", "shortfall")]
+    public async Task Cap_Readiness_Duplicate_Entity_Id()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessDuplicateIdContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessDuplicateIdContext>(
+        await AssertReadinessRefusalAsync<ReadinessDuplicateIdContext>(
             services,
             o => o.SingleTenant(),
             error => error.Contains(_sampleEntityId.ToString(), StringComparison.Ordinal),
@@ -482,7 +535,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Empty_Erasure_Subject_Kind()
+    public async Task Cap_Readiness_Empty_Erasure_Subject_Kind()
     {
         new ErasureSubjectAttribute("   ").Kind.Should().Be("   ");
         new ErasureSubjectAttribute("").Kind.Should().Be("");
@@ -493,11 +546,32 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessEmptySubjectContext>(
+        await AssertReadinessRefusalAsync<ReadinessEmptySubjectContext>(
             services,
             o => o.SingleTenant(),
             error => error.Contains("ReadinessEmptySubjectEntity", StringComparison.Ordinal),
             "readiness must name the entity carrying the empty erasure subject kind"
+        );
+    }
+
+    [Fact]
+    [Trait("OracleStatus", "shortfall")]
+    public async Task Cap_Readiness_Erasure_Subject_On_Non_Retained()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<ReadinessErasureSubjectOnNonRetainedContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
+        );
+
+        await AssertReadinessRefusalAsync<ReadinessErasureSubjectOnNonRetainedContext>(
+            services,
+            o => o.SingleTenant(),
+            error =>
+                error.Contains(
+                    "ReadinessErasureSubjectOnNonRetainedEntity",
+                    StringComparison.Ordinal
+                ),
+            "readiness must name the entity carrying [ErasureSubject] without [Retain]"
         );
     }
 
@@ -516,11 +590,12 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                 options.UseNpgsql(roleConnectionString)
             );
 
-            AssertReadinessRefusal<ReadinessCohortTablesContext>(
+            await AssertReadinessRefusalAsync<ReadinessCohortTablesContext>(
                 services,
                 o => o.SingleTenant(),
                 error => Regex.IsMatch(error, "privileg", RegexOptions.IgnoreCase),
-                "readiness must name the missing hold-guard privileges"
+                "readiness must name the missing hold-guard privileges",
+                verifyReadinessScope: true
             );
         }
         finally
@@ -531,14 +606,108 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Missing_Configure_Cohort_Tables()
+    public async Task Cap_Readiness_Invalid_Anonymise_Attribute()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<ReadinessInvalidAnonymiseContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
+        );
+
+        var exception = await AssertReadinessRefusalAsync<ReadinessInvalidAnonymiseContext>(
+            services,
+            o => o.SingleTenant().Anonymise("AnonymisedAt")
+        );
+
+        exception
+            .Errors.Should()
+            .Contain(
+                error =>
+                    error.Contains("ReadinessNullLiteralAnonymiseEntity", StringComparison.Ordinal),
+                "readiness must name the entity with [Anonymise(AnonymiseMethod.FixedLiteral)] and literal: null"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error =>
+                    error.Contains(
+                        "ReadinessInvalidFactoryAnonymiseEntity",
+                        StringComparison.Ordinal
+                    ),
+                "readiness must name the entity with [AnonymiseWith] whose FactoryType does not implement IAnonymiseValueFactory"
+            );
+    }
+
+    [Fact]
+    [Trait("OracleStatus", "shortfall")]
+    public async Task Cap_Readiness_Invalid_Options()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<TestDbContext>(options => options.UseNpgsql(ProbeConnectionString));
+
+        var exception = await AssertReadinessRefusalAsync<TestDbContext>(services, o =>
+            o.SingleTenant()
+                .BatchSize(0)
+                .LockTimeout(TimeSpan.FromSeconds(-1))
+                .Schedule("   ")
+                .TimeZone("   ")
+                .Anonymise("")
+        );
+
+        exception
+            .Errors.Should()
+            .Contain(
+                error => Regex.IsMatch(error, "batch.?size", RegexOptions.IgnoreCase),
+                "readiness must name invalid BatchSize <= 0"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error => Regex.IsMatch(error, "lock.?timeout", RegexOptions.IgnoreCase),
+                "readiness must name negative LockTimeout"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error => Regex.IsMatch(error, "schedule", RegexOptions.IgnoreCase),
+                "readiness must name whitespace Schedule"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error => Regex.IsMatch(error, "time.?zone", RegexOptions.IgnoreCase),
+                "readiness must name whitespace TimeZone"
+            );
+        exception
+            .Errors.Should()
+            .Contain(
+                error => Regex.IsMatch(error, "anonymis", RegexOptions.IgnoreCase),
+                "readiness must name empty Anonymise property name"
+            );
+
+        var multiTenantServices = new ServiceCollection();
+        multiTenantServices.AddDbContext<TestDbContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
+        );
+
+        await AssertReadinessRefusalAsync<TestDbContext>(
+            multiTenantServices,
+            o => o.MultiTenant("   "),
+            error =>
+                Regex.IsMatch(error, "multi.?tenant|tenant.?property", RegexOptions.IgnoreCase),
+            "readiness must name whitespace MultiTenant property name"
+        );
+    }
+
+    [Fact]
+    [Trait("OracleStatus", "shortfall")]
+    public async Task Cap_Readiness_Missing_Configure_Cohort_Tables()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessNoCohortTablesContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessNoCohortTablesContext>(
+        await AssertReadinessRefusalAsync<ReadinessNoCohortTablesContext>(
             services,
             o => o.SingleTenant(),
             error => Regex.IsMatch(error, "configurecohorttables|table", RegexOptions.IgnoreCase),
@@ -548,17 +717,17 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Missing_Or_Invalid_Entity_Id()
+    public async Task Cap_Readiness_Missing_Or_Invalid_Entity_Id()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessEntityIdIssuesContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        var act = FluentActions.Invoking(() =>
-            services.AddCohort<ReadinessEntityIdIssuesContext>(o => o.SingleTenant())
+        var exception = await AssertReadinessRefusalAsync<ReadinessEntityIdIssuesContext>(
+            services,
+            o => o.SingleTenant()
         );
-        var exception = act.Should().Throw<CohortReadinessException>().Which;
 
         exception
             .Errors.Should()
@@ -572,15 +741,23 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                 error => error.Contains("ReadinessInvalidEntityIdEntity", StringComparison.Ordinal),
                 "readiness must name the entity whose [RetentionEntityId] string is invalid"
             );
+        exception
+            .Errors.Should()
+            .Contain(
+                error =>
+                    error.Contains("ReadinessEmptyGuidEntityIdEntity", StringComparison.Ordinal),
+                "readiness must name the entity whose [RetentionEntityId] is Guid.Empty"
+            );
     }
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Missing_Tenancy_Config()
+    public async Task Cap_Readiness_Missing_Tenancy_Config()
     {
         var services = new ServiceCollection();
+        services.AddDbContext<TestDbContext>(options => options.UseNpgsql(ProbeConnectionString));
 
-        AssertReadinessRefusal<TestDbContext>(
+        await AssertReadinessRefusalAsync<TestDbContext>(
             services,
             _ => { },
             error =>
@@ -595,14 +772,14 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Missing_Tenant_Column()
+    public async Task Cap_Readiness_Missing_Tenant_Column()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessNoTenantContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessNoTenantContext>(
+        await AssertReadinessRefusalAsync<ReadinessNoTenantContext>(
             services,
             o => o.MultiTenant("TenantId"),
             error => error.Contains("ReadinessNoTenantEntity", StringComparison.Ordinal),
@@ -612,14 +789,14 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_No_Primary_Key()
+    public async Task Cap_Readiness_No_Primary_Key()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessKeylessContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessKeylessContext>(
+        await AssertReadinessRefusalAsync<ReadinessKeylessContext>(
             services,
             o => o.SingleTenant(),
             error => error.Contains("ReadinessKeylessEntity", StringComparison.Ordinal),
@@ -629,17 +806,16 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Non_DateTime_Anchor()
+    public async Task Cap_Readiness_Non_DateTime_Anchor()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessAnchorContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
 
-        var act = FluentActions.Invoking(() =>
-            services.AddCohort<ReadinessAnchorContext>(o => o.SingleTenant())
+        var exception = await AssertReadinessRefusalAsync<ReadinessAnchorContext>(services, o =>
+            o.SingleTenant()
         );
-        var exception = act.Should().Throw<CohortReadinessException>().Which;
 
         exception
             .Errors.Should()
@@ -657,7 +833,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Cap_Readiness_Non_Postgresql_Provider()
+    public async Task Cap_Readiness_Non_Postgresql_Provider()
     {
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessOtherProviderContext>(options =>
@@ -666,7 +842,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             )
         );
 
-        AssertReadinessRefusal<ReadinessOtherProviderContext>(
+        await AssertReadinessRefusalAsync<ReadinessOtherProviderContext>(
             services,
             o => o.SingleTenant(),
             error => Regex.IsMatch(error, "sqlite|npgsql|provider", RegexOptions.IgnoreCase),
@@ -694,11 +870,12 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             options.UseNpgsql(container.GetConnectionString())
         );
 
-        AssertReadinessRefusal<ReadinessCohortTablesContext>(
+        await AssertReadinessRefusalAsync<ReadinessCohortTablesContext>(
             services,
             o => o.SingleTenant(),
             error => Regex.IsMatch(error, "15|postgres|version", RegexOptions.IgnoreCase),
-            "readiness must name the server version below the PostgreSQL 15 minimum"
+            "readiness must name the server version below the PostgreSQL 15 minimum",
+            verifyReadinessScope: true
         );
     }
 
@@ -721,11 +898,12 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             options.UseNpgsql(database.MigratorConnectionString)
         );
 
-        AssertReadinessRefusal<ReadinessCohortTablesContext>(
+        await AssertReadinessRefusalAsync<ReadinessCohortTablesContext>(
             services,
             o => o.SingleTenant(),
             error => Regex.IsMatch(error, "column", RegexOptions.IgnoreCase),
-            "readiness must name the altered Cohort column"
+            "readiness must name the altered Cohort column",
+            verifyReadinessScope: true
         );
     }
 
@@ -734,7 +912,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     [Fact]
     public void Ruling_Api_Baseline()
     {
-        var unshipped = File.ReadAllLines(ResolveRepoFilePath("Cohort/PublicAPI.Unshipped.txt"));
+        var unshipped = File.ReadAllLines(TestRepoPaths.Resolve("Cohort/PublicAPI.Unshipped.txt"));
 
         foreach (var fragment in _publicApiFragments)
         {
@@ -812,8 +990,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                 "AnonymiseWithAttribute",
                 "ErasureSubjectAttribute",
                 "RetentionTenantAttribute",
-                "RetentionSoftDeleteAttribute",
-                "RetentionDeletedAtAttribute",
                 "RetentionAnonymisedAtAttribute",
                 "RetentionTenantlessAttribute",
             ]);
@@ -826,6 +1002,8 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                     is "RetentionRecordIdAttribute"
                         or "HeldWithAttribute"
                         or "HeldWithReferencingAttribute"
+                        or "RetentionSoftDeleteAttribute"
+                        or "RetentionDeletedAtAttribute"
             )
             .ToList();
         dropped.Should().BeEmpty();
@@ -835,7 +1013,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Ruling_Tenancy_Config()
+    public async Task Ruling_Tenancy_Config()
     {
         var unconfiguredOptions = ResolveOptions(_ => { });
         unconfiguredOptions
@@ -846,45 +1024,35 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .BeNull("no default tenant column name is assumed");
 
         var unconfiguredServices = new ServiceCollection();
-        var unconfiguredAct = FluentActions.Invoking(() =>
-            unconfiguredServices.AddCohort<TestDbContext>(_ => { })
+        unconfiguredServices.AddDbContext<TestDbContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
         );
-        unconfiguredAct
-            .Should()
-            .Throw<CohortReadinessException>()
-            .Which.Errors.Should()
-            .Contain(
-                error =>
-                    Regex.IsMatch(
-                        error,
-                        "tenanc|unconfigured|singletenant|multitenant",
-                        RegexOptions.IgnoreCase
-                    ),
-                "readiness must refuse a host with TenancyMode.Unconfigured"
-            );
+        await AssertReadinessRefusalAsync<TestDbContext>(
+            unconfiguredServices,
+            _ => { },
+            error =>
+                Regex.IsMatch(
+                    error,
+                    "tenanc|unconfigured|singletenant|multitenant",
+                    RegexOptions.IgnoreCase
+                ),
+            "readiness must refuse a host with TenancyMode.Unconfigured"
+        );
 
         var missingTenantServices = new ServiceCollection();
         missingTenantServices.AddDbContext<ReadinessNoTenantContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
-        var missingTenantAct = FluentActions.Invoking(() =>
-            missingTenantServices.AddCohort<ReadinessNoTenantContext>(o =>
-                o.MultiTenant("TenantId")
-            )
+        await AssertReadinessRefusalAsync<ReadinessNoTenantContext>(
+            missingTenantServices,
+            o => o.MultiTenant("TenantId"),
+            error => error.Contains("ReadinessNoTenantEntity", StringComparison.Ordinal),
+            "readiness must refuse a multi-tenant retained entity lacking tenant configuration"
         );
-        missingTenantAct
-            .Should()
-            .Throw<CohortReadinessException>()
-            .Which.Errors.Should()
-            .Contain(
-                error => error.Contains("ReadinessNoTenantEntity", StringComparison.Ordinal),
-                "readiness must refuse a multi-tenant retained entity lacking tenant configuration"
-            );
     }
 
     // Option-builder rows pin builder-level facts, so options resolve straight from the
-    // builder: AddCohort's startup readiness refuses TenancyMode.Unconfigured once the
-    // readiness slice is implemented, which would turn these active rows red.
+    // builder: asynchronous readiness refuses TenancyMode.Unconfigured when a Cohort port runs.
     private static CohortOptions ResolveOptions(Action<CohortOptionsBuilder> configure)
     {
         var builder = new CohortOptionsBuilder();
@@ -895,36 +1063,58 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     private static ColumnAssignmentContext NewAssignmentContext() =>
         new(typeof(ReadinessEntityIdProbe), "invoices", _sampleTenantId, _sampleNow);
 
-    private static void AssertReadinessRefusal<TContext>(
+    private static async Task<CohortReadinessException> AssertReadinessRefusalAsync<TContext>(
         IServiceCollection services,
         Action<CohortOptionsBuilder> configure,
-        Expression<Func<string, bool>> errorMatch,
-        string because
+        bool verifyReadinessScope = false
     )
         where TContext : DbContext
     {
-        var act = FluentActions.Invoking(() => services.AddCohort<TContext>(configure));
-        var exception = act.Should().Throw<CohortReadinessException>().Which;
-
-        exception.Errors.Should().Contain(errorMatch, because);
-    }
-
-    private static string ResolveRepoFilePath(string relativePath)
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current is not null)
+        RecordingReadinessScope? recordingScope = null;
+        if (verifyReadinessScope)
         {
-            if (File.Exists(Path.Combine(current.FullName, "Cohort.slnx")))
-            {
-                return Path.Combine(current.FullName, relativePath);
-            }
-
-            current = current.Parent;
+            recordingScope = new RecordingReadinessScope();
+            services.AddSingleton<IRetentionExecutionScope>(recordingScope);
         }
 
-        throw new InvalidOperationException(
-            $"Could not locate Cohort.slnx walking upward from '{AppContext.BaseDirectory}'."
+        services.AddCohort<TContext>(configure);
+        services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider());
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+
+        var act = () => sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
+        var exception = (await act.Should().ThrowAsync<CohortReadinessException>()).Which;
+
+        if (recordingScope is not null)
+        {
+            recordingScope
+                .Contexts.Should()
+                .Contain(
+                    new RetentionExecutionContext.System(RetentionSystemWork.Readiness),
+                    "readiness validation must execute inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness)"
+                );
+        }
+
+        return exception;
+    }
+
+    private static async Task AssertReadinessRefusalAsync<TContext>(
+        IServiceCollection services,
+        Action<CohortOptionsBuilder> configure,
+        Expression<Func<string, bool>> errorMatch,
+        string because,
+        bool verifyReadinessScope = false
+    )
+        where TContext : DbContext
+    {
+        var exception = await AssertReadinessRefusalAsync<TContext>(
+            services,
+            configure,
+            verifyReadinessScope
         );
+        exception.Errors.Should().Contain(errorMatch, because);
     }
 
     private static async Task CreateSchemaAsync(TestPostgresDatabase database)
@@ -1034,7 +1224,28 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         NpgsqlConnection.ClearAllPools();
     }
 
-    private sealed class TestDbContext : DbContext;
+    private sealed class TestDbContext(DbContextOptions<TestDbContext> options) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.ConfigureCohortTables();
+    }
+
+    private sealed class RecordingReadinessScope : IRetentionExecutionScope
+    {
+        private readonly List<RetentionExecutionContext> _contexts = [];
+
+        public IReadOnlyList<RetentionExecutionContext> Contexts => _contexts;
+
+        public Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            _contexts.Add(context);
+            return work();
+        }
+    }
 
     private sealed class ReadinessAnonymiseHook : IAnonymiseUpdateHook
     {
@@ -1072,29 +1283,26 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
 [RetentionEntityId("11111111-1111-1111-1111-111111111111")]
 file sealed class ReadinessEntityIdProbe;
 
-file sealed class ReadinessSharedTableContext : DbContext
+file sealed class ReadinessSharedTableContext(DbContextOptions<ReadinessSharedTableContext> options)
+    : DbContext(options)
 {
-    public ReadinessSharedTableContext() { }
-
-    public ReadinessSharedTableContext(DbContextOptions<ReadinessSharedTableContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
-    {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        modelBuilder
-            .Entity<ReadinessSharedTableEntityA>()
-            .ToTable(ReadinessOracleTests.SharedTableName);
-        modelBuilder
-            .Entity<ReadinessSharedTableEntityB>()
-            .ToTable(ReadinessOracleTests.SharedTableName);
+        modelBuilder.Entity<ReadinessSharedTableEntityA>(entity =>
+        {
+            entity.ToTable(ReadinessOracleTests.SharedTableName);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at_a");
+        });
+        modelBuilder.Entity<ReadinessSharedTableEntityB>(entity =>
+        {
+            entity.ToTable(ReadinessOracleTests.SharedTableName);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at_b");
+            entity
+                .HasOne<ReadinessSharedTableEntityA>()
+                .WithOne()
+                .HasForeignKey<ReadinessSharedTableEntityB>(e => e.Id);
+        });
+        modelBuilder.ConfigureCohortTables();
     }
 }
 
@@ -1114,25 +1322,34 @@ file sealed class ReadinessSharedTableEntityB
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessDuplicateIdContext : DbContext
+file sealed class ReadinessConflictingRetainAndExemptContext(
+    DbContextOptions<ReadinessConflictingRetainAndExemptContext> options
+) : DbContext(options)
 {
-    public ReadinessDuplicateIdContext() { }
-
-    public ReadinessDuplicateIdContext(DbContextOptions<ReadinessDuplicateIdContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
+        modelBuilder.Entity<ReadinessConflictingRetainAndExemptEntity>();
+        modelBuilder.ConfigureCohortTables();
     }
+}
 
+[Retain("invoices", "CreatedAt")]
+[ExemptFromRetention("conflicting readiness probe")]
+[RetentionEntityId("11111111-1111-1111-1111-111111111111")]
+file sealed class ReadinessConflictingRetainAndExemptEntity
+{
+    public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
+
+file sealed class ReadinessDuplicateIdContext(DbContextOptions<ReadinessDuplicateIdContext> options)
+    : DbContext(options)
+{
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<ReadinessDuplicateIdEntityA>();
         modelBuilder.Entity<ReadinessDuplicateIdEntityB>();
+        modelBuilder.ConfigureCohortTables();
     }
 }
 
@@ -1152,23 +1369,15 @@ file sealed class ReadinessDuplicateIdEntityB
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessEmptySubjectContext : DbContext
+file sealed class ReadinessEmptySubjectContext(
+    DbContextOptions<ReadinessEmptySubjectContext> options
+) : DbContext(options)
 {
-    public ReadinessEmptySubjectContext() { }
-
-    public ReadinessEmptySubjectContext(DbContextOptions<ReadinessEmptySubjectContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
-    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
         modelBuilder.Entity<ReadinessEmptySubjectEntity>();
+        modelBuilder.ConfigureCohortTables();
+    }
 }
 
 [Retain("subjects", "CreatedAt")]
@@ -1182,21 +1391,67 @@ file sealed class ReadinessEmptySubjectEntity
     public string SubjectKey { get; set; } = string.Empty;
 }
 
-file sealed class ReadinessNoCohortTablesContext : DbContext
+file sealed class ReadinessErasureSubjectOnNonRetainedContext(
+    DbContextOptions<ReadinessErasureSubjectOnNonRetainedContext> options
+) : DbContext(options)
 {
-    public ReadinessNoCohortTablesContext() { }
-
-    public ReadinessNoCohortTablesContext(DbContextOptions<ReadinessNoCohortTablesContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
+        modelBuilder.Entity<ReadinessErasureSubjectOnNonRetainedEntity>();
+        modelBuilder.ConfigureCohortTables();
     }
+}
 
+file sealed class ReadinessErasureSubjectOnNonRetainedEntity
+{
+    public int Id { get; set; }
+
+    [ErasureSubject("email")]
+    public string Email { get; set; } = string.Empty;
+}
+
+file sealed class ReadinessInvalidAnonymiseContext(
+    DbContextOptions<ReadinessInvalidAnonymiseContext> options
+) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<ReadinessNullLiteralAnonymiseEntity>();
+        modelBuilder.Entity<ReadinessInvalidFactoryAnonymiseEntity>();
+        modelBuilder.ConfigureCohortTables();
+    }
+}
+
+[Retain("anonymise-null-literal", "CreatedAt")]
+[RetentionEntityId("11111111-1111-1111-1111-111111111111")]
+file sealed class ReadinessNullLiteralAnonymiseEntity
+{
+    public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
+
+    [Anonymise(AnonymiseMethod.FixedLiteral)]
+    public string? Email { get; set; }
+
+    public DateTimeOffset? AnonymisedAt { get; set; }
+}
+
+[Retain("anonymise-invalid-factory", "CreatedAt")]
+[RetentionEntityId("22222222-2222-2222-2222-222222222222")]
+file sealed class ReadinessInvalidFactoryAnonymiseEntity
+{
+    public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
+
+    [AnonymiseWith(typeof(object))]
+    public string? Email { get; set; }
+
+    public DateTimeOffset? AnonymisedAt { get; set; }
+}
+
+file sealed class ReadinessNoCohortTablesContext(
+    DbContextOptions<ReadinessNoCohortTablesContext> options
+) : DbContext(options)
+{
     protected override void OnModelCreating(ModelBuilder modelBuilder) =>
         modelBuilder.Entity<ReadinessPlainRetainedEntity>();
 }
@@ -1209,25 +1464,16 @@ file sealed class ReadinessPlainRetainedEntity
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessEntityIdIssuesContext : DbContext
+file sealed class ReadinessEntityIdIssuesContext(
+    DbContextOptions<ReadinessEntityIdIssuesContext> options
+) : DbContext(options)
 {
-    public ReadinessEntityIdIssuesContext() { }
-
-    public ReadinessEntityIdIssuesContext(DbContextOptions<ReadinessEntityIdIssuesContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
-    {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<ReadinessMissingEntityIdEntity>();
         modelBuilder.Entity<ReadinessInvalidEntityIdEntity>();
+        modelBuilder.Entity<ReadinessEmptyGuidEntityIdEntity>();
+        modelBuilder.ConfigureCohortTables();
     }
 }
 
@@ -1246,23 +1492,22 @@ file sealed class ReadinessInvalidEntityIdEntity
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessNoTenantContext : DbContext
+[Retain("invoices", "CreatedAt")]
+[RetentionEntityId("00000000-0000-0000-0000-000000000000")]
+file sealed class ReadinessEmptyGuidEntityIdEntity
 {
-    public ReadinessNoTenantContext() { }
+    public int Id { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
 
-    public ReadinessNoTenantContext(DbContextOptions<ReadinessNoTenantContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+file sealed class ReadinessNoTenantContext(DbContextOptions<ReadinessNoTenantContext> options)
+    : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
-    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
         modelBuilder.Entity<ReadinessNoTenantEntity>();
+        modelBuilder.ConfigureCohortTables();
+    }
 }
 
 [Retain("invoices", "CreatedAt")]
@@ -1273,23 +1518,14 @@ file sealed class ReadinessNoTenantEntity
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessKeylessContext : DbContext
+file sealed class ReadinessKeylessContext(DbContextOptions<ReadinessKeylessContext> options)
+    : DbContext(options)
 {
-    public ReadinessKeylessContext() { }
-
-    public ReadinessKeylessContext(DbContextOptions<ReadinessKeylessContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
-    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
         modelBuilder.Entity<ReadinessKeylessEntity>().HasNoKey();
+        modelBuilder.ConfigureCohortTables();
+    }
 }
 
 [Retain("invoices", "CreatedAt")]
@@ -1300,25 +1536,14 @@ file sealed class ReadinessKeylessEntity
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessAnchorContext : DbContext
+file sealed class ReadinessAnchorContext(DbContextOptions<ReadinessAnchorContext> options)
+    : DbContext(options)
 {
-    public ReadinessAnchorContext() { }
-
-    public ReadinessAnchorContext(DbContextOptions<ReadinessAnchorContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
-    {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<ReadinessStringAnchorEntity>();
         modelBuilder.Entity<ReadinessMissingAnchorEntity>();
+        modelBuilder.ConfigureCohortTables();
     }
 }
 
@@ -1338,27 +1563,18 @@ file sealed class ReadinessMissingAnchorEntity
     public DateTime CreatedAt { get; set; }
 }
 
-file sealed class ReadinessOtherProviderContext : DbContext
+file sealed class ReadinessOtherProviderContext(
+    DbContextOptions<ReadinessOtherProviderContext> options
+) : DbContext(options)
 {
-    public ReadinessOtherProviderContext(DbContextOptions<ReadinessOtherProviderContext> options)
-        : base(options) { }
+    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+        modelBuilder.ConfigureCohortTables();
 }
 
-file sealed class ReadinessCohortTablesContext : DbContext
+file sealed class ReadinessCohortTablesContext(
+    DbContextOptions<ReadinessCohortTablesContext> options
+) : DbContext(options)
 {
-    public ReadinessCohortTablesContext() { }
-
-    public ReadinessCohortTablesContext(DbContextOptions<ReadinessCohortTablesContext> options)
-        : base(options) { }
-
-    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
-    {
-        if (!optionsBuilder.IsConfigured)
-        {
-            optionsBuilder.UseNpgsql();
-        }
-    }
-
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<ReadinessHostItem>().ToTable(ReadinessOracleTests.HostTableName);

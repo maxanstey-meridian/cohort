@@ -7,7 +7,7 @@ namespace Cohort.Domain;
 /// <param name="Category">The retention category of the retiring entity.</param>
 /// <param name="Strategy">The retirement strategy being executed.</param>
 /// <param name="TenantId">The optional tenant identifier owning the row.</param>
-/// <param name="At">The UTC timestamp of the retirement operation.</param>
+/// <param name="At">The timestamp of the retirement operation.</param>
 public sealed record RetirementStepContext(
     Guid SweepId,
     string Category,

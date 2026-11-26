@@ -12,33 +12,16 @@ public enum RowLockMode
 
 public sealed class LockProbe : IAsyncDisposable
 {
-    private static readonly TimeSpan _defaultWaitTimeout = TimeSpan.FromSeconds(10);
-
-    private readonly string _monitorConnectionString;
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
-    private readonly TaskCompletionSource _acquired = new(
-        TaskCreationOptions.RunContinuationsAsynchronously
-    );
 
     private bool _released;
 
-    private LockProbe(
-        string monitorConnectionString,
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        int backendPid
-    )
+    private LockProbe(NpgsqlConnection connection, NpgsqlTransaction transaction)
     {
-        _monitorConnectionString = monitorConnectionString;
         _connection = connection;
         _transaction = transaction;
-        BackendPid = backendPid;
     }
-
-    public int BackendPid { get; }
-
-    public Task Acquired => _acquired.Task;
 
     public static async Task<LockProbe> AcquireAsync(
         string connectionString,
@@ -143,9 +126,7 @@ public sealed class LockProbe : IAsyncDisposable
                 );
             }
 
-            var probe = new LockProbe(connectionString, connection, transaction, backendPid);
-            probe._acquired.TrySetResult();
-            return probe;
+            return new LockProbe(connection, transaction);
         }
         catch
         {
@@ -159,63 +140,6 @@ public sealed class LockProbe : IAsyncDisposable
         }
     }
 
-    public async Task WaitForWaiterAsync(CancellationToken cancellationToken = default)
-    {
-        if (_released)
-        {
-            throw new InvalidOperationException(
-                "LockProbe has already released its transaction; no waiter can block on it."
-            );
-        }
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(_defaultWaitTimeout);
-
-        await using var monitorConnection = new NpgsqlConnection(_monitorConnectionString);
-        await monitorConnection.OpenAsync(timeoutCts.Token);
-
-        while (true)
-        {
-            if (timeoutCts.IsCancellationRequested)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                throw new TimeoutException(
-                    $"Timed out after {_defaultWaitTimeout} waiting for a PostgreSQL session to block on PID {BackendPid}."
-                );
-            }
-
-            await using var command = new NpgsqlCommand(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks
-                    WHERE granted = false
-                      AND @pid = ANY(pg_blocking_pids(pid))
-                );
-                """,
-                monitorConnection
-            );
-            command.Parameters.AddWithValue("pid", BackendPid);
-
-            var hasWaiter = (bool)(await command.ExecuteScalarAsync(timeoutCts.Token) ?? false);
-            if (hasWaiter)
-            {
-                return;
-            }
-
-            try
-            {
-                await Task.Delay(10, timeoutCts.Token);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException(
-                    $"Timed out after {_defaultWaitTimeout} waiting for a PostgreSQL session to block on PID {BackendPid}."
-                );
-            }
-        }
-    }
-
     public async Task CommitAsync(CancellationToken cancellationToken = default)
     {
         if (_released)
@@ -225,17 +149,6 @@ public sealed class LockProbe : IAsyncDisposable
 
         _released = true;
         await _transaction.CommitAsync(cancellationToken);
-    }
-
-    public async Task RollbackAsync(CancellationToken cancellationToken = default)
-    {
-        if (_released)
-        {
-            return;
-        }
-
-        _released = true;
-        await _transaction.RollbackAsync(cancellationToken);
     }
 
     public async ValueTask DisposeAsync()

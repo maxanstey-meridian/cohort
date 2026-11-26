@@ -1347,12 +1347,10 @@ public sealed class AbpStyleSuite : ILayerBSuite
 
         public DateTimeOffset? LastModificationTime { get; set; }
 
-        [RetentionSoftDelete]
         public bool IsDeleted { get; set; }
 
         public Guid? DeleterId { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletionTime { get; set; }
     }
 
@@ -1381,12 +1379,10 @@ public sealed class AbpStyleSuite : ILayerBSuite
 
         public DateTimeOffset? LastModificationTime { get; set; }
 
-        [RetentionSoftDelete]
         public bool IsDeleted { get; set; }
 
         public Guid? DeleterId { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletionTime { get; set; }
     }
 

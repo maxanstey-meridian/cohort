@@ -6,7 +6,7 @@ namespace Cohort.Domain;
 /// <param name="EntityType">The CLR entity type being updated.</param>
 /// <param name="Category">The retention category of the entity.</param>
 /// <param name="TenantId">The optional tenant identifier for the batch.</param>
-/// <param name="Now">The UTC timestamp of the retirement operation.</param>
+/// <param name="Now">The timestamp of the retirement operation.</param>
 public sealed record ColumnAssignmentContext(
     Type EntityType,
     string Category,

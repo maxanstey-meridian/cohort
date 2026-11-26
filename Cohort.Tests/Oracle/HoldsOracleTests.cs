@@ -2,17 +2,15 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Microsoft.EntityFrameworkCore.Migrations.Operations;
-using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
-using NSubstitute;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Oracle;
 
@@ -23,7 +21,6 @@ namespace Cohort.Tests.Oracle;
 [Collection(PostgresCollection.Name)]
 public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
 {
-    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
     private const string RowsTableName = "oracle_holds_rows";
     private const string PurgeTableName = "oracle_holds_purge";
     private const string SoftDeleteTableName = "oracle_holds_sd";
@@ -139,16 +136,22 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
         await SeedRowAsync(scenario.Context, 1);
 
-        var functionBuilder = new MigrationBuilder(NpgsqlProviderName);
+        var functionBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         functionBuilder.CreateCohortHoldGuard();
         functionBuilder
             .Operations.Should()
             .NotBeEmpty("CreateCohortHoldGuard must append SQL for the shared trigger function");
-        await ApplyMigrationOperationsAsync(scenario.Database, functionBuilder.Operations);
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            scenario.Database,
+            functionBuilder.Operations
+        );
 
-        var triggerBuilder = new MigrationBuilder(NpgsqlProviderName);
+        var triggerBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         triggerBuilder.GuardHeldRows(RowsTableName, _holdsRowEntityId);
-        await ApplyMigrationOperationsAsync(scenario.Database, triggerBuilder.Operations);
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            scenario.Database,
+            triggerBuilder.Operations
+        );
 
         var holdId = Guid.NewGuid();
         await SeedHoldRowAsync(
@@ -178,10 +181,13 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         await SeedRowAsync(scenario.Context, 1);
         await SeedRowAsync(scenario.Context, 2);
 
-        var migrationBuilder = new MigrationBuilder(NpgsqlProviderName);
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         migrationBuilder.CreateCohortHoldGuard();
         migrationBuilder.GuardHeldRows(RowsTableName, _holdsRowEntityId);
-        await ApplyMigrationOperationsAsync(scenario.Database, migrationBuilder.Operations);
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            scenario.Database,
+            migrationBuilder.Operations
+        );
 
         var holdId = Guid.NewGuid();
         await SeedHoldRowAsync(
@@ -467,111 +473,29 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         return counts!;
     }
 
-    private static IRetentionRuleProvider RulingRuleProvider()
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        ResolveRule(provider, "holds-purge", RetentionStrategy.Purge);
-        ResolveRule(provider, "holds-sd", RetentionStrategy.SoftDelete);
-        ResolveRule(provider, "holds-anon", RetentionStrategy.Anonymise);
-        ResolveRule(provider, "holds-erasure", RetentionStrategy.Purge);
-        ResolveRule(provider, "holds-parent", RetentionStrategy.Purge);
-        ResolveRule(provider, "holds-child", RetentionStrategy.Purge);
-        return provider;
-    }
+    private static StaticRuleProvider RulingRuleProvider() =>
+        new(
+            ("holds-purge", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("holds-sd", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)),
+            ("holds-anon", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)),
+            ("holds-erasure", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("holds-parent", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("holds-child", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+        );
 
-    private static void ResolveRule(
-        IRetentionRuleProvider provider,
-        string category,
-        RetentionStrategy strategy
-    )
-    {
-        provider
-            .ResolveAsync(
-                Arg.Is<RetentionResolutionContext>(context => context.Category == category),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(new RetentionRule(RetentionPeriod.Zero, strategy));
-    }
-
-    private async Task<HoldScenario<HoldsRowsDbContext>> CreateRowsScenarioAsync(
+    private Task<OracleScenario<HoldsRowsDbContext>> CreateRowsScenarioAsync(
         Action<CohortOptionsBuilder> configureOptions
-    )
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<HoldsRowsDbContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<HoldsRowsDbContext>(configureOptions);
+    ) =>
+        OracleScenario.CreateAsync<HoldsRowsDbContext>(
+            fixture,
+            new StaticRuleProvider(),
+            configureOptions
+        );
 
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context = scope.Value.ServiceProvider.GetRequiredService<HoldsRowsDbContext>();
-            await context.Database.EnsureCreatedAsync();
-
-            return new HoldScenario<HoldsRowsDbContext>(database, provider, scope.Value, context);
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
-
-    private async Task<HoldScenario<HoldsScopeDbContext>> CreateScopeScenarioAsync(
+    private Task<OracleScenario<HoldsScopeDbContext>> CreateScopeScenarioAsync(
         Action<CohortOptionsBuilder> configureOptions,
         IRetentionRuleProvider ruleProvider
-    )
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<HoldsScopeDbContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<HoldsScopeDbContext>(configureOptions);
-            services.AddSingleton(ruleProvider);
-
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context = scope.Value.ServiceProvider.GetRequiredService<HoldsScopeDbContext>();
-            await context.Database.EnsureCreatedAsync();
-
-            return new HoldScenario<HoldsScopeDbContext>(database, provider, scope.Value, context);
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
+    ) => OracleScenario.CreateAsync<HoldsScopeDbContext>(fixture, ruleProvider, configureOptions);
 
     private static async Task SeedRowAsync(
         HoldsRowsDbContext context,
@@ -669,40 +593,17 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         params (string Table, Guid EntityId)[] guardedTables
     )
     {
-        var migrationBuilder = new MigrationBuilder(NpgsqlProviderName);
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         migrationBuilder.CreateCohortHoldGuard();
         foreach (var (table, entityId) in guardedTables)
         {
             migrationBuilder.GuardHeldRows(table, entityId);
         }
 
-        await ApplyMigrationOperationsAsync(database, migrationBuilder.Operations);
-    }
-
-    private static async Task ApplyMigrationOperationsAsync(
-        TestPostgresDatabase database,
-        IReadOnlyList<MigrationOperation> operations
-    )
-    {
-        operations.Should().NotBeEmpty("the migration extension must append migration operations");
-
-        var services = new ServiceCollection();
-        services.AddDbContext<SqlGenerationDbContext>(options =>
-            options.UseNpgsql(database.AdminConnectionString)
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            database,
+            migrationBuilder.Operations
         );
-        await using var provider = services.BuildServiceProvider();
-        await using var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<SqlGenerationDbContext>();
-        var commands = context.GetService<IMigrationsSqlGenerator>().Generate(operations);
-
-        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
-        await connection.OpenAsync();
-        foreach (var command in commands)
-        {
-            await using var dbCommand = connection.CreateCommand();
-            dbCommand.CommandText = command.CommandText;
-            await dbCommand.ExecuteNonQueryAsync();
-        }
     }
 
     private static async Task SeedHoldRowAsync(
@@ -760,79 +661,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
 
     private static DateTimeOffset ToUtcOffset(DateTime value) =>
         new(DateTime.SpecifyKind(value, DateTimeKind.Utc), TimeSpan.Zero);
-
-    private static async Task AssertTableStateAsync(
-        TablePostStateJudge judge,
-        string table,
-        IReadOnlyList<RowExpectation> expectations
-    )
-    {
-        var judgement = await judge.VerifyAsync("public", table, expectations);
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
-    }
-
-    private static Dictionary<string, object?> Row(int id) => new() { ["Id"] = id };
-
-    private static Dictionary<string, object?> Columns(params (string Name, object? Value)[] values)
-    {
-        var columns = new Dictionary<string, object?>();
-        foreach (var (name, value) in values)
-        {
-            columns[name] = value;
-        }
-
-        return columns;
-    }
-
-    private sealed class HoldScenario<TContext> : IAsyncDisposable
-        where TContext : DbContext
-    {
-        private readonly TestPostgresDatabase _database;
-        private readonly ServiceProvider _provider;
-
-        public HoldScenario(
-            TestPostgresDatabase database,
-            ServiceProvider provider,
-            AsyncServiceScope scope,
-            TContext context
-        )
-        {
-            _database = database;
-            _provider = provider;
-            Scope = scope;
-            Context = context;
-            Judge = new TablePostStateJudge(database.AdminConnectionString);
-            HoldJudge = new HoldAndSqlStateJudge(database.AdminConnectionString);
-        }
-
-        public TestPostgresDatabase Database => _database;
-
-        public AsyncServiceScope Scope { get; }
-
-        public TContext Context { get; }
-
-        public TablePostStateJudge Judge { get; }
-
-        public HoldAndSqlStateJudge HoldJudge { get; }
-
-        public IRetentionHolds Holds => Scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
-
-        public IRetentionErasure Erasure =>
-            Scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
-
-        public async Task<RetentionSweepResult> SweepAsync(RetentionSweepRequest request)
-        {
-            var sweep = Scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(request);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Scope.DisposeAsync();
-            await _provider.DisposeAsync();
-            await _database.DisposeAsync();
-        }
-    }
 
     // --- Scenario entities and contexts. ---
 
@@ -972,7 +800,4 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
             modelBuilder.ConfigureCohortTables();
         }
     }
-
-    private sealed class SqlGenerationDbContext(DbContextOptions<SqlGenerationDbContext> options)
-        : DbContext(options);
 }

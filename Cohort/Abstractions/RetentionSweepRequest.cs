@@ -10,7 +10,7 @@ public abstract record RetentionSweepRequest
         At = at;
     }
 
-    /// <summary>Gets the optional UTC evaluation timestamp overriding the injected clock.</summary>
+    /// <summary>Gets the optional evaluation timestamp overriding the injected clock.</summary>
     public DateTimeOffset? At { get; }
 
     /// <summary>Creates a sweep request scoped to a single tenant.</summary>

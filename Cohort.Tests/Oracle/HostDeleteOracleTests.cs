@@ -2,17 +2,15 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Microsoft.EntityFrameworkCore.Migrations.Operations;
-using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
-using NSubstitute;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Oracle;
 
@@ -23,11 +21,11 @@ namespace Cohort.Tests.Oracle;
 [Collection(PostgresCollection.Name)]
 public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
 {
-    private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
     private const string RowsTableName = "oracle_hd_rows";
     private const string ParentTableName = "oracle_hd_parent";
     private const string ChildTableName = "oracle_hd_child";
     private const string LegalTableName = "oracle_hd_legal";
+    private const string TenantTableName = "oracle_hd_tenant";
 
     private static readonly DateTimeOffset _recentAnchor = DateTimeOffset.UtcNow.AddDays(-1);
 
@@ -40,6 +38,9 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     );
     private static readonly Guid _legalEntityId = Guid.Parse(
         "4a000000-0000-0000-0000-000000000004"
+    );
+    private static readonly Guid _tenantEntityId = Guid.Parse(
+        "4a000000-0000-0000-0000-000000000005"
     );
 
     // Shortfall row: the Executed outcome.
@@ -58,12 +59,13 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
                 RetainedRow.ForKey(_rowsEntityId, null, 1),
                 RetainedRow.ForKey(_rowsEntityId, null, 2),
             ],
-            async _ =>
+            async ct =>
             {
                 deleteRuns++;
                 await ExecuteSqlAsync(
                     scenario.Context,
-                    $"""DELETE FROM public.{RowsTableName} WHERE "Id" IN (1, 2);"""
+                    $"""DELETE FROM public.{RowsTableName} WHERE "Id" IN (1, 2);""",
+                    ct
                 );
             }
         );
@@ -120,7 +122,12 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Host_Delete_Guard_Execute_Async()
     {
-        await using var scenario = await CreateCascadeScenarioAsync(o => o.SingleTenant());
+        var singleTenantProvider = CascadeRuleProvider();
+        await using var scenario = await OracleScenario.CreateAsync<HostDeleteCascadeDbContext>(
+            fixture,
+            singleTenantProvider,
+            o => o.SingleTenant()
+        );
         await SeedCascadeRowsAsync(scenario.Context);
         await SeedHoldRowAsync(
             scenario.Database.AdminConnectionString,
@@ -135,12 +142,13 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         var deleteRuns = 0;
         var executed = await scenario.Guard.ExecuteAsync(
             [RetainedRow.ForKey(_parentEntityId, null, 2)],
-            async _ =>
+            async ct =>
             {
                 deleteRuns++;
                 await ExecuteSqlAsync(
                     scenario.Context,
-                    $"""DELETE FROM public.{ParentTableName} WHERE "Id" = 2;"""
+                    $"""DELETE FROM public.{ParentTableName} WHERE "Id" = 2;""",
+                    ct
                 );
             }
         );
@@ -179,7 +187,8 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
             [RowExpectation.Present(Row(1), Columns())]
         );
 
-        // The target sits inside its rule's positive LegalMin: the delete action never runs.
+        // The target sits inside its rule's positive LegalMin: the delete action never runs,
+        // and the single-tenant call forwards Tenant = null into RetentionResolutionContext.
         var legalDeleteRuns = 0;
         var protectedByLegalMin = await scenario.Guard.ExecuteAsync(
             [RetainedRow.ForKey(_legalEntityId, null, 1)],
@@ -189,9 +198,75 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         legalDeleteRuns
             .Should()
             .Be(0, "the guard suppresses the delete when the row is inside a positive LegalMin");
+        singleTenantProvider
+            .ReceivedContexts.Should()
+            .Contain(context => context.Category == "host-delete-legal" && context.Tenant == null);
         await AssertTableStateAsync(
             scenario.Judge,
             LegalTableName,
+            [RowExpectation.Present(Row(1), Columns())]
+        );
+
+        // In a multi-tenant host, ExecuteAsync forwards the supplied TenantContext (with
+        // Jurisdiction and Tags) into RetentionResolutionContext when resolving LegalMin.
+        var tenantId = Guid.Parse("55555555-5555-5555-5555-555555555555");
+        var expectedTenant = new TenantContext(
+            tenantId,
+            "UK",
+            new Dictionary<string, string> { ["tier"] = "regulated" }
+        );
+        var multiTenantProvider = new StaticRuleProvider(
+            (
+                "host-delete-tenant",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+        await using var multiTenantScenario =
+            await OracleScenario.CreateAsync<HostDeleteMultiTenantDbContext>(
+                fixture,
+                multiTenantProvider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async context =>
+                {
+                    context
+                        .Set<HostDeleteTenantEntity>()
+                        .Add(
+                            new HostDeleteTenantEntity
+                            {
+                                Id = 1,
+                                TenantId = tenantId,
+                                Anchor = _recentAnchor,
+                            }
+                        );
+                    await context.SaveChangesAsync();
+                }
+            );
+
+        var tenantDeleteRuns = 0;
+        var multiTenantOutcome = await multiTenantScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_tenantEntityId, tenantId, 1)],
+            async _ => tenantDeleteRuns++,
+            expectedTenant
+        );
+        multiTenantOutcome.Should().Be(HostDeleteOutcome.Protected);
+        tenantDeleteRuns
+            .Should()
+            .Be(
+                0,
+                "the guard suppresses the delete when a multi-tenant row is inside a positive LegalMin"
+            );
+        multiTenantProvider
+            .ReceivedContexts.Should()
+            .Contain(context =>
+                context.Category == "host-delete-tenant" && Equals(context.Tenant, expectedTenant)
+            );
+        await AssertTableStateAsync(
+            multiTenantScenario.Judge,
+            TenantTableName,
             [RowExpectation.Present(Row(1), Columns())]
         );
     }
@@ -310,137 +385,43 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
 
     // --- Shared scenario plumbing. ---
 
-    private static IRetentionRuleProvider RowsRuleProvider()
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        ResolveRule(provider, "host-delete-rows", RetentionRule());
-        return provider;
-    }
+    private static StaticRuleProvider RowsRuleProvider() =>
+        new(("host-delete-rows", RetentionRule()));
 
-    private static IRetentionRuleProvider CascadeRuleProvider()
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        ResolveRule(provider, "host-delete-parent", RetentionRule());
-        ResolveRule(provider, "host-delete-child", RetentionRule());
-        ResolveRule(
-            provider,
-            "host-delete-legal",
-            new RetentionRule(
-                RetentionPeriod.Zero,
-                RetentionStrategy.Purge,
-                RetentionPeriod.FromDays(30)
+    private static StaticRuleProvider CascadeRuleProvider() =>
+        new(
+            ("host-delete-parent", RetentionRule()),
+            ("host-delete-child", RetentionRule()),
+            (
+                "host-delete-legal",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
             )
         );
-        return provider;
-    }
 
     private static RetentionRule RetentionRule() =>
         new(RetentionPeriod.Zero, RetentionStrategy.Purge);
 
-    private static void ResolveRule(
-        IRetentionRuleProvider provider,
-        string category,
-        RetentionRule rule
-    )
-    {
-        provider
-            .ResolveAsync(
-                Arg.Is<RetentionResolutionContext>(context => context.Category == category),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(rule);
-    }
-
-    private async Task<HostDeleteScenario<HostDeleteRowsDbContext>> CreateRowsScenarioAsync(
+    private Task<OracleScenario<HostDeleteRowsDbContext>> CreateRowsScenarioAsync(
         Action<CohortOptionsBuilder> configureOptions
-    )
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<HostDeleteRowsDbContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<HostDeleteRowsDbContext>(configureOptions);
-            services.AddSingleton(RowsRuleProvider());
+    ) =>
+        OracleScenario.CreateAsync<HostDeleteRowsDbContext>(
+            fixture,
+            RowsRuleProvider(),
+            configureOptions
+        );
 
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context = scope.Value.ServiceProvider.GetRequiredService<HostDeleteRowsDbContext>();
-            await context.Database.EnsureCreatedAsync();
-
-            return new HostDeleteScenario<HostDeleteRowsDbContext>(
-                database,
-                provider,
-                scope.Value,
-                context
-            );
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
-
-    private async Task<HostDeleteScenario<HostDeleteCascadeDbContext>> CreateCascadeScenarioAsync(
+    private Task<OracleScenario<HostDeleteCascadeDbContext>> CreateCascadeScenarioAsync(
         Action<CohortOptionsBuilder> configureOptions
-    )
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<HostDeleteCascadeDbContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<HostDeleteCascadeDbContext>(configureOptions);
-            services.AddSingleton(CascadeRuleProvider());
-
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context =
-                scope.Value.ServiceProvider.GetRequiredService<HostDeleteCascadeDbContext>();
-            await context.Database.EnsureCreatedAsync();
-
-            return new HostDeleteScenario<HostDeleteCascadeDbContext>(
-                database,
-                provider,
-                scope.Value,
-                context
-            );
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
+    ) =>
+        OracleScenario.CreateAsync<HostDeleteCascadeDbContext>(
+            fixture,
+            CascadeRuleProvider(),
+            configureOptions
+        );
 
     private static async Task SeedRowAsync(HostDeleteRowsDbContext context, int id)
     {
@@ -485,40 +466,17 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         params (string Table, Guid EntityId)[] guardedTables
     )
     {
-        var migrationBuilder = new MigrationBuilder(NpgsqlProviderName);
+        var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         migrationBuilder.CreateCohortHoldGuard();
         foreach (var (table, entityId) in guardedTables)
         {
             migrationBuilder.GuardHeldRows(table, entityId);
         }
 
-        await ApplyMigrationOperationsAsync(database, migrationBuilder.Operations);
-    }
-
-    private static async Task ApplyMigrationOperationsAsync(
-        TestPostgresDatabase database,
-        IReadOnlyList<MigrationOperation> operations
-    )
-    {
-        operations.Should().NotBeEmpty("the migration extension must append migration operations");
-
-        var services = new ServiceCollection();
-        services.AddDbContext<SqlGenerationDbContext>(options =>
-            options.UseNpgsql(database.AdminConnectionString)
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            database,
+            migrationBuilder.Operations
         );
-        await using var provider = services.BuildServiceProvider();
-        await using var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<SqlGenerationDbContext>();
-        var commands = context.GetService<IMigrationsSqlGenerator>().Generate(operations);
-
-        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
-        await connection.OpenAsync();
-        foreach (var command in commands)
-        {
-            await using var dbCommand = connection.CreateCommand();
-            dbCommand.CommandText = command.CommandText;
-            await dbCommand.ExecuteNonQueryAsync();
-        }
     }
 
     private static async Task SeedHoldRowAsync(
@@ -544,86 +502,6 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         command.Parameters.AddWithValue("recordKey", recordKey);
         command.Parameters.AddWithValue("reason", reason);
         await command.ExecuteNonQueryAsync();
-    }
-
-    private static async Task ExecuteSqlAsync(DbContext context, string sql)
-    {
-        var connection = (NpgsqlConnection)context.Database.GetDbConnection();
-        var openedHere = false;
-        if (connection.State != System.Data.ConnectionState.Open)
-        {
-            await connection.OpenAsync();
-            openedHere = true;
-        }
-
-        try
-        {
-            await using var command = new NpgsqlCommand(sql, connection);
-            await command.ExecuteNonQueryAsync();
-        }
-        finally
-        {
-            if (openedHere)
-            {
-                await connection.CloseAsync();
-            }
-        }
-    }
-
-    private static async Task AssertTableStateAsync(
-        TablePostStateJudge judge,
-        string table,
-        IReadOnlyList<RowExpectation> expectations
-    )
-    {
-        var judgement = await judge.VerifyAsync("public", table, expectations);
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
-    }
-
-    private static Dictionary<string, object?> Row(int id) => new() { ["Id"] = id };
-
-    private static Dictionary<string, object?> Columns() => new();
-
-    private sealed class HostDeleteScenario<TContext> : IAsyncDisposable
-        where TContext : DbContext
-    {
-        private readonly TestPostgresDatabase _database;
-        private readonly ServiceProvider _provider;
-
-        public HostDeleteScenario(
-            TestPostgresDatabase database,
-            ServiceProvider provider,
-            AsyncServiceScope scope,
-            TContext context
-        )
-        {
-            _database = database;
-            _provider = provider;
-            Scope = scope;
-            Context = context;
-            Judge = new TablePostStateJudge(database.AdminConnectionString);
-            HoldJudge = new HoldAndSqlStateJudge(database.AdminConnectionString);
-        }
-
-        public TestPostgresDatabase Database => _database;
-
-        public AsyncServiceScope Scope { get; }
-
-        public TContext Context { get; }
-
-        public TablePostStateJudge Judge { get; }
-
-        public HoldAndSqlStateJudge HoldJudge { get; }
-
-        public IHostDeleteGuard Guard =>
-            Scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
-
-        public async ValueTask DisposeAsync()
-        {
-            await Scope.DisposeAsync();
-            await _provider.DisposeAsync();
-            await _database.DisposeAsync();
-        }
     }
 
     // --- Scenario entities and contexts. ---
@@ -662,6 +540,17 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
     private sealed class HostDeleteLegalEntity
     {
         public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("4a000000-0000-0000-0000-000000000005")]
+    [Retain("host-delete-tenant", "Anchor")]
+    private sealed class HostDeleteTenantEntity
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
 
         public DateTimeOffset Anchor { get; set; }
     }
@@ -710,6 +599,18 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         }
     }
 
-    private sealed class SqlGenerationDbContext(DbContextOptions<SqlGenerationDbContext> options)
-        : DbContext(options);
+    private sealed class HostDeleteMultiTenantDbContext(
+        DbContextOptions<HostDeleteMultiTenantDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<HostDeleteTenantEntity>(entity =>
+            {
+                entity.ToTable(TenantTableName);
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
 }

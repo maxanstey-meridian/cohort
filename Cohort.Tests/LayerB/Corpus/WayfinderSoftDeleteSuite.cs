@@ -825,7 +825,6 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
 
         public DateTimeOffset? UpdatedAt { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletedAt { get; set; }
 
         public int? DeletedBy { get; set; }
@@ -843,7 +842,6 @@ public sealed class WayfinderSoftDeleteSuite : ILayerBSuite
 
         public DateTimeOffset? UpdatedAt { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletedAt { get; set; }
 
         public int? DeletedBy { get; set; }

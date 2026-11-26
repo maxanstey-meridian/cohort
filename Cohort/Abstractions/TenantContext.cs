@@ -32,4 +32,54 @@ public sealed record TenantContext
 
     /// <summary>Gets the tenant metadata tags.</summary>
     public IReadOnlyDictionary<string, string> Tags { get; }
+
+    /// <inheritdoc />
+    public bool Equals(TenantContext? other)
+    {
+        if (other is null)
+        {
+            return false;
+        }
+
+        if (
+            Id != other.Id
+            || !string.Equals(Jurisdiction, other.Jurisdiction, StringComparison.Ordinal)
+            || Tags.Count != other.Tags.Count
+        )
+        {
+            return false;
+        }
+
+        foreach (var (key, value) in Tags)
+        {
+            if (
+                !other.Tags.TryGetValue(key, out var otherValue)
+                || !string.Equals(value, otherValue, StringComparison.Ordinal)
+            )
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var tagsHash = 0;
+        foreach (var (key, value) in Tags)
+        {
+            tagsHash ^= HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(key),
+                value is null ? 0 : StringComparer.Ordinal.GetHashCode(value)
+            );
+        }
+
+        return HashCode.Combine(
+            Id,
+            Jurisdiction is null ? 0 : StringComparer.Ordinal.GetHashCode(Jurisdiction),
+            tagsHash
+        );
+    }
 }

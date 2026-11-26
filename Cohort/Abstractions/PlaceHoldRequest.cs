@@ -4,7 +4,7 @@ namespace Cohort.Domain;
 /// <param name="HoldId">The unique identifier for the hold.</param>
 /// <param name="Row">The retained row to protect.</param>
 /// <param name="Reason">The recorded reason for placing the hold.</param>
-/// <param name="ExpiresAt">The optional UTC expiry timestamp for the hold.</param>
+/// <param name="ExpiresAt">The optional expiry timestamp for the hold.</param>
 public sealed record PlaceHoldRequest(
     Guid HoldId,
     RetainedRow Row,

@@ -103,7 +103,7 @@ file static class Discoverer
         var cohortDir = Path.Combine(repoRoot, "Cohort");
         var rulingsPath = Path.Combine(repoRoot, "docs", "rulings.json");
         var capabilitiesPath = Path.Combine(repoRoot, "docs", "capabilities.json");
-        var publicApiPath = Path.Combine(repoRoot, "docs", "public-api.md");
+        var publicApiPath = Path.Combine(repoRoot, "docs", "public-api.json");
 
         if (!Directory.Exists(cohortDir))
         {
@@ -270,45 +270,39 @@ file static class Discoverer
         HashSet<string> slices
     )
     {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        var lines = File.ReadAllLines(path);
-        var inTable = false;
-
-        foreach (var rawLine in lines)
+        using var document = ParseJsonDocument(path);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
         {
-            var line = rawLine.Trim();
-            if (!line.StartsWith('|'))
-            {
-                inTable = false;
-                continue;
-            }
+            throw new DiscoveryException($"Expected JSON object in '{path}'.");
+        }
 
-            var cells = SplitMarkdownRow(line);
-            if (cells.Count < 3)
-            {
-                continue;
-            }
+        if (
+            !root.TryGetProperty("schemaVersion", out var versionElement)
+            || versionElement.ValueKind != JsonValueKind.Number
+            || !versionElement.TryGetInt32(out var schemaVersion)
+            || schemaVersion != 1
+        )
+        {
+            throw new DiscoveryException(
+                $"Missing or unsupported 'schemaVersion' in '{path}' (expected 1)."
+            );
+        }
 
-            if (cells[^1].Equals("Owning Slice", StringComparison.Ordinal))
-            {
-                inTable = true;
-                continue;
-            }
+        if (
+            !root.TryGetProperty("symbols", out var symbolsElement)
+            || symbolsElement.ValueKind != JsonValueKind.Array
+        )
+        {
+            throw new DiscoveryException($"Missing or invalid 'symbols' array in '{path}'.");
+        }
 
-            if (!inTable || IsSeparatorRow(cells))
-            {
-                continue;
-            }
-
-            var rawSymbol = UnwrapBackticks(cells[0]);
-            var slice = UnwrapBackticks(cells[^1]);
-            if (string.IsNullOrWhiteSpace(rawSymbol) || string.IsNullOrWhiteSpace(slice))
-            {
-                throw new DiscoveryException($"Malformed table row in '{path}': '{line}'.");
-            }
-
-            var symbol = StripGenericArguments(rawSymbol);
-            EnsureKnownSlice(slice, slices, $"docs/public-api.md ({symbol})");
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in symbolsElement.EnumerateArray())
+        {
+            var symbol = ReadRequiredString(item, "symbol", path, "symbols");
+            var slice = ReadRequiredString(item, "slice", path, $"symbols.{symbol}");
+            EnsureKnownSlice(slice, slices, $"docs/public-api.json ({symbol})");
 
             if (!map.TryAdd(symbol, slice))
             {
@@ -342,6 +336,7 @@ file static class Discoverer
         }
 
         var rows = new List<OracleRow>();
+        var matchedKeys = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var filePath in csFiles)
         {
@@ -358,9 +353,21 @@ file static class Discoverer
             foreach (var typeDecl in topLevelPublicTypes)
             {
                 var typeName = typeDecl.Identifier.ValueText;
-                ValidateTypeMapping(typeDecl, typeName, relativePath, sliceMap);
-                EmitRowsForType(typeDecl, typeName, relativePath, sliceMap, rows);
+                ValidateTypeMapping(typeDecl, typeName, relativePath, sliceMap, matchedKeys);
+                EmitRowsForType(typeDecl, typeName, relativePath, sliceMap, matchedKeys, rows);
             }
+        }
+
+        var staleSymbols = sliceMap
+            .Keys.Where(key => !matchedKeys.Contains(key))
+            .OrderBy(static key => key, StringComparer.Ordinal)
+            .ToList();
+        if (staleSymbols.Count > 0)
+        {
+            throw new DiscoveryException(
+                $"Stale symbol(s) in docs/public-api.json not found in Cohort/: "
+                    + $"{string.Join(", ", staleSymbols)}."
+            );
         }
 
         return rows;
@@ -370,11 +377,13 @@ file static class Discoverer
         BaseTypeDeclarationSyntax typeDecl,
         string typeName,
         string relativePath,
-        Dictionary<string, string> sliceMap
+        Dictionary<string, string> sliceMap,
+        HashSet<string> matchedKeys
     )
     {
         if (sliceMap.ContainsKey(typeName))
         {
+            matchedKeys.Add(typeName);
             return;
         }
 
@@ -389,6 +398,11 @@ file static class Discoverer
                 && publicMembers.All(member => sliceMap.ContainsKey($"{typeName}.{member}"))
             )
             {
+                foreach (var member in publicMembers)
+                {
+                    matchedKeys.Add($"{typeName}.{member}");
+                }
+
                 return;
             }
 
@@ -399,13 +413,13 @@ file static class Discoverer
             {
                 throw new DiscoveryException(
                     $"Unmapped public member(s) on '{typeName}' in '{relativePath}': "
-                        + $"{string.Join(", ", unmapped)}. Add them to docs/public-api.md."
+                        + $"{string.Join(", ", unmapped)}. Add them to docs/public-api.json."
                 );
             }
         }
 
         throw new DiscoveryException(
-            $"Public type '{typeName}' in '{relativePath}' is not mapped in docs/public-api.md."
+            $"Public type '{typeName}' in '{relativePath}' is not mapped in docs/public-api.json."
         );
     }
 
@@ -414,6 +428,7 @@ file static class Discoverer
         string typeName,
         string relativePath,
         Dictionary<string, string> sliceMap,
+        HashSet<string> matchedKeys,
         List<OracleRow> rows
     )
     {
@@ -423,7 +438,7 @@ file static class Discoverer
             foreach (var member in enumDecl.Members)
             {
                 var memberName = member.Identifier.ValueText;
-                var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap);
+                var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap, matchedKeys);
                 rows.Add(
                     new OracleRow(
                         $"api_enum_{enumSnake}_{ToSnakeCase(memberName)}",
@@ -446,7 +461,7 @@ file static class Discoverer
 
             foreach (var memberName in CollectDistinctInterfaceMemberNames(interfaceDecl))
             {
-                var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap);
+                var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap, matchedKeys);
                 rows.Add(
                     new OracleRow(
                         $"api_port_{portSnake}_{ToSnakeCase(memberName)}",
@@ -464,7 +479,7 @@ file static class Discoverer
             if (typeName.EndsWith("Attribute", StringComparison.Ordinal))
             {
                 var trimmedName = typeName[..^"Attribute".Length];
-                var slice = ResolveSlice(typeName, null, relativePath, sliceMap);
+                var slice = ResolveSlice(typeName, null, relativePath, sliceMap, matchedKeys);
                 rows.Add(
                     new OracleRow($"api_attr_{ToSnakeCase(trimmedName)}", slice, relativePath)
                 );
@@ -477,7 +492,13 @@ file static class Discoverer
                     var memberName in CollectDistinctPublicMemberNames(classDecl, staticOnly: false)
                 )
                 {
-                    var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap);
+                    var slice = ResolveSlice(
+                        typeName,
+                        memberName,
+                        relativePath,
+                        sliceMap,
+                        matchedKeys
+                    );
                     rows.Add(
                         new OracleRow($"api_opt_{ToSnakeCase(memberName)}", slice, relativePath)
                     );
@@ -493,7 +514,13 @@ file static class Discoverer
                     var memberName in CollectDistinctPublicMemberNames(classDecl, staticOnly: false)
                 )
                 {
-                    var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap);
+                    var slice = ResolveSlice(
+                        typeName,
+                        memberName,
+                        relativePath,
+                        sliceMap,
+                        matchedKeys
+                    );
                     rows.Add(
                         new OracleRow(
                             $"api_ext_{typeSnake}_{ToSnakeCase(memberName)}",
@@ -508,7 +535,7 @@ file static class Discoverer
 
             if (typeName.EndsWith("Exception", StringComparison.Ordinal))
             {
-                var slice = ResolveSlice(typeName, null, relativePath, sliceMap);
+                var slice = ResolveSlice(typeName, null, relativePath, sliceMap, matchedKeys);
                 rows.Add(new OracleRow($"api_type_{ToSnakeCase(typeName)}", slice, relativePath));
                 return;
             }
@@ -522,7 +549,13 @@ file static class Discoverer
             {
                 foreach (var memberName in staticMembers)
                 {
-                    var slice = ResolveSlice(typeName, memberName, relativePath, sliceMap);
+                    var slice = ResolveSlice(
+                        typeName,
+                        memberName,
+                        relativePath,
+                        sliceMap,
+                        matchedKeys
+                    );
                     rows.Add(
                         new OracleRow(
                             $"api_type_{typeSnake}_{ToSnakeCase(memberName)}",
@@ -531,8 +564,6 @@ file static class Discoverer
                         )
                     );
                 }
-
-                return;
             }
 
             if (HasModifier(compositeDecl.Modifiers, SyntaxKind.AbstractKeyword))
@@ -546,7 +577,13 @@ file static class Discoverer
 
                 foreach (var caseName in nestedCases)
                 {
-                    var slice = ResolveSlice(typeName, caseName, relativePath, sliceMap);
+                    var slice = ResolveSlice(
+                        typeName,
+                        caseName,
+                        relativePath,
+                        sliceMap,
+                        matchedKeys
+                    );
                     rows.Add(
                         new OracleRow(
                             $"api_type_{typeSnake}_{ToSnakeCase(caseName)}",
@@ -627,7 +664,11 @@ file static class Discoverer
                     break;
 
                 case FieldDeclarationSyntax field
-                    when HasModifier(field.Modifiers, SyntaxKind.ConstKeyword):
+                    when HasModifier(field.Modifiers, SyntaxKind.ConstKeyword)
+                        || (
+                            HasModifier(field.Modifiers, SyntaxKind.StaticKeyword)
+                            && HasModifier(field.Modifiers, SyntaxKind.ReadOnlyKeyword)
+                        ):
                     foreach (var variable in field.Declaration.Variables)
                     {
                         if (seen.Add(variable.Identifier.ValueText))
@@ -693,7 +734,8 @@ file static class Discoverer
         string typeName,
         string? memberName,
         string relativePath,
-        Dictionary<string, string> sliceMap
+        Dictionary<string, string> sliceMap,
+        HashSet<string> matchedKeys
     )
     {
         if (
@@ -701,17 +743,19 @@ file static class Discoverer
             && sliceMap.TryGetValue($"{typeName}.{memberName}", out var memberSlice)
         )
         {
+            matchedKeys.Add($"{typeName}.{memberName}");
             return memberSlice;
         }
 
         if (sliceMap.TryGetValue(typeName, out var typeSlice))
         {
+            matchedKeys.Add(typeName);
             return typeSlice;
         }
 
         var target = memberName is not null ? $"{typeName}.{memberName}" : typeName;
         throw new DiscoveryException(
-            $"No owning slice found in docs/public-api.md for '{target}' ({relativePath})."
+            $"No owning slice found in docs/public-api.json for '{target}' ({relativePath})."
         );
     }
 
@@ -846,81 +890,6 @@ file static class Discoverer
         }
 
         return false;
-    }
-
-    private static List<string> SplitMarkdownRow(string line)
-    {
-        var trimmed = line.Trim();
-        if (trimmed.StartsWith('|'))
-        {
-            trimmed = trimmed[1..];
-        }
-
-        if (trimmed.EndsWith('|'))
-        {
-            trimmed = trimmed[..^1];
-        }
-
-        return trimmed.Split('|').Select(static cell => cell.Trim()).ToList();
-    }
-
-    private static bool IsSeparatorRow(List<string> cells)
-    {
-        foreach (var cell in cells)
-        {
-            var stripped = cell.Replace("-", "", StringComparison.Ordinal)
-                .Replace(":", "", StringComparison.Ordinal)
-                .Trim();
-            if (stripped.Length != 0)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static string UnwrapBackticks(string value)
-    {
-        var trimmed = value.Trim();
-        if (trimmed.Length >= 2 && trimmed[0] == '`' && trimmed[^1] == '`')
-        {
-            return trimmed[1..^1].Trim();
-        }
-
-        return trimmed;
-    }
-
-    private static string StripGenericArguments(string symbol)
-    {
-        var builder = new StringBuilder(symbol.Length);
-        var depth = 0;
-
-        foreach (var ch in symbol)
-        {
-            if (ch == '<')
-            {
-                depth++;
-                continue;
-            }
-
-            if (ch == '>')
-            {
-                if (depth > 0)
-                {
-                    depth--;
-                }
-
-                continue;
-            }
-
-            if (depth == 0)
-            {
-                builder.Append(ch);
-            }
-        }
-
-        return builder.ToString();
     }
 
     private static string ToSnakeCase(string input)

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cohort.Tests.Support;
 using FluentAssertions;
 using Xunit;
 
@@ -32,7 +33,7 @@ public sealed class DocsSchemaCalibrationTests
     [Fact]
     public void CapabilitiesJson_MatchesPinnedSchemaAndCanonicalSlices()
     {
-        var path = Path.Combine(FindRepoRoot(), "docs", "capabilities.json");
+        var path = Path.Combine(TestRepoPaths.FindRepoRoot(), "docs", "capabilities.json");
         File.Exists(path).Should().BeTrue($"expected {path} to exist");
 
         using var document = JsonDocument.Parse(File.ReadAllText(path));
@@ -82,7 +83,7 @@ public sealed class DocsSchemaCalibrationTests
     [Fact]
     public void RulingsJson_MatchesPinnedSchemaAndCanonicalSlices()
     {
-        var path = Path.Combine(FindRepoRoot(), "docs", "rulings.json");
+        var path = Path.Combine(TestRepoPaths.FindRepoRoot(), "docs", "rulings.json");
         File.Exists(path).Should().BeTrue($"expected {path} to exist");
 
         using var document = JsonDocument.Parse(File.ReadAllText(path));
@@ -112,6 +113,44 @@ public sealed class DocsSchemaCalibrationTests
         ids.Should().OnlyHaveUniqueItems("ruling IDs must be unique");
     }
 
+    [Fact]
+    public void PublicApiJson_MatchesPinnedSchemaAndCanonicalSlices()
+    {
+        var path = Path.Combine(TestRepoPaths.FindRepoRoot(), "docs", "public-api.json");
+        File.Exists(path).Should().BeTrue($"expected {path} to exist");
+
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        var root = document.RootElement;
+
+        root.GetProperty("schemaVersion").GetInt32().Should().Be(1);
+
+        var symbolsElement = root.GetProperty("symbols");
+        symbolsElement.ValueKind.Should().Be(JsonValueKind.Array);
+        symbolsElement.GetArrayLength().Should().BeGreaterThan(0, "symbols must not be empty");
+
+        var canonicalSet = _canonicalSlices.ToHashSet(StringComparer.Ordinal);
+        var symbols = new List<string>();
+
+        foreach (var entry in symbolsElement.EnumerateArray())
+        {
+            var symbol = ReadRequiredString(entry, "symbol");
+            var slice = ReadRequiredString(entry, "slice");
+
+            symbol
+                .Should()
+                .NotContainAny(
+                    ["<", ">", "(", ")", "`"],
+                    $"symbol '{symbol}' must be unparameterised"
+                );
+            canonicalSet
+                .Should()
+                .Contain(slice, $"symbol '{symbol}' must reference a canonical slice");
+            symbols.Add(symbol);
+        }
+
+        symbols.Should().OnlyHaveUniqueItems("public API symbols must be unique");
+    }
+
     private static string ReadRequiredString(JsonElement element, string propertyName)
     {
         element
@@ -122,23 +161,5 @@ public sealed class DocsSchemaCalibrationTests
         var value = property.GetString();
         value.Should().NotBeNullOrWhiteSpace($"property '{propertyName}' must not be blank");
         return value!;
-    }
-
-    private static string FindRepoRoot()
-    {
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null)
-        {
-            if (File.Exists(Path.Combine(directory.FullName, "Cohort.slnx")))
-            {
-                return directory.FullName;
-            }
-
-            directory = directory.Parent;
-        }
-
-        throw new InvalidOperationException(
-            $"Could not locate repository root containing Cohort.slnx from '{AppContext.BaseDirectory}'."
-        );
     }
 }

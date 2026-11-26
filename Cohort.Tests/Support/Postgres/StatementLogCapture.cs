@@ -4,6 +4,11 @@ using Npgsql;
 
 namespace Cohort.Tests.Support.Postgres;
 
+// Hand-rolled over PostgreSQL's server-side `log_statement=all` stderr stream because
+// client-side hooks (`DbCommandInterceptor`, `DiagnosticListener`) cannot prove zero wire-level
+// SQL was sent on PostgreSQL 14 refusal and miss trigger-emitted server SQL, while
+// `pg_stat_statements` aggregates normalized queries without per-connection ordering or
+// unparameterized statement attribution.
 public sealed partial class StatementLogCapture
 {
     private static readonly TimeSpan _defaultReadTimeout = TimeSpan.FromSeconds(10);

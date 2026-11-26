@@ -333,6 +333,26 @@
       "id": "insufficient-trigger-privileges",
       "slice": "readiness",
       "description": "Refuses startup when the database role lacks the privileges required to read or invoke Cohort hold-guard functions and triggers."
+    },
+    {
+      "id": "invalid-options",
+      "slice": "readiness",
+      "description": "Refuses startup when CohortOptions has BatchSize <= 0, LockTimeout < TimeSpan.Zero, or an empty or whitespace MultiTenant, Schedule, TimeZone, or Anonymise property name."
+    },
+    {
+      "id": "invalid-anonymise-attribute",
+      "slice": "readiness",
+      "description": "Refuses startup when [Anonymise(AnonymiseMethod.FixedLiteral)] has literal: null or [AnonymiseWith] names a FactoryType that does not implement IAnonymiseValueFactory."
+    },
+    {
+      "id": "conflicting-retain-and-exempt",
+      "slice": "readiness",
+      "description": "Refuses startup when an entity carries both [Retain] and [ExemptFromRetention]."
+    },
+    {
+      "id": "erasure-subject-on-non-retained",
+      "slice": "readiness",
+      "description": "Refuses startup when an entity carries [ErasureSubject] without [Retain]."
     }
   ]
 }

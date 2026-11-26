@@ -19,11 +19,22 @@ public static class SoftDeleteWriters
     {
         ArgumentNullException.ThrowIfNull(flagPropertyName);
         ArgumentNullException.ThrowIfNull(deletedAtPropertyName);
-        return new FlagAndTimestampWriter(
-            flagPropertyName,
-            deletedAtPropertyName,
-            extraAssignments
-        );
+        return Custom(flagPropertyName, context =>
+        {
+            var list = new List<ColumnAssignment>
+            {
+                new ColumnAssignment.Set(flagPropertyName, true),
+                new ColumnAssignment.Set(deletedAtPropertyName, context.Now),
+            };
+
+            var extra = extraAssignments?.Invoke(context);
+            if (extra is not null)
+            {
+                list.AddRange(extra);
+            }
+
+            return list;
+        });
     }
 
     /// <summary>Creates a writer that stamps only a nullable deleted-at timestamp.</summary>
@@ -33,7 +44,21 @@ public static class SoftDeleteWriters
     )
     {
         ArgumentNullException.ThrowIfNull(deletedAtPropertyName);
-        return new TimestampOnlyWriter(deletedAtPropertyName, extraAssignments);
+        return Custom(deletedAtPropertyName, context =>
+        {
+            var list = new List<ColumnAssignment>
+            {
+                new ColumnAssignment.Set(deletedAtPropertyName, context.Now),
+            };
+
+            var extra = extraAssignments?.Invoke(context);
+            if (extra is not null)
+            {
+                list.AddRange(extra);
+            }
+
+            return list;
+        });
     }
 
     /// <summary>
@@ -47,84 +72,6 @@ public static class SoftDeleteWriters
         ArgumentNullException.ThrowIfNull(markerPropertyName);
         ArgumentNullException.ThrowIfNull(assignments);
         return new CustomWriter(markerPropertyName, assignments);
-    }
-
-    private sealed class FlagAndTimestampWriter : ISoftDeleteWriter
-    {
-        private readonly string _flagPropertyName;
-        private readonly string _deletedAtPropertyName;
-        private readonly Func<
-            ColumnAssignmentContext,
-            IReadOnlyList<ColumnAssignment>
-        >? _extraAssignments;
-
-        public FlagAndTimestampWriter(
-            string flagPropertyName,
-            string deletedAtPropertyName,
-            Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments
-        )
-        {
-            _flagPropertyName = flagPropertyName;
-            _deletedAtPropertyName = deletedAtPropertyName;
-            _extraAssignments = extraAssignments;
-        }
-
-        public string MarkerPropertyName => _flagPropertyName;
-
-        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context)
-        {
-            ArgumentNullException.ThrowIfNull(context);
-            var list = new List<ColumnAssignment>
-            {
-                new ColumnAssignment.Set(_flagPropertyName, true),
-                new ColumnAssignment.Set(_deletedAtPropertyName, context.Now),
-            };
-
-            var extra = _extraAssignments?.Invoke(context);
-            if (extra is not null)
-            {
-                list.AddRange(extra);
-            }
-
-            return list;
-        }
-    }
-
-    private sealed class TimestampOnlyWriter : ISoftDeleteWriter
-    {
-        private readonly string _deletedAtPropertyName;
-        private readonly Func<
-            ColumnAssignmentContext,
-            IReadOnlyList<ColumnAssignment>
-        >? _extraAssignments;
-
-        public TimestampOnlyWriter(
-            string deletedAtPropertyName,
-            Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments
-        )
-        {
-            _deletedAtPropertyName = deletedAtPropertyName;
-            _extraAssignments = extraAssignments;
-        }
-
-        public string MarkerPropertyName => _deletedAtPropertyName;
-
-        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context)
-        {
-            ArgumentNullException.ThrowIfNull(context);
-            var list = new List<ColumnAssignment>
-            {
-                new ColumnAssignment.Set(_deletedAtPropertyName, context.Now),
-            };
-
-            var extra = _extraAssignments?.Invoke(context);
-            if (extra is not null)
-            {
-                list.AddRange(extra);
-            }
-
-            return list;
-        }
     }
 
     private sealed class CustomWriter : ISoftDeleteWriter

@@ -479,7 +479,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                         );
                     }
                 },
-                cancellationToken
+                cancellationToken: cancellationToken
             );
 
             var expectedOutcome = expected.ExpectHostDeleteProtected
@@ -866,10 +866,8 @@ public sealed class FkMatrixSuite : ILayerBSuite
         public string? PiiText { get; set; }
         public DateTimeOffset? AnonymisedAt { get; set; }
 
-        [RetentionSoftDelete]
         public bool IsDeleted { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletedAt { get; set; }
     }
 
@@ -954,10 +952,8 @@ public sealed class FkMatrixSuite : ILayerBSuite
         public string? PiiText { get; set; }
         public DateTimeOffset? AnonymisedAt { get; set; }
 
-        [RetentionSoftDelete]
         public bool IsDeleted { get; set; }
 
-        [RetentionDeletedAt]
         public DateTimeOffset? DeletedAt { get; set; }
     }
 

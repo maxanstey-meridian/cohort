@@ -4,14 +4,14 @@ This document pins the public API surface of `Cohort` tracked by `Cohort/PublicA
 
 ## Attributes (`Cohort.Domain`)
 
-All 11 marker attributes are `public sealed class` types with `Inherited = false, AllowMultiple = false` and get-only properties.
+All 9 marker attributes are `public sealed class` types with `Inherited = false, AllowMultiple = false` and get-only properties.
 
 ### Class-level attributes (`AttributeTargets.Class`)
 
 | Type | Signature | Owning Slice |
 |---|---|---|
 | `RetainAttribute` | `RetainAttribute(string category, string anchorMember)` → `string Category { get; }`, `string AnchorMember { get; }` | `readiness` |
-| `RetentionEntityIdAttribute` | `RetentionEntityIdAttribute(string id)` → `Guid Id { get; }` (parsed via `Guid.Parse(id)` in constructor) | `readiness` |
+| `RetentionEntityIdAttribute` | `RetentionEntityIdAttribute(string id)` → `string Id { get; }` (stored verbatim; missing, empty, or malformed GUIDs refused by readiness) | `readiness` |
 | `ExemptFromRetentionAttribute` | `ExemptFromRetentionAttribute(string reason)` → `string Reason { get; }` | `readiness` |
 | `RetentionTenantlessAttribute` | `RetentionTenantlessAttribute()` | `readiness` |
 
@@ -23,8 +23,6 @@ All 11 marker attributes are `public sealed class` types with `Inherited = false
 | `AnonymiseWithAttribute` | `AnonymiseWithAttribute(Type factoryType)` → `Type FactoryType { get; }` | `sweep-strategies` |
 | `ErasureSubjectAttribute` | `ErasureSubjectAttribute(string kind)` → `string Kind { get; }` (stored verbatim; empty/whitespace refused by readiness) | `erasure` |
 | `RetentionTenantAttribute` | `RetentionTenantAttribute()` | `readiness` |
-| `RetentionSoftDeleteAttribute` | `RetentionSoftDeleteAttribute()` | `sweep-strategies` |
-| `RetentionDeletedAtAttribute` | `RetentionDeletedAtAttribute()` | `sweep-strategies` |
 | `RetentionAnonymisedAtAttribute` | `RetentionAnonymisedAtAttribute()` | `sweep-strategies` |
 
 ## Enums
@@ -47,7 +45,7 @@ All 11 marker attributes are `public sealed class` types with `Inherited = false
 | `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, CancellationToken cancellationToken = default)` | `holds` |
 | `IRetentionSweep` | `Task<RetentionSweepResult> ExecuteAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionRuleProvider` | `Task<RetentionRule?> ResolveAsync(RetentionResolutionContext context, CancellationToken cancellationToken = default)` | `sweep-purge` |
-| `IHostDeleteGuard` | `Task<HostDeleteOutcome> ExecuteAsync(IReadOnlyCollection<RetainedRow> rows, Func<CancellationToken, Task> deleteAction, CancellationToken cancellationToken = default)` | `host-delete` |
+| `IHostDeleteGuard` | `Task<HostDeleteOutcome> ExecuteAsync(IReadOnlyCollection<RetainedRow> rows, Func<CancellationToken, Task> deleteAction, TenantContext? tenant = null, CancellationToken cancellationToken = default)` | `host-delete` |
 | `IRetentionErasure` | `Task<ErasureResult> ExecuteAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `erasure` |
 | `IRetentionExecutionScope` | `Task RunAsync(RetentionExecutionContext context, Func<Task> work, CancellationToken cancellationToken = default)` | `runtime` |
 | `IRetentionTenantSource` | `Task<IReadOnlyList<TenantContext>> GetTenantsAsync(CancellationToken cancellationToken = default)` | `worker` |
@@ -63,7 +61,7 @@ All 11 marker attributes are `public sealed class` types with `Inherited = false
 | Type / Member | Signature | Owning Slice |
 |---|---|---|
 | `CohortOptions` | `public sealed class CohortOptions` (internal constructor; get-only properties): `TenancyMode TenancyMode`, `string? TenantPropertyName`, `ISoftDeleteWriter? SoftDeleteWriter`, `string? AnonymisedAtPropertyName`, `IAnonymiseUpdateHook? AnonymiseUpdateHook`, `int BatchSize` (default `5000`), `TimeSpan LockTimeout` (default `5s`), `string? Schedule` (default `null`), `string TimeZone` (default `"UTC"`) | `readiness` |
-| `CohortOptionsBuilder` | `public sealed class CohortOptionsBuilder` (all fluent methods return `CohortOptionsBuilder`): `SingleTenant()`, `MultiTenant(string tenantPropertyName)`, `SoftDelete(ISoftDeleteWriter writer)`, `SoftDeleteFlagAndTimestamp(string flagPropertyName, string deletedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments = null)`, `SoftDeleteTimestampOnly(string deletedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments = null)`, `Anonymise(string anonymisedAtPropertyName, IAnonymiseUpdateHook? updateHook = null)`, `Anonymise(string anonymisedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>> extraAssignments)`, `BatchSize(int batchSize)`, `LockTimeout(TimeSpan lockTimeout)`, `Schedule(string schedule)`, `TimeZone(string timeZone)` | `readiness` |
+| `CohortOptionsBuilder` | `public sealed class CohortOptionsBuilder` (all fluent methods return `CohortOptionsBuilder`): `SingleTenant()`, `MultiTenant(string tenantPropertyName)`, `SoftDelete(ISoftDeleteWriter writer)`, `SoftDeleteFlagAndTimestamp(string flagPropertyName, string deletedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments = null)`, `SoftDeleteTimestampOnly(string deletedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>>? extraAssignments = null)`, `Anonymise(string anonymisedAtPropertyName)`, `Anonymise(string anonymisedAtPropertyName, IAnonymiseUpdateHook? updateHook)`, `Anonymise(string anonymisedAtPropertyName, Func<ColumnAssignmentContext, IReadOnlyList<ColumnAssignment>> extraAssignments)`, `BatchSize(int batchSize)`, `LockTimeout(TimeSpan lockTimeout)`, `Schedule(string schedule)`, `TimeZone(string timeZone)` | `readiness` |
 | `RetentionExecutionScope` | `public static class RetentionExecutionScope` → `public static IRetentionExecutionScope Unisolated { get; }` | `runtime` |
 | `ServiceCollectionExtensions.AddCohort<TContext>` | `public static IServiceCollection AddCohort<TContext>(this IServiceCollection services, Action<CohortOptionsBuilder> configure) where TContext : DbContext` | `readiness` |
 | `ServiceCollectionExtensions.AddCohortWorker` | `public static IServiceCollection AddCohortWorker(this IServiceCollection services)` | `worker` |
@@ -87,10 +85,9 @@ All 11 marker attributes are `public sealed class` types with `Inherited = false
 | `RetentionEntityIds` | `public static class RetentionEntityIds` → `public static Guid Of<TEntity>()` | `readiness` |
 | `HoldGuard` | `public static class HoldGuard` → `public const string SqlState = "CH001"` | `holds` |
 | `PlaceHoldRequest` | `public sealed record PlaceHoldRequest(Guid HoldId, RetainedRow Row, string Reason, DateTimeOffset? ExpiresAt = null)` | `holds` |
-| `RetentionHold` | `public sealed record RetentionHold(Guid HoldId, Guid EntityId, string RecordKey, Guid? TenantId, string Reason, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt, DateTimeOffset? RemovedAt)` | `holds` |
 | `TenantContext` | `public sealed record TenantContext(Guid id, string? jurisdiction = null, IReadOnlyDictionary<string, string>? tags = null)` with get-only `Guid Id`, `string? Jurisdiction`, `IReadOnlyDictionary<string, string> Tags` (empty when `tags` is null) | `sweep-purge` |
 | `RetentionPeriod` | `public sealed record RetentionPeriod(int Years, int Months, int Days)` with static `Zero`, `FromDays(int)`, `FromMonths(int)`, `FromYears(int)` | `sweep-purge` |
-| `RetentionResolutionContext` | `public sealed record RetentionResolutionContext(string Category, TenantContext Tenant, DateTimeOffset Now)` | `sweep-purge` |
+| `RetentionResolutionContext` | `public sealed record RetentionResolutionContext(string Category, TenantContext? Tenant, DateTimeOffset Now)` | `sweep-purge` |
 | `RetentionRule` | `public sealed record RetentionRule(RetentionPeriod Period, RetentionStrategy Strategy, RetentionPeriod? LegalMin = null)` | `sweep-purge` |
 | `EntitySweepCount` | `public sealed record EntitySweepCount(Type EntityType, string Category, Guid? TenantId, RetentionStrategy Strategy, long Affected, long HeldCount, long SkippedCount, long NullAnchorCount, long RetainedCount, long DeferredCount, long BlockedCount)` | `sweep-purge` |
 | `RetentionSweepResult` | `public sealed record RetentionSweepResult(Guid SweepId, DateTimeOffset StartedAt, DateTimeOffset CompletedAt, IReadOnlyList<EntitySweepCount> Counts, IReadOnlyList<string> EntityFailures)` | `sweep-purge` |

@@ -71,11 +71,31 @@ rows:
     shortfall: null
     reason: null
     question: null
+  - id: api_type_retention_sweep_request_tenanted_request
+    where: Cohort/Abstractions/RetentionSweepRequest.cs
+    status: active
+    when: "A host or test pattern-matches a RetentionSweepRequest against the nested TenantedRequest case and reads its Tenant and At properties."
+    expect: "exit 0; RetentionSweepRequest.TenantedRequest is a public sealed nested record deriving from RetentionSweepRequest with no public constructor (constructible only via RetentionSweepRequest.Tenanted) and exposes Tenant and At."
+    source: written
+    sourceRef: "docs/public-api.md:109"
+    shortfall: null
+    reason: null
+    question: null
   - id: api_type_retention_sweep_request_untenanted
     where: Cohort/Abstractions/RetentionSweepRequest.cs
     status: active
     when: "The harness calls RetentionSweepRequest.Untenanted(at) with a DateTimeOffset, and again with no argument."
     expect: "exit 0; the first call returns an UntenantedRequest with At equal to the given instant and the second with At null, and neither request carries a tenant."
+    source: written
+    sourceRef: "docs/public-api.md:109"
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_type_retention_sweep_request_untenanted_request
+    where: Cohort/Abstractions/RetentionSweepRequest.cs
+    status: active
+    when: "A host or test pattern-matches a RetentionSweepRequest against the nested UntenantedRequest case and reads its At property."
+    expect: "exit 0; RetentionSweepRequest.UntenantedRequest is a public sealed nested record deriving from RetentionSweepRequest with no public constructor (constructible only via RetentionSweepRequest.Untenanted) and exposes At with no Tenant property."
     source: written
     sourceRef: "docs/public-api.md:109"
     shortfall: null
@@ -274,8 +294,8 @@ rows:
   - id: ruling_calendar_boundary
     where: docs/rulings.json#ruling-calendar-boundary
     status: shortfall
-    when: "CohortOptions.TimeZone is UTC and the harness runs sweeps at fixed asOf instants against rows anchored at the exact boundary instants: asOf 2025-03-31T00:00:00Z and 2024-03-31T00:00:00Z with a one-month period, asOf 2026-01-10T00:00:00Z with a 10-day period, any asOf with a zero period, and a rule pairing a period with a LegalMin."
-    expect: "exit 0; a row is purged exactly when anchor <= asOf - period, inclusive, with months clamped to the target month's last day: the one-month boundary of 2025-03-31T00:00:00Z is 2025-02-28T00:00:00Z, so a row anchored exactly then is purged and a row anchored 2025-03-01T00:00:00Z is not; the one-month boundary of 2024-03-31T00:00:00Z is 2024-02-29T00:00:00Z (leap day); the 10-day boundary of 2026-01-10T00:00:00Z is 2025-12-31T00:00:00Z and a row anchored exactly there is purged; a zero period purges a row anchored exactly at asOf; and with a LegalMin set a row is purged only when its anchor is also at or before asOf - legalMin."
+    when: "The harness runs sweeps at fixed asOf instants in UTC (asOf 2025-03-31T00:00:00Z and 2024-03-31T00:00:00Z with a one-month period, asOf 2026-01-10T00:00:00Z with a 10-day period, any asOf with a zero period, and a rule pairing a period with a LegalMin) and in a non-UTC time zone (CohortOptions.TimeZone = \"Europe/London\") across a BST/GMT DST boundary where the local calendar date differs from UTC."
+    expect: "exit 0; a row is purged exactly when anchor <= asOf - period, inclusive, computed in CohortOptions.TimeZone with months clamped to the target month's last day: in UTC, the one-month boundary of 2025-03-31T00:00:00Z is 2025-02-28T00:00:00Z (and 2025-03-01T00:00:00Z survives), the one-month boundary of 2024-03-31T00:00:00Z is 2024-02-29T00:00:00Z (leap day), the 10-day boundary of 2026-01-10T00:00:00Z is 2025-12-31T00:00:00Z, a zero period purges a row anchored at asOf, and a LegalMin requires anchor <= asOf - legalMin; in Europe/London across a DST boundary where the local calendar date is one day ahead of UTC, the cutoff uses the Europe/London local calendar date rather than UTC."
     source: ruling
     sourceRef: "docs/rulings.json#ruling-calendar-boundary"
     shortfall: "today's only registered IRetentionSweep is StubRetentionSweep, which throws NotImplementedException for every request, so no boundary instant is ever evaluated."

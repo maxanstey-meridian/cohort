@@ -3,12 +3,13 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using NSubstitute;
+using Npgsql;
 using Xunit;
 
 namespace Cohort.Tests.Oracle;
@@ -74,23 +75,150 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public void Api_Enum_Erasure_Transaction_Caller()
+    [Trait("OracleStatus", "shortfall")]
+    public async Task Api_Enum_Erasure_Transaction_Caller()
     {
-        string[] expectedMembers = ["Owned", "Caller"];
+        // Commit run: Cohort executes inside the caller's active PostgreSQL transaction without
+        // committing it early; once the caller commits, erased rows and ledger updates persist.
+        await using (
+            var commitScenario = await OracleScenario.CreateAsync<ErasurePortContext>(
+                fixture,
+                new StaticRuleProvider(
+                    (
+                        "erasure-port-plain",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    ),
+                    (
+                        "erasure-port-anonymise",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    )
+                ),
+                options => options.SingleTenant().Anonymise("AnonymisedAt"),
+                seedAsync: SeedPortCustomerAsync
+            )
+        )
+        {
+            await using var transaction =
+                await commitScenario.Context.Database.BeginTransactionAsync();
 
-        Enum.GetNames<ErasureTransaction>()
-            .Should()
-            .BeEquivalentTo(expectedMembers, "the locked enum exposes exactly these members");
-
-        Enum.TryParse<ErasureTransaction>(nameof(ErasureTransaction.Caller), out var caller)
-            .Should()
-            .BeTrue("Caller is a member of the public ErasureTransaction enum");
-        caller
-            .Should()
-            .Be(
-                ErasureTransaction.Caller,
-                "Caller names an erasure run that executes inside the caller's active database transaction using savepoints as needed"
+            var result = await commitScenario.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("oracle-port-email", "gone@example.com"),
+                    at: _erasureAt,
+                    transaction: ErasureTransaction.Caller
+                )
             );
+
+            // Before the caller commits, a separate connection must still see the subject row.
+            await TestSqlHelpers.AssertTableStateAsync(
+                commitScenario.Judge,
+                "oracle_erasure_port_customers",
+                [
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(1),
+                        TestSqlHelpers.Columns(("Email", "gone@example.com"))
+                    ),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(2),
+                        TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                    ),
+                ]
+            );
+
+            await transaction.CommitAsync();
+
+            await TestSqlHelpers.AssertTableStateAsync(
+                commitScenario.Judge,
+                "oracle_erasure_port_customers",
+                [
+                    RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(2),
+                        TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                    ),
+                ]
+            );
+
+            var commitLedger = await commitScenario.LedgerJudge.VerifyRunAsync(
+                "public",
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: null,
+                    RunKind: "erasure",
+                    Status: "completed",
+                    RequireCompletedAt: true,
+                    EntitySummaries:
+                    [
+                        new ExpectedEntitySummary(
+                            "20000000-0000-0000-0000-000000000001",
+                            "erasure-port-plain",
+                            "purge",
+                            Affected: 1
+                        ),
+                    ]
+                )
+            );
+            commitLedger.IsMatch.Should().BeTrue(commitLedger.FormatDiagnostics());
+        }
+
+        // Rollback run: when the caller rolls back its transaction, both the erased rows and the
+        // ledger updates are rolled back atomically.
+        await using (
+            var rollbackScenario = await OracleScenario.CreateAsync<ErasurePortContext>(
+                fixture,
+                new StaticRuleProvider(
+                    (
+                        "erasure-port-plain",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    ),
+                    (
+                        "erasure-port-anonymise",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    )
+                ),
+                options => options.SingleTenant().Anonymise("AnonymisedAt"),
+                seedAsync: SeedPortCustomerAsync
+            )
+        )
+        {
+            await using var transaction =
+                await rollbackScenario.Context.Database.BeginTransactionAsync();
+
+            var result = await rollbackScenario.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("oracle-port-email", "gone@example.com"),
+                    at: _erasureAt,
+                    transaction: ErasureTransaction.Caller
+                )
+            );
+
+            await transaction.RollbackAsync();
+
+            await TestSqlHelpers.AssertTableStateAsync(
+                rollbackScenario.Judge,
+                "oracle_erasure_port_customers",
+                [
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(1),
+                        TestSqlHelpers.Columns(("Email", "gone@example.com"))
+                    ),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(2),
+                        TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                    ),
+                ]
+            );
+
+            var runExists = await RetentionRunExistsAsync(
+                rollbackScenario.Database.AdminConnectionString,
+                result.SweepId
+            );
+            runExists
+                .Should()
+                .BeFalse(
+                    "rolling back the caller's transaction must also roll back the erasure ledger row"
+                );
+        }
     }
 
     [Fact]
@@ -156,6 +284,34 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
+    public void Api_Type_Retention_Erasure_Request_Tenanted_Request()
+    {
+        var caseType = typeof(RetentionErasureRequest.TenantedRequest);
+        caseType.IsNestedPublic.Should().BeTrue();
+        caseType.IsSealed.Should().BeTrue();
+        caseType.BaseType.Should().Be<RetentionErasureRequest>();
+        caseType
+            .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .Should()
+            .BeEmpty("TenantedRequest is constructible only via RetentionErasureRequest.Tenanted");
+
+        var tenant = new TenantContext(Guid.NewGuid());
+        var scope = ErasureScope.For("email", "gone@example.com");
+        RetentionErasureRequest request = RetentionErasureRequest.Tenanted(
+            tenant,
+            scope,
+            _erasureAt,
+            ErasureTransaction.Caller
+        );
+
+        var matched = request.Should().BeOfType<RetentionErasureRequest.TenantedRequest>().Which;
+        matched.Tenant.Should().Be(tenant);
+        matched.Scope.Should().Be(scope);
+        matched.At.Should().Be(_erasureAt);
+        matched.Transaction.Should().Be(ErasureTransaction.Caller);
+    }
+
+    [Fact]
     public void Api_Type_Retention_Erasure_Request_Untenanted()
     {
         AssertClosedRequestShape();
@@ -189,14 +345,46 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
             );
     }
 
+    [Fact]
+    public void Api_Type_Retention_Erasure_Request_Untenanted_Request()
+    {
+        var caseType = typeof(RetentionErasureRequest.UntenantedRequest);
+        caseType.IsNestedPublic.Should().BeTrue();
+        caseType.IsSealed.Should().BeTrue();
+        caseType.BaseType.Should().Be<RetentionErasureRequest>();
+        caseType
+            .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .Should()
+            .BeEmpty(
+                "UntenantedRequest is constructible only via RetentionErasureRequest.Untenanted"
+            );
+        caseType
+            .GetProperty("Tenant")
+            .Should()
+            .BeNull("UntenantedRequest exposes no Tenant property");
+
+        var scope = ErasureScope.For("email", "gone@example.com");
+        RetentionErasureRequest request = RetentionErasureRequest.Untenanted(
+            scope,
+            _erasureAt,
+            ErasureTransaction.Caller
+        );
+
+        var matched = request.Should().BeOfType<RetentionErasureRequest.UntenantedRequest>().Which;
+        matched.Scope.Should().Be(scope);
+        matched.At.Should().Be(_erasureAt);
+        matched.Transaction.Should().Be(ErasureTransaction.Caller);
+    }
+
     // --- Shortfall rows: locked expects that today's Phase 0 stubs do not deliver yet. ---
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Erasure_Execute_Async()
     {
-        await using var scenario = await CreateScenarioAsync<ErasurePortContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<ErasurePortContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "erasure-port-plain",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
@@ -247,9 +435,8 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
             }
         );
 
-        var erasure = scenario.Scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
         var requestScope = ErasureScope.For("oracle-port-email", "gone@example.com");
-        var result = await erasure.ExecuteAsync(
+        var result = await scenario.Erasure.ExecuteAsync(
             RetentionErasureRequest.Untenanted(requestScope, at: _erasureAt)
         );
 
@@ -276,22 +463,32 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 "ErasureResult carries only run metadata and per-table counts, never any erased row keys"
             );
 
-        await AssertTableStateAsync(
+        await TestSqlHelpers.AssertTableStateAsync(
             scenario.Judge,
             "oracle_erasure_port_customers",
             [
-                RowExpectation.Purged(Row(1)),
-                RowExpectation.Present(Row(2), Columns(("Email", "kept@example.com"))),
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                ),
             ]
         );
-        await AssertTableStateAsync(
+        await TestSqlHelpers.AssertTableStateAsync(
             scenario.Judge,
             "oracle_erasure_port_audits",
             [
-                RowExpectation.Anonymised(Row(1), Columns(("Email", null)), "AnonymisedAt"),
+                RowExpectation.Anonymised(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", null)),
+                    "AnonymisedAt"
+                ),
                 RowExpectation.Present(
-                    Row(2),
-                    Columns(("Email", "secret-b"), ("SubjectEmail", "kept@example.com"))
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(
+                        ("Email", "secret-b"),
+                        ("SubjectEmail", "kept@example.com")
+                    )
                 ),
             ]
         );
@@ -301,8 +498,9 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Erasure_Strict()
     {
-        await using var scenario = await CreateScenarioAsync<ErasureStrictContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<ErasureStrictContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "erasure-strict-soft-delete",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -310,6 +508,14 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 (
                     "erasure-strict-anonymise",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                ),
+                (
+                    "erasure-strict-legal-min",
+                    new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        LegalMin: RetentionPeriod.FromYears(6)
+                    )
                 )
             ),
             options =>
@@ -353,12 +559,27 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                             Email = "secret-b",
                         },
                     ]);
+                context
+                    .Set<ErasureStrictLegalMinRow>()
+                    .AddRange([
+                        new ErasureStrictLegalMinRow
+                        {
+                            Id = 1,
+                            Anchor = _dueAnchor,
+                            Email = "gone@example.com",
+                        },
+                        new ErasureStrictLegalMinRow
+                        {
+                            Id = 2,
+                            Anchor = _dueAnchor,
+                            Email = "kept@example.com",
+                        },
+                    ]);
                 await context.SaveChangesAsync();
             }
         );
 
-        var erasure = scenario.Scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
-        var result = await erasure.ExecuteAsync(
+        var result = await scenario.Erasure.ExecuteAsync(
             RetentionErasureRequest.Untenanted(
                 ErasureScope.For("oracle-strict-email", "gone@example.com"),
                 at: _erasureAt
@@ -376,6 +597,12 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
             .Be(
                 1,
                 "the entity with anonymise members has its subject row anonymised, not soft-deleted"
+            );
+        CountFor(result, typeof(ErasureStrictLegalMinRow))
+            .Affected.Should()
+            .Be(
+                0,
+                "a matching row still within a positive RetentionRule.LegalMin period is protected from erasure"
             );
 
         typeof(ErasureResult)
@@ -401,51 +628,70 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                         "20000000-0000-0000-0000-000000000003",
                         "erasure-strict-soft-delete",
                         "purge",
-                        Affected: 1,
-                        Held: 0,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 0
+                        Affected: 1
                     ),
                     new ExpectedEntitySummary(
                         "20000000-0000-0000-0000-000000000004",
                         "erasure-strict-anonymise",
                         "anonymise",
-                        Affected: 1,
-                        Held: 0,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 0
+                        Affected: 1
+                    ),
+                    new ExpectedEntitySummary(
+                        "20000000-0000-0000-0000-000000000006",
+                        "erasure-strict-legal-min",
+                        "purge",
+                        Affected: 0
                     ),
                 ]
             )
         );
         ledgerJudgement.IsMatch.Should().BeTrue(ledgerJudgement.FormatDiagnostics());
 
-        await AssertTableStateAsync(
+        await TestSqlHelpers.AssertTableStateAsync(
             scenario.Judge,
             "oracle_erasure_strict_soft_delete",
             [
-                RowExpectation.Purged(Row(1)),
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
                 RowExpectation.Present(
-                    Row(2),
-                    Columns(("Email", "kept@example.com"), ("IsDeleted", false))
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("Email", "kept@example.com"), ("IsDeleted", false))
                 ),
             ]
         );
-        await AssertTableStateAsync(
+        await TestSqlHelpers.AssertTableStateAsync(
             scenario.Judge,
             "oracle_erasure_strict_anonymise",
             [
-                RowExpectation.Anonymised(Row(1), Columns(("Email", null)), "AnonymisedAt"),
-                RowExpectation.Present(Row(2), Columns(("Email", "secret-b"))),
+                RowExpectation.Anonymised(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", null)),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("Email", "secret-b"))
+                ),
+            ]
+        );
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_erasure_strict_legal_min",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", "gone@example.com"))
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                ),
             ]
         );
     }
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public void Ruling_Erasure_Subject_Kind()
+    public async Task Ruling_Erasure_Subject_Kind()
     {
         new ErasureSubjectAttribute("email").Kind.Should().Be("email");
         new ErasureSubjectAttribute("").Kind.Should().Be("");
@@ -456,11 +702,15 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         services.AddDbContext<ErasureSubjectKindContext>(options =>
             options.UseNpgsql(ProbeConnectionString)
         );
+        services.AddCohort<ErasureSubjectKindContext>(o => o.SingleTenant());
+        services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider());
 
-        var act = FluentActions.Invoking(() =>
-            services.AddCohort<ErasureSubjectKindContext>(o => o.SingleTenant())
-        );
-        var exception = act.Should().Throw<CohortReadinessException>().Which;
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+
+        var act = () => sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
+        var exception = (await act.Should().ThrowAsync<CohortReadinessException>()).Which;
 
         exception
             .Errors.Should()
@@ -495,76 +745,40 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         cases.Should().OnlyContain(caseType => caseType.IsSealed);
     }
 
-    private static IRetentionRuleProvider RuleProvider(
-        params (string Category, RetentionRule Rule)[] rules
-    )
+    private static async Task SeedPortCustomerAsync(ErasurePortContext context)
     {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        foreach (var (category, rule) in rules)
-        {
-            provider
-                .ResolveAsync(
-                    Arg.Is<RetentionResolutionContext>(context => context.Category == category),
-                    Arg.Any<CancellationToken>()
-                )
-                .Returns(rule);
-        }
-
-        return provider;
+        context
+            .Set<ErasurePortCustomer>()
+            .AddRange([
+                new ErasurePortCustomer
+                {
+                    Id = 1,
+                    Anchor = _dueAnchor,
+                    Email = "gone@example.com",
+                },
+                new ErasurePortCustomer
+                {
+                    Id = 2,
+                    Anchor = _dueAnchor,
+                    Email = "kept@example.com",
+                },
+            ]);
+        await context.SaveChangesAsync();
     }
 
-    private async Task<Scenario<TContext>> CreateScenarioAsync<TContext>(
-        IRetentionRuleProvider ruleProvider,
-        Action<CohortOptionsBuilder> configureOptions,
-        Func<TContext, Task> seedAsync
-    )
-        where TContext : DbContext
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
-        try
-        {
-            var services = new ServiceCollection();
-            services.AddDbContext<TContext>(options =>
-                options.UseNpgsql(database.MigratorConnectionString)
-            );
-            services.AddCohort<TContext>(configureOptions);
-            services.AddSingleton(ruleProvider);
-
-            provider = services.BuildServiceProvider();
-            scope = provider.CreateAsyncScope();
-            var context = scope.Value.ServiceProvider.GetRequiredService<TContext>();
-            await context.Database.EnsureCreatedAsync();
-            await seedAsync(context);
-
-            return new Scenario<TContext>(database, provider, scope.Value);
-        }
-        catch
-        {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
-
-            await database.DisposeAsync();
-            throw;
-        }
-    }
-
-    private static async Task AssertTableStateAsync(
-        TablePostStateJudge judge,
-        string table,
-        IReadOnlyList<RowExpectation> expectations
+    private static async Task<bool> RetentionRunExistsAsync(
+        string adminConnectionString,
+        Guid runId
     )
     {
-        var judgement = await judge.VerifyAsync("public", table, expectations);
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
+        await using var connection = new NpgsqlConnection(adminConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM public.retention_runs WHERE run_id = @runId);",
+            connection
+        );
+        command.Parameters.AddWithValue("runId", runId);
+        return (bool)(await command.ExecuteScalarAsync())!;
     }
 
     private static EntitySweepCount CountFor(ErasureResult result, Type entityType)
@@ -572,52 +786,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         var counts = result.Counts.FirstOrDefault(count => count.EntityType == entityType);
         counts.Should().NotBeNull($"the erasure result reports counts for {entityType.Name}");
         return counts!;
-    }
-
-    private static Dictionary<string, object?> Row(int id) => new() { ["Id"] = id };
-
-    private static Dictionary<string, object?> Columns(params (string Name, object? Value)[] values)
-    {
-        var columns = new Dictionary<string, object?>();
-        foreach (var (name, value) in values)
-        {
-            columns[name] = value;
-        }
-
-        return columns;
-    }
-
-    private sealed class Scenario<TContext> : IAsyncDisposable
-        where TContext : DbContext
-    {
-        private readonly TestPostgresDatabase _database;
-        private readonly ServiceProvider _provider;
-
-        public Scenario(
-            TestPostgresDatabase database,
-            ServiceProvider provider,
-            AsyncServiceScope scope
-        )
-        {
-            _database = database;
-            _provider = provider;
-            Scope = scope;
-            Judge = new TablePostStateJudge(database.AdminConnectionString);
-            LedgerJudge = new LedgerJudge(database.AdminConnectionString);
-        }
-
-        public AsyncServiceScope Scope { get; }
-
-        public TablePostStateJudge Judge { get; }
-
-        public LedgerJudge LedgerJudge { get; }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Scope.DisposeAsync();
-            await _provider.DisposeAsync();
-            await _database.DisposeAsync();
-        }
     }
 
     // --- Scenario entities and contexts. ---
@@ -684,6 +852,18 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         public DateTimeOffset? AnonymisedAt { get; set; }
     }
 
+    [RetentionEntityId("20000000-0000-0000-0000-000000000006")]
+    [Retain("erasure-strict-legal-min", "Anchor")]
+    private sealed class ErasureStrictLegalMinRow
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [ErasureSubject("oracle-strict-email")]
+        public string Email { get; set; } = string.Empty;
+    }
+
     [RetentionEntityId("20000000-0000-0000-0000-000000000005")]
     [Retain("erasure-subject-kind", "Anchor")]
     private sealed class ErasureSubjectKindEntity
@@ -730,26 +910,23 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 entity.ToTable("oracle_erasure_strict_anonymise");
                 entity.HasKey(e => e.Id);
             });
+            modelBuilder.Entity<ErasureStrictLegalMinRow>(entity =>
+            {
+                entity.ToTable("oracle_erasure_strict_legal_min");
+                entity.HasKey(e => e.Id);
+            });
             modelBuilder.ConfigureCohortTables();
         }
     }
 
-    private sealed class ErasureSubjectKindContext : DbContext
+    private sealed class ErasureSubjectKindContext(
+        DbContextOptions<ErasureSubjectKindContext> options
+    ) : DbContext(options)
     {
-        public ErasureSubjectKindContext() { }
-
-        public ErasureSubjectKindContext(DbContextOptions<ErasureSubjectKindContext> options)
-            : base(options) { }
-
-        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            if (!optionsBuilder.IsConfigured)
-            {
-                optionsBuilder.UseNpgsql();
-            }
-        }
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
             modelBuilder.Entity<ErasureSubjectKindEntity>();
+            modelBuilder.ConfigureCohortTables();
+        }
     }
 }

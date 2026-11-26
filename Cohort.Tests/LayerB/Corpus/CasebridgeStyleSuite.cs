@@ -737,7 +737,7 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
                                 deleteExecuted = true;
                                 return Task.CompletedTask;
                             },
-                            cancellationToken
+                            cancellationToken: cancellationToken
                         )
                         .ConfigureAwait(false);
 

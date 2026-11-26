@@ -5,6 +5,8 @@ using System.Transactions;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -12,12 +14,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
-using NSubstitute;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 using DataIsolationLevel = System.Data.IsolationLevel;
 using TxIsolationLevel = System.Transactions.IsolationLevel;
 
-namespace Cohort.Tests;
+namespace Cohort.Tests.Oracle;
 
 [Collection(PostgresCollection.Name)]
 public sealed class RuntimeOracleTests(
@@ -39,6 +41,59 @@ public sealed class RuntimeOracleTests(
             due_at timestamptz NOT NULL,
             label text NOT NULL
         );
+
+        CREATE TABLE public.retention_holds (
+            hold_id uuid PRIMARY KEY,
+            entity_id uuid NOT NULL,
+            record_key text NOT NULL,
+            tenant_id uuid NULL,
+            reason text NOT NULL,
+            created_at timestamptz NOT NULL,
+            expires_at timestamptz NULL,
+            removed_at timestamptz NULL
+        );
+
+        CREATE TABLE public.retention_runs (
+            run_id uuid PRIMARY KEY,
+            tenant_id uuid NULL,
+            run_kind text NOT NULL,
+            status text NOT NULL,
+            started_at timestamptz NOT NULL,
+            completed_at timestamptz NULL
+        );
+
+        CREATE TABLE public.retention_run_entity_summaries (
+            run_id uuid NOT NULL REFERENCES public.retention_runs(run_id),
+            entity_id uuid NOT NULL,
+            category text NOT NULL,
+            strategy text NOT NULL,
+            affected bigint NOT NULL,
+            held bigint NOT NULL,
+            blocked bigint NOT NULL,
+            deferred bigint NOT NULL,
+            null_anchor bigint NOT NULL,
+            PRIMARY KEY (run_id, entity_id)
+        );
+
+        CREATE TABLE public.retention_run_rows (
+            run_id uuid NOT NULL REFERENCES public.retention_runs(run_id),
+            entity_id uuid NOT NULL,
+            record_key text NOT NULL,
+            PRIMARY KEY (run_id, entity_id, record_key)
+        );
+
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cohort_app_tenant')
+                AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cohort_app_system') THEN
+                GRANT SELECT, INSERT, UPDATE, DELETE
+                    ON public.retention_holds,
+                       public.retention_runs,
+                       public.retention_run_entity_summaries,
+                       public.retention_run_rows
+                    TO cohort_app_tenant, cohort_app_system;
+            END IF;
+        END $$;
         """;
 
     private const string OwnedTxFailureTriggerSql = """
@@ -218,260 +273,114 @@ public sealed class RuntimeOracleTests(
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public async Task Cap_Runtime_Caller_Tx_Raw_Connection()
-    {
-        await using var db = await CreateRuntimeDatabaseAsync();
-        var committedRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (committedRowId, Guid.NewGuid(), Guid.NewGuid(), "committed")
-        );
-
-        // The host opens an NpgsqlTransaction directly on the connection and never enlists
-        // through the EF Core transaction API; Cohort executes inside the caller-owned
-        // transaction and leaves commit and rollback to the caller.
-        await using (var connection = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var callerTransaction = await connection.BeginTransactionAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
+    public async Task Cap_Runtime_Caller_Tx_Raw_Connection() =>
+        await ProveCallerTransactionAsync(
+            async (db, shouldCommit, runAndAssertAsync) =>
             {
+                // The host opens an NpgsqlTransaction directly on the connection and never enlists
+                // through the EF Core transaction API; Cohort executes inside the caller-owned
+                // transaction and leaves commit and rollback to the caller.
+                await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
+                await connection.OpenAsync();
+                await using var callerTransaction = await connection.BeginTransactionAsync();
+
+                await using var provider = BuildCohort(
+                    o => o.UseNpgsql(connection),
+                    o =>
+                    {
+                        o.SingleTenant();
+                        o.LockTimeout(TimeSpan.FromSeconds(5));
+                    }
+                );
+                await using var scope = provider.CreateAsyncScope();
                 var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
                 context
                     .Database.CurrentTransaction.Should()
                     .BeNull("the host did not enlist through the EF Core transaction API");
 
                 var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-                CountFor(result, typeof(RuntimeTenantRecord))
-                    .Affected.Should()
-                    .Be(1, "the sweep executes inside the caller-owned NpgsqlTransaction");
+                await runAndAssertAsync(connection, callerTransaction, sweep);
 
-                (await CountTenantRowsAsync(connection, callerTransaction))
-                    .Should()
-                    .Be(0, "the retirement joins the caller transaction");
-                (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-                    .Should()
-                    .BeTrue("the retirement is uncommitted while the caller transaction is open");
-
-                await callerTransaction.CommitAsync();
+                if (shouldCommit)
+                {
+                    await callerTransaction.CommitAsync();
+                }
+                else
+                {
+                    await callerTransaction.RollbackAsync();
+                }
             }
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-            .Should()
-            .BeFalse("the caller's commit makes the retirement durable");
-
-        var rolledBackRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (rolledBackRowId, Guid.NewGuid(), Guid.NewGuid(), "rolled-back")
         );
-
-        await using (var connection = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var callerTransaction = await connection.BeginTransactionAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
-            {
-                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-                CountFor(result, typeof(RuntimeTenantRecord)).Affected.Should().Be(1);
-
-                (await CountTenantRowsAsync(connection, callerTransaction)).Should().Be(0);
-
-                await callerTransaction.RollbackAsync();
-            }
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, rolledBackRowId))
-            .Should()
-            .BeTrue("rollback stays with the caller, so the row survives");
-    }
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public async Task Cap_Runtime_Caller_Tx_Transaction_Scope()
-    {
-        await using var db = await CreateRuntimeDatabaseAsync();
-        var committedRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (committedRowId, Guid.NewGuid(), Guid.NewGuid(), "committed")
-        );
-
-        using (
-            var ambient = new TransactionScope(
-                TransactionScopeOption.Required,
-                new TransactionOptions { IsolationLevel = TxIsolationLevel.ReadCommitted },
-                TransactionScopeAsyncFlowOption.Enabled
-            )
-        )
-        {
-            await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
-            await connection.OpenAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
+    public async Task Cap_Runtime_Caller_Tx_Transaction_Scope() =>
+        await ProveCallerTransactionAsync(
+            async (db, shouldCommit, runAndAssertAsync) =>
             {
-                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
+                using var ambient = new TransactionScope(
+                    TransactionScopeOption.Required,
+                    new TransactionOptions { IsolationLevel = TxIsolationLevel.ReadCommitted },
+                    TransactionScopeAsyncFlowOption.Enabled
                 );
-                CountFor(result, typeof(RuntimeTenantRecord))
-                    .Affected.Should()
-                    .Be(1, "the sweep executes inside the ambient TransactionScope");
 
-                (await CountTenantRowsAsync(connection, transaction: null))
-                    .Should()
-                    .Be(0, "the retirement joins the ambient transaction");
-                (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-                    .Should()
-                    .BeTrue("changes commit only when the ambient scope completes successfully");
+                await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
+                await connection.OpenAsync();
 
-                ambient.Complete();
+                await using var provider = BuildCohort(
+                    o => o.UseNpgsql(connection),
+                    o =>
+                    {
+                        o.SingleTenant();
+                        o.LockTimeout(TimeSpan.FromSeconds(5));
+                    }
+                );
+                await using var scope = provider.CreateAsyncScope();
+                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+                await runAndAssertAsync(connection, null, sweep);
+
+                if (shouldCommit)
+                {
+                    ambient.Complete();
+                }
             }
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-            .Should()
-            .BeFalse("the completed ambient scope made the retirement durable");
-
-        var rolledBackRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (rolledBackRowId, Guid.NewGuid(), Guid.NewGuid(), "rolled-back")
         );
-
-        using (
-            var ambient = new TransactionScope(
-                TransactionScopeOption.Required,
-                new TransactionOptions { IsolationLevel = TxIsolationLevel.ReadCommitted },
-                TransactionScopeAsyncFlowOption.Enabled
-            )
-        )
-        {
-            await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
-            await connection.OpenAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
-            {
-                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-                CountFor(result, typeof(RuntimeTenantRecord)).Affected.Should().Be(1);
-
-                (await CountTenantRowsAsync(connection, transaction: null)).Should().Be(0);
-            }
-
-            // Completing nothing: disposing without Complete rolls the ambient scope back.
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, rolledBackRowId))
-            .Should()
-            .BeTrue("the incompletely completed scope rolled back, so the row survives");
-    }
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
-    public async Task Cap_Runtime_Caller_Tx_Use_Transaction()
-    {
-        await using var db = await CreateRuntimeDatabaseAsync();
-        var committedRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (committedRowId, Guid.NewGuid(), Guid.NewGuid(), "committed")
-        );
-
-        await using (var connection = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var callerTransaction = await connection.BeginTransactionAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
+    public async Task Cap_Runtime_Caller_Tx_Use_Transaction() =>
+        await ProveCallerTransactionAsync(
+            async (db, shouldCommit, runAndAssertAsync) =>
             {
+                await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
+                await connection.OpenAsync();
+                await using var callerTransaction = await connection.BeginTransactionAsync();
+
+                await using var provider = BuildCohort(
+                    o => o.UseNpgsql(connection),
+                    o =>
+                    {
+                        o.SingleTenant();
+                        o.LockTimeout(TimeSpan.FromSeconds(5));
+                    }
+                );
+                await using var scope = provider.CreateAsyncScope();
                 var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
                 await context.Database.UseTransactionAsync(callerTransaction);
 
                 var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-                CountFor(result, typeof(RuntimeTenantRecord))
-                    .Affected.Should()
-                    .Be(1, "the sweep executes inside the enlisted external DbTransaction");
+                await runAndAssertAsync(connection, callerTransaction, sweep);
 
-                (await CountTenantRowsAsync(connection, callerTransaction))
-                    .Should()
-                    .Be(0, "the retirement joins the enlisted external transaction");
-                (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-                    .Should()
-                    .BeTrue("the retirement is uncommitted while the caller transaction is open");
-
-                await callerTransaction.CommitAsync();
+                if (shouldCommit)
+                {
+                    await callerTransaction.CommitAsync();
+                }
+                else
+                {
+                    await callerTransaction.RollbackAsync();
+                }
             }
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-            .Should()
-            .BeFalse("the caller's commit makes the retirement durable");
-
-        var rolledBackRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (rolledBackRowId, Guid.NewGuid(), Guid.NewGuid(), "rolled-back")
         );
-
-        await using (var connection = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var callerTransaction = await connection.BeginTransactionAsync();
-
-            await using (
-                var provider = BuildCohort(o => o.UseNpgsql(connection), o => o.SingleTenant())
-            )
-            await using (var scope = provider.CreateAsyncScope())
-            {
-                var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
-                await context.Database.UseTransactionAsync(callerTransaction);
-
-                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-                CountFor(result, typeof(RuntimeTenantRecord)).Affected.Should().Be(1);
-
-                (await CountTenantRowsAsync(connection, callerTransaction)).Should().Be(0);
-
-                await callerTransaction.RollbackAsync();
-            }
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, rolledBackRowId))
-            .Should()
-            .BeTrue("rollback stays with the caller, so the row survives");
-    }
 
     [Fact]
     [Trait("OracleStatus", "shortfall")]
@@ -523,9 +432,11 @@ public sealed class RuntimeOracleTests(
                 .Be(3, "Cohort retires the due rows in its own batch");
         }
 
-        await AssertTenantRowsAsync(
-            db.AdminConnectionString,
-            committedIds.Select(PurgedRow).ToArray()
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
+            committedIds.Select(PurgedRow).ToArray(),
+            strictRowCount: true
         );
 
         // Half two: a failed batch rolls back without leaving partial retirement behind.
@@ -570,11 +481,11 @@ public sealed class RuntimeOracleTests(
             }
         }
 
-        await AssertTenantRowsAsync(
-            db.AdminConnectionString,
-            PresentRow(firstRowId),
-            PresentRow(failingRowId),
-            PresentRow(thirdRowId)
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
+            [PresentRow(firstRowId), PresentRow(failingRowId), PresentRow(thirdRowId)],
+            strictRowCount: true
         );
     }
 
@@ -583,73 +494,82 @@ public sealed class RuntimeOracleTests(
     public async Task Cap_Runtime_Pgbouncer_Transaction_Mode()
     {
         var databaseName = await pgbouncer.CreateDatabaseAsync();
-        await pgbouncer.ExecuteSqlAsync(databaseName, RuntimeSchemaSql);
-
-        var subjectId = Guid.NewGuid();
-        var otherSubjectId = Guid.NewGuid();
-        var firstSubjectRowId = Guid.NewGuid();
-        var secondSubjectRowId = Guid.NewGuid();
-        var otherRowId = Guid.NewGuid();
-
-        await using (
-            var adminConnection = new NpgsqlConnection(
-                pgbouncer.BuildAdminConnectionString(databaseName)
-            )
-        )
+        try
         {
-            await adminConnection.OpenAsync();
-            await SeedTenantRowsAsync(
-                adminConnection,
-                (firstSubjectRowId, Guid.NewGuid(), subjectId, "pgbouncer-one"),
-                (secondSubjectRowId, Guid.NewGuid(), subjectId, "pgbouncer-two"),
-                (otherRowId, Guid.NewGuid(), otherSubjectId, "pgbouncer-other")
+            await pgbouncer.ExecuteSqlAsync(databaseName, RuntimeSchemaSql);
+
+            var subjectId = Guid.NewGuid();
+            var otherSubjectId = Guid.NewGuid();
+            var firstSubjectRowId = Guid.NewGuid();
+            var secondSubjectRowId = Guid.NewGuid();
+            var otherRowId = Guid.NewGuid();
+
+            await using (
+                var adminConnection = new NpgsqlConnection(
+                    pgbouncer.BuildAdminConnectionString(databaseName)
+                )
+            )
+            {
+                await adminConnection.OpenAsync();
+                await SeedTenantRowsAsync(
+                    adminConnection,
+                    (firstSubjectRowId, Guid.NewGuid(), subjectId, "pgbouncer-one"),
+                    (secondSubjectRowId, Guid.NewGuid(), subjectId, "pgbouncer-two"),
+                    (otherRowId, Guid.NewGuid(), otherSubjectId, "pgbouncer-other")
+                );
+            }
+
+            // BatchSize(1) forces one transaction per retired row, so pooled server connections
+            // rotate between batches and any session-pinned state would break the run.
+            await using var provider = BuildCohort(
+                o => o.UseNpgsql(pgbouncer.BuildPgBouncerConnectionString(databaseName)),
+                o =>
+                {
+                    o.SingleTenant();
+                    o.BatchSize(1);
+                }
+            );
+            await using var scope = provider.CreateAsyncScope();
+            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            var erasure = scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
+
+            var erasureResult = await erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("runtime-pgbouncer-subject", subjectId)
+                )
+            );
+            erasureResult
+                .Complete.Should()
+                .BeTrue("erasure batches complete through PgBouncer transaction pooling");
+            erasureResult
+                .Counts.Should()
+                .Contain(
+                    count => count.EntityType == typeof(RuntimeTenantRecord) && count.Affected == 2,
+                    "both subject rows erase through the transaction-pooling proxy"
+                );
+
+            var sweepResult = await sweep.ExecuteAsync(
+                RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
+            );
+            CountFor(sweepResult, typeof(RuntimeTenantRecord))
+                .Affected.Should()
+                .Be(1, "the remaining batch retires through the proxy as connections rotate");
+
+            await AssertTableStateAsync(
+                new TablePostStateJudge(pgbouncer.BuildAdminConnectionString(databaseName)),
+                "public.runtime_records",
+                [
+                    PurgedRow(firstSubjectRowId),
+                    PurgedRow(secondSubjectRowId),
+                    PurgedRow(otherRowId),
+                ],
+                strictRowCount: true
             );
         }
-
-        // BatchSize(1) forces one transaction per retired row, so pooled server connections
-        // rotate between batches and any session-pinned state would break the run.
-        await using var provider = BuildCohort(
-            o => o.UseNpgsql(pgbouncer.BuildPgBouncerConnectionString(databaseName)),
-            o =>
-            {
-                o.SingleTenant();
-                o.BatchSize(1);
-            }
-        );
-        await using var scope = provider.CreateAsyncScope();
-        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-        var erasure = scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
-
-        var erasureResult = await erasure.ExecuteAsync(
-            RetentionErasureRequest.Untenanted(
-                ErasureScope.For("runtime-pgbouncer-subject", subjectId)
-            )
-        );
-        erasureResult
-            .Complete.Should()
-            .BeTrue("erasure batches complete through PgBouncer transaction pooling");
-        erasureResult
-            .Counts.Should()
-            .Contain(
-                count => count.EntityType == typeof(RuntimeTenantRecord) && count.Affected == 2,
-                "both subject rows erase through the transaction-pooling proxy"
-            );
-
-        var sweepResult = await sweep.ExecuteAsync(
-            RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-        );
-        CountFor(sweepResult, typeof(RuntimeTenantRecord))
-            .Affected.Should()
-            .Be(1, "the remaining batch retires through the proxy as connections rotate");
-
-        var judge = new TablePostStateJudge(pgbouncer.BuildAdminConnectionString(databaseName));
-        var judgeResult = await judge.VerifyAsync(
-            "public",
-            "runtime_records",
-            [PurgedRow(firstSubjectRowId), PurgedRow(secondSubjectRowId), PurgedRow(otherRowId)],
-            strictRowCount: true
-        );
-        judgeResult.IsMatch.Should().BeTrue(judgeResult.FormatDiagnostics());
+        finally
+        {
+            await pgbouncer.DropDatabaseAsync(databaseName);
+        }
     }
 
     [Fact]
@@ -667,11 +587,20 @@ public sealed class RuntimeOracleTests(
         var rowIds = new[] { Guid.NewGuid(), Guid.NewGuid() };
         await SeedTenantlessRowsAsync(db.AdminConnectionString, rowIds);
 
-        var recordingScope = new RecordingExecutionScope();
+        var registeredScopes = new List<RecordingExecutionScope>();
         await using var provider = BuildCohort(
-            o => o.UseNpgsql(db.SystemRoleConnectionString),
+            o => o.UseNpgsql(db.TenantRoleConnectionString),
             o => o.MultiTenant("TenantId"),
-            services => services.AddScoped<IRetentionExecutionScope>(_ => recordingScope)
+            services =>
+                services.AddScoped<IRetentionExecutionScope>(sp =>
+                {
+                    var registered = new RecordingExecutionScope(
+                        sp.GetRequiredService<RuntimeOracleDbContext>(),
+                        db.SystemRoleConnectionString
+                    );
+                    registeredScopes.Add(registered);
+                    return registered;
+                })
         );
         await using var scope = provider.CreateAsyncScope();
         var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
@@ -686,6 +615,7 @@ public sealed class RuntimeOracleTests(
                 "the tenantless pass retires rows that only the system role can see through RLS"
             );
 
+        var recordingScope = registeredScopes.Should().ContainSingle().Subject;
         recordingScope
             .Contexts.OfType<RetentionExecutionContext.System>()
             .Should()
@@ -697,14 +627,12 @@ public sealed class RuntimeOracleTests(
             .WorkRunCount.Should()
             .Be(1, "the system work delegate runs exactly once inside the scope");
 
-        var judge = new TablePostStateJudge(db.AdminConnectionString);
-        var judgeResult = await judge.VerifyAsync(
-            "public",
-            "runtime_tenantless_records",
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_tenantless_records",
             rowIds.Select(PurgedRow).ToArray(),
             strictRowCount: true
         );
-        judgeResult.IsMatch.Should().BeTrue(judgeResult.FormatDiagnostics());
     }
 
     [Fact]
@@ -737,8 +665,7 @@ public sealed class RuntimeOracleTests(
                 services.AddScoped<IRetentionExecutionScope>(sp =>
                 {
                     var registered = new RecordingExecutionScope(
-                        sp.GetRequiredService<RuntimeOracleDbContext>(),
-                        tenantAId
+                        sp.GetRequiredService<RuntimeOracleDbContext>()
                     );
                     registeredScopes.Add(registered);
                     return registered;
@@ -766,14 +693,12 @@ public sealed class RuntimeOracleTests(
             .WorkRunCount.Should()
             .Be(1, "the tenant sweep's work delegate runs exactly once inside the scope");
 
-        var judge = new TablePostStateJudge(db.AdminConnectionString);
-        var judgeResult = await judge.VerifyAsync(
-            "public",
-            "runtime_records",
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
             [PurgedRow(tenantARowIds[0]), PurgedRow(tenantARowIds[1]), PresentRow(tenantBRowId)],
             strictRowCount: true
         );
-        judgeResult.IsMatch.Should().BeTrue(judgeResult.FormatDiagnostics());
     }
 
     [Fact]
@@ -797,7 +722,7 @@ public sealed class RuntimeOracleTests(
         var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
         var callerTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
 
-        await ExecuteSqlAsync(callerConnection, "SAVEPOINT cohort_oracle_sp;");
+        await ExecuteSqlAsync(context, "SAVEPOINT cohort_oracle_sp;");
 
         var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
         var result = await sweep.ExecuteAsync(
@@ -814,7 +739,7 @@ public sealed class RuntimeOracleTests(
         // The active SAVEPOINT survives the sweep untouched: the caller can still roll back
         // to it, which undoes the sweep's retirement and keeps transaction boundaries with
         // the caller.
-        await ExecuteSqlAsync(callerConnection, "ROLLBACK TO SAVEPOINT cohort_oracle_sp;");
+        await ExecuteSqlAsync(context, "ROLLBACK TO SAVEPOINT cohort_oracle_sp;");
 
         (await CountTenantRowsAsync(callerConnection, callerTransaction))
             .Should()
@@ -825,7 +750,12 @@ public sealed class RuntimeOracleTests(
 
         await transaction.CommitAsync();
 
-        await AssertTenantRowsAsync(db.AdminConnectionString, PresentRow(rowId));
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
+            [PresentRow(rowId)],
+            strictRowCount: true
+        );
     }
 
     [Fact]
@@ -873,7 +803,12 @@ public sealed class RuntimeOracleTests(
             .WorkRunCount.Should()
             .Be(2, "each execution runs its work delegate exactly once inside the scope");
 
-        await AssertTenantRowsAsync(db.AdminConnectionString, PurgedRow(rowId));
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
+            [PurgedRow(rowId)],
+            strictRowCount: true
+        );
 
         // With no custom scope registered, AddCohort defaults to the built-in Unisolated scope.
         await using var defaultProvider = BuildCohort(
@@ -1010,10 +945,10 @@ public sealed class RuntimeOracleTests(
     {
         var templateName = await postgres.CreateTemplateDatabaseAsync(async connection =>
         {
-            await ExecuteSqlAsync(connection, RuntimeSchemaSql);
+            await ExecuteConnectionSqlAsync(connection, RuntimeSchemaSql);
             if (!string.IsNullOrWhiteSpace(extraSql))
             {
-                await ExecuteSqlAsync(connection, extraSql);
+                await ExecuteConnectionSqlAsync(connection, extraSql);
             }
         });
 
@@ -1022,105 +957,115 @@ public sealed class RuntimeOracleTests(
 
     private async Task ProveSweepEnlistsInCallerEfTransactionAsync(
         DataIsolationLevel isolationLevel
+    ) =>
+        await ProveCallerTransactionAsync(
+            async (db, shouldCommit, runAndAssertAsync) =>
+            {
+                await using var provider = BuildCohort(
+                    o => o.UseNpgsql(db.MigratorConnectionString),
+                    o =>
+                    {
+                        o.SingleTenant();
+                        o.LockTimeout(TimeSpan.FromSeconds(5));
+                    }
+                );
+                await using var scope = provider.CreateAsyncScope();
+                var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
+                await using var transaction = await context.Database.BeginTransactionAsync(
+                    isolationLevel
+                );
+                var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
+                var callerTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+
+                (
+                    await ScalarStringAsync(
+                        callerConnection,
+                        callerTransaction,
+                        "SHOW transaction_isolation;"
+                    )
+                )
+                    .Should()
+                    .Be(
+                        IsolationLevelName(isolationLevel),
+                        $"the caller transaction is opened at {IsolationLevelName(isolationLevel)} isolation"
+                    );
+
+                var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+                await runAndAssertAsync(callerConnection, callerTransaction, sweep);
+
+                if (shouldCommit)
+                {
+                    await transaction.CommitAsync();
+                }
+                else
+                {
+                    await transaction.RollbackAsync();
+                }
+            }
+        );
+
+    private async Task ProveCallerTransactionAsync(
+        Func<
+            TestPostgresDatabase,
+            bool,
+            Func<NpgsqlConnection, NpgsqlTransaction?, IRetentionSweep, Task>,
+            Task
+        > runInCallerTransaction
     )
     {
         await using var db = await CreateRuntimeDatabaseAsync();
-        var committedRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (committedRowId, Guid.NewGuid(), Guid.NewGuid(), "committed")
-        );
 
-        // Scenario one: the caller commits, so the retirement becomes durable only at commit.
-        await using (
-            var provider = BuildCohort(
-                o => o.UseNpgsql(db.MigratorConnectionString),
-                o => o.SingleTenant()
-            )
-        )
-        await using (var scope = provider.CreateAsyncScope())
+        foreach (var (shouldCommit, label) in new[] { (true, "committed"), (false, "rolled-back") })
         {
-            var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
-            await using var transaction = await context.Database.BeginTransactionAsync(
-                isolationLevel
+            var rowId = Guid.NewGuid();
+            await SeedTenantRowsAsync(
+                db.AdminConnectionString,
+                (rowId, Guid.NewGuid(), Guid.NewGuid(), label)
             );
-            var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
-            var callerTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
 
-            (
-                await ScalarStringAsync(
-                    callerConnection,
-                    callerTransaction,
-                    "SHOW transaction_isolation;"
-                )
-            )
-                .Should()
-                .Be(
-                    IsolationLevelName(isolationLevel),
-                    $"the caller transaction is opened at {IsolationLevelName(isolationLevel)} isolation"
+            await runInCallerTransaction(db, shouldCommit, async (connection, transaction, sweep) =>
+            {
+                var preLockTimeout = await ScalarStringAsync(
+                    connection,
+                    transaction,
+                    "SHOW lock_timeout;"
                 );
 
-            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            var result = await sweep.ExecuteAsync(
-                RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-            );
-            CountFor(result, typeof(RuntimeTenantRecord))
-                .Affected.Should()
-                .Be(1, "the sweep retires the due row into the caller transaction");
+                var result = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
+                );
+                CountFor(result, typeof(RuntimeTenantRecord))
+                    .Affected.Should()
+                    .Be(1, "the sweep retires the due row inside the caller transaction");
 
-            (await CountTenantRowsAsync(callerConnection, callerTransaction))
-                .Should()
-                .Be(0, "the retirement is enlisted inside the caller transaction");
-            (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-                .Should()
-                .BeTrue("retired rows become visible only when the caller commits");
+                (await ScalarStringAsync(connection, transaction, "SHOW lock_timeout;"))
+                    .Should()
+                    .Be(
+                        preLockTimeout,
+                        "Cohort restores the caller transaction's lock_timeout after ExecuteAsync"
+                    );
 
-            await transaction.CommitAsync();
+                (await CountTenantRowsAsync(connection, transaction))
+                    .Should()
+                    .Be(0, "the retirement joins the caller transaction");
+                (await RowExistsAsync(db.AdminConnectionString, rowId))
+                    .Should()
+                    .BeTrue("the retirement is uncommitted while the caller transaction is open");
+            });
+
+            if (shouldCommit)
+            {
+                (await RowExistsAsync(db.AdminConnectionString, rowId))
+                    .Should()
+                    .BeFalse("the caller's commit makes the retirement durable");
+            }
+            else
+            {
+                (await RowExistsAsync(db.AdminConnectionString, rowId))
+                    .Should()
+                    .BeTrue("rollback stays with the caller, so the row survives");
+            }
         }
-
-        (await RowExistsAsync(db.AdminConnectionString, committedRowId))
-            .Should()
-            .BeFalse("the caller's commit makes the retirement durable");
-
-        // Scenario two: the caller rolls back, so the row survives.
-        var rolledBackRowId = Guid.NewGuid();
-        await SeedTenantRowsAsync(
-            db.AdminConnectionString,
-            (rolledBackRowId, Guid.NewGuid(), Guid.NewGuid(), "rolled-back")
-        );
-
-        await using (
-            var provider = BuildCohort(
-                o => o.UseNpgsql(db.MigratorConnectionString),
-                o => o.SingleTenant()
-            )
-        )
-        await using (var scope = provider.CreateAsyncScope())
-        {
-            var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
-            await using var transaction = await context.Database.BeginTransactionAsync(
-                isolationLevel
-            );
-            var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
-            var callerTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
-
-            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            var result = await sweep.ExecuteAsync(
-                RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-            );
-            CountFor(result, typeof(RuntimeTenantRecord)).Affected.Should().Be(1);
-
-            (await CountTenantRowsAsync(callerConnection, callerTransaction)).Should().Be(0);
-            (await RowExistsAsync(db.AdminConnectionString, rolledBackRowId))
-                .Should()
-                .BeTrue("the retirement is uncommitted while the caller transaction is open");
-
-            await transaction.RollbackAsync();
-        }
-
-        (await RowExistsAsync(db.AdminConnectionString, rolledBackRowId))
-            .Should()
-            .BeTrue("rollback stays with the caller, so the row survives");
     }
 
     private async Task ProveLockContentionAsync(RowLockMode lockMode)
@@ -1209,14 +1154,14 @@ public sealed class RuntimeOracleTests(
             ),
         };
 
-    private static IRetentionRuleProvider RuleProviderForPurge()
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        provider
-            .ResolveAsync(Arg.Any<RetentionResolutionContext>(), Arg.Any<CancellationToken>())
-            .Returns(new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge));
-        return provider;
-    }
+    private static StaticRuleProvider RuleProviderForPurge() =>
+        new(
+            ("runtime-oracle", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "runtime-oracle-tenantless",
+                new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+            )
+        );
 
     private static ServiceProvider BuildCohort(
         Action<DbContextOptionsBuilder> configureDbContext,
@@ -1227,32 +1172,9 @@ public sealed class RuntimeOracleTests(
         var services = new ServiceCollection();
         services.AddDbContext<RuntimeOracleDbContext>(configureDbContext);
         services.AddCohort<RuntimeOracleDbContext>(configureOptions);
-        services.AddSingleton(RuleProviderForPurge());
+        services.AddSingleton<IRetentionRuleProvider>(RuleProviderForPurge());
         registerExtra?.Invoke(services);
         return services.BuildServiceProvider();
-    }
-
-    private static async Task<JudgeResult> JudgeRuntimeRecordsAsync(
-        string adminConnectionString,
-        IReadOnlyList<RowExpectation> expectations
-    )
-    {
-        var judge = new TablePostStateJudge(adminConnectionString);
-        return await judge.VerifyAsync(
-            "public",
-            "runtime_records",
-            expectations,
-            strictRowCount: true
-        );
-    }
-
-    private static async Task AssertTenantRowsAsync(
-        string adminConnectionString,
-        params RowExpectation[] expectations
-    )
-    {
-        var result = await JudgeRuntimeRecordsAsync(adminConnectionString, expectations);
-        result.IsMatch.Should().BeTrue(result.FormatDiagnostics());
     }
 
     private static RowExpectation PresentRow(Guid id) =>
@@ -1304,7 +1226,7 @@ public sealed class RuntimeOracleTests(
         return (string)(await command.ExecuteScalarAsync())!;
     }
 
-    private static async Task ExecuteSqlAsync(NpgsqlConnection connection, string sql)
+    private static async Task ExecuteConnectionSqlAsync(NpgsqlConnection connection, string sql)
     {
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync();
@@ -1403,6 +1325,8 @@ public sealed class RuntimeOracleTests(
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables();
+
             modelBuilder.Entity<RuntimeTenantRecord>(entity =>
             {
                 entity.ToTable("runtime_records");
@@ -1427,7 +1351,7 @@ public sealed class RuntimeOracleTests(
 
     private sealed class RecordingExecutionScope(
         RuntimeOracleDbContext? boundContext = null,
-        Guid? boundTenantId = null
+        string? systemRoleConnectionString = null
     ) : IRetentionExecutionScope
     {
         public List<RetentionExecutionContext> Contexts { get; } = [];
@@ -1445,42 +1369,83 @@ public sealed class RuntimeOracleTests(
 
             Contexts.Add(context);
 
-            NpgsqlConnection? connection = null;
-            if (boundContext is not null)
+            if (
+                boundContext is not null
+                && context is RetentionExecutionContext.System
+                && !string.IsNullOrWhiteSpace(systemRoleConnectionString)
+            )
             {
-                connection = (NpgsqlConnection)boundContext.Database.GetDbConnection();
-                await connection.OpenAsync(cancellationToken);
+                var originalConnectionString = boundContext.Database.GetConnectionString();
+                var existingConnection = boundContext.Database.GetDbConnection();
+                if (existingConnection.State != ConnectionState.Closed)
+                {
+                    await existingConnection.CloseAsync();
+                }
+
+                boundContext.Database.SetConnectionString(systemRoleConnectionString);
+                WorkRunCount++;
+                try
+                {
+                    await work();
+                }
+                finally
+                {
+                    var elevatedConnection = boundContext.Database.GetDbConnection();
+                    if (elevatedConnection.State != ConnectionState.Closed)
+                    {
+                        await elevatedConnection.CloseAsync();
+                    }
+
+                    boundContext.Database.SetConnectionString(originalConnectionString);
+                }
+
+                return;
             }
 
-            if (connection is not null && boundTenantId is { } tenantId)
+            if (boundContext is not null && context is RetentionExecutionContext.Tenant tenant)
             {
-                await using var binding = new NpgsqlCommand(
-                    "SELECT set_config('app.tenant_id', @tenantId, false);",
-                    connection
-                );
-                binding.Parameters.AddWithValue(
-                    "tenantId",
-                    tenantId.ToString("D", CultureInfo.InvariantCulture)
-                );
-                await binding.ExecuteScalarAsync(cancellationToken);
+                var connection = (NpgsqlConnection)boundContext.Database.GetDbConnection();
+                if (connection.State != ConnectionState.Open)
+                {
+                    await connection.OpenAsync(cancellationToken);
+                }
+
+                await using (
+                    var binding = new NpgsqlCommand(
+                        "SELECT set_config('app.tenant_id', @tenantId, false);",
+                        connection
+                    )
+                )
+                {
+                    binding.Parameters.AddWithValue(
+                        "tenantId",
+                        tenant.TenantId.ToString("D", CultureInfo.InvariantCulture)
+                    );
+                    await binding.ExecuteScalarAsync(cancellationToken);
+                }
+
+                WorkRunCount++;
+                try
+                {
+                    await work();
+                }
+                finally
+                {
+                    if (connection.State == ConnectionState.Open)
+                    {
+                        await using var reset = new NpgsqlCommand(
+                            "SELECT set_config('app.tenant_id', '', false);",
+                            connection
+                        );
+                        await reset.ExecuteScalarAsync(CancellationToken.None);
+                    }
+                }
+
+                return;
             }
 
             WorkRunCount++;
-            try
-            {
-                await work();
-            }
-            finally
-            {
-                if (connection is not null && boundTenantId is not null)
-                {
-                    await using var reset = new NpgsqlCommand(
-                        "SELECT set_config('app.tenant_id', '', false);",
-                        connection
-                    );
-                    await reset.ExecuteScalarAsync(CancellationToken.None);
-                }
-            }
+            await work();
         }
     }
 }

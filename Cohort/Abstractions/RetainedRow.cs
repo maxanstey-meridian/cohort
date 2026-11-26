@@ -25,4 +25,25 @@ public sealed record RetainedRow
         ArgumentNullException.ThrowIfNull(keyValues);
         return new RetainedRow(entityId, tenantId, keyValues.ToArray());
     }
+
+    /// <inheritdoc />
+    public bool Equals(RetainedRow? other) =>
+        other is not null
+        && EntityId == other.EntityId
+        && TenantId == other.TenantId
+        && KeyValues.SequenceEqual(other.KeyValues);
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(EntityId);
+        hash.Add(TenantId);
+        foreach (var keyValue in KeyValues)
+        {
+            hash.Add(keyValue);
+        }
+
+        return hash.ToHashCode();
+    }
 }

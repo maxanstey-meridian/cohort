@@ -3,14 +3,16 @@ using System.Text.RegularExpressions;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
-using NSubstitute;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Oracle;
 
@@ -73,20 +75,6 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         AssertPropertyLevelUsage<RetentionAnonymisedAtAttribute>();
         Activator.CreateInstance<RetentionAnonymisedAtAttribute>();
-    }
-
-    [Fact]
-    public void Api_Attr_Retention_Deleted_At()
-    {
-        AssertPropertyLevelUsage<RetentionDeletedAtAttribute>();
-        Activator.CreateInstance<RetentionDeletedAtAttribute>();
-    }
-
-    [Fact]
-    public void Api_Attr_Retention_Soft_Delete()
-    {
-        AssertPropertyLevelUsage<RetentionSoftDeleteAttribute>();
-        Activator.CreateInstance<RetentionSoftDeleteAttribute>();
     }
 
     [Fact]
@@ -224,9 +212,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Factory_Execution_Mode_Per_Row()
     {
-        PerRowEmailFactory.Reset();
-        await using var scenario = await CreateScenarioAsync<PerRowFactoryContext>(
-            RuleProvider(
+        var perRowCapture = new AnonymiseCaptureStore<PerRowEmailFactory>();
+        await using var scenario = await OracleScenario.CreateAsync<PerRowFactoryContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-factory-per-row",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -252,6 +241,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                         },
                     ]);
                 await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(perRowCapture);
+                services.AddSingleton<PerRowEmailFactory>();
             }
         );
 
@@ -259,8 +253,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        PerRowEmailFactory.Captured.Should().HaveCount(2);
-        PerRowEmailFactory.Captured.Should().OnlyContain(c => c.OriginalValue == null);
+        perRowCapture.Captured.Should().HaveCount(2);
+        perRowCapture.Captured.Should().OnlyContain(c => c.OriginalValue == null);
 
         await AssertTableStateAsync(
             scenario.Judge,
@@ -284,9 +278,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Factory_Execution_Mode_Per_Row_With_Original_Value()
     {
-        WithOriginalEmailFactory.Reset();
-        await using var scenario = await CreateScenarioAsync<WithOriginalFactoryContext>(
-            RuleProvider(
+        var withOriginalCapture = new AnonymiseCaptureStore<WithOriginalEmailFactory>();
+        await using var scenario = await OracleScenario.CreateAsync<WithOriginalFactoryContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-factory-with-original",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -312,6 +307,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                         },
                     ]);
                 await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(withOriginalCapture);
+                services.AddSingleton<WithOriginalEmailFactory>();
             }
         );
 
@@ -319,8 +319,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        WithOriginalEmailFactory.Captured.Should().HaveCount(2);
-        WithOriginalEmailFactory
+        withOriginalCapture.Captured.Should().HaveCount(2);
+        withOriginalCapture
             .Captured.Select(c => c.OriginalValue)
             .Should()
             .BeEquivalentTo(["a@example.com", "b@example.com"]);
@@ -329,8 +329,16 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
             scenario.Judge,
             "oracle_factory_with_original",
             [
-                RowExpectation.Present(Row(1), Columns(("Email", "a@example.com-echo"))),
-                RowExpectation.Present(Row(2), Columns(("Email", "b@example.com-echo"))),
+                RowExpectation.Anonymised(
+                    Row(1),
+                    Columns(("Email", "a@example.com-echo")),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Anonymised(
+                    Row(2),
+                    Columns(("Email", "b@example.com-echo")),
+                    "AnonymisedAt"
+                ),
             ]
         );
     }
@@ -339,9 +347,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Factory_Execution_Mode_Static()
     {
-        StaticEmailFactory.Reset();
-        await using var scenario = await CreateScenarioAsync<StaticFactoryContext>(
-            RuleProvider(
+        var staticCapture = new AnonymiseCaptureStore<StaticEmailFactory>();
+        await using var scenario = await OracleScenario.CreateAsync<StaticFactoryContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-factory-static",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -367,6 +376,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                         },
                     ]);
                 await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(staticCapture);
+                services.AddSingleton<StaticEmailFactory>();
             }
         );
 
@@ -374,15 +388,23 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        StaticEmailFactory.Captured.Should().HaveCount(1);
-        StaticEmailFactory.Captured[0].OriginalValue.Should().BeNull();
+        staticCapture.Captured.Should().HaveCount(1);
+        staticCapture.Captured[0].OriginalValue.Should().BeNull();
 
         await AssertTableStateAsync(
             scenario.Judge,
             "oracle_factory_static",
             [
-                RowExpectation.Present(Row(1), Columns(("Email", "static-redacted"))),
-                RowExpectation.Present(Row(2), Columns(("Email", "static-redacted"))),
+                RowExpectation.Anonymised(
+                    Row(1),
+                    Columns(("Email", "static-redacted")),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Anonymised(
+                    Row(2),
+                    Columns(("Email", "static-redacted")),
+                    "AnonymisedAt"
+                ),
             ]
         );
     }
@@ -391,8 +413,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Method_Empty_String()
     {
-        await using var scenario = await CreateScenarioAsync<EmptyStringAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<EmptyStringAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-empty-string",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -430,8 +453,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Method_Fixed_Literal()
     {
-        await using var scenario = await CreateScenarioAsync<FixedLiteralAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FixedLiteralAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-fixed-literal",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -475,8 +499,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Anonymise_Method_Null()
     {
-        await using var scenario = await CreateScenarioAsync<NullAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<NullAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-null",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -514,8 +539,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Retention_Strategy_Anonymise()
     {
-        await using var scenario = await CreateScenarioAsync<NullAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<NullAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-null",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -562,8 +588,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Retention_Strategy_Purge()
     {
-        await using var scenario = await CreateScenarioAsync<PurgeContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<PurgeContext>(
+            fixture,
+            new StaticRuleProvider(
                 ("purge-only", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
             ),
             options => options.SingleTenant(),
@@ -594,8 +621,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Retention_Strategy_Soft_Delete()
     {
-        await using var scenario = await CreateScenarioAsync<FlagTimestampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FlagTimestampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -645,9 +673,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Ext_Service_Collection_Extensions_Add_Retirement_Step()
     {
-        OutboxStep.Reset();
-        await using var scenario = await CreateScenarioAsync<StepOutboxContext>(
-            RuleProvider(
+        var outboxCapture = new OutboxStepCaptureStore();
+        await using var scenario = await OracleScenario.CreateAsync<StepOutboxContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "retirement-steps",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
@@ -659,7 +688,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                 context.Set<StepEntity>().Add(new StepEntity { Id = 1, Anchor = _dueAnchor });
                 await context.SaveChangesAsync();
             },
-            extraRegistrations: services => services.AddRetirementStep<StepEntity, OutboxStep>()
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(outboxCapture);
+                services.AddRetirementStep<StepEntity, OutboxStep>();
+            }
         );
 
         var result = await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
@@ -687,8 +720,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         // The outbox write belongs to the retiring batch's transaction: a second connection
         // saw none of it while the sweep was still running.
-        OutboxStep.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
-        OutboxStep
+        outboxCapture.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
+        outboxCapture
             .OutboxRowsVisibleMidSweep.Should()
             .OnlyContain(visible => visible == 0, "the step's write may not commit independently");
     }
@@ -698,8 +731,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     public async Task Api_Port_Anonymise_Update_Hook_Get_Assignments()
     {
         var capture = new StatementLogCapture(fixture);
-        await using var scenario = await CreateScenarioAsync<NullAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<NullAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-null",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -754,9 +788,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Anonymise_Value_Factory_Create()
     {
-        StaticEmailFactory.Reset();
-        await using var scenario = await CreateScenarioAsync<StaticFactoryContext>(
-            RuleProvider(
+        var staticCapture = new AnonymiseCaptureStore<StaticEmailFactory>();
+        await using var scenario = await OracleScenario.CreateAsync<StaticFactoryContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-factory-static",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -777,13 +812,17 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                     );
                 await context.SaveChangesAsync();
             },
-            extraRegistrations: services => services.AddSingleton<StaticEmailFactory>()
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(staticCapture);
+                services.AddSingleton<StaticEmailFactory>();
+            }
         );
 
         await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        StaticEmailFactory.Captured.Should().HaveCount(1);
-        var captured = StaticEmailFactory.Captured[0];
+        staticCapture.Captured.Should().HaveCount(1);
+        var captured = staticCapture.Captured[0];
         captured.EntityType.Should().Be<StaticFactoryEntity>();
         captured.MemberName.Should().Be("Email");
         captured.OriginalValue.Should().BeNull();
@@ -807,10 +846,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Anonymise_Value_Factory_Execution_Mode()
     {
-        StaticEmailFactory.Reset();
-        PerRowEmailFactory.Reset();
-        await using var scenario = await CreateScenarioAsync<MixedFactoryContext>(
-            RuleProvider(
+        var staticCapture = new AnonymiseCaptureStore<StaticEmailFactory>();
+        var perRowCapture = new AnonymiseCaptureStore<PerRowEmailFactory>();
+        await using var scenario = await OracleScenario.CreateAsync<MixedFactoryContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-factory-static",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -856,28 +896,51 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                         },
                     ]);
                 await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(staticCapture);
+                services.AddSingleton(perRowCapture);
+                services.AddSingleton<StaticEmailFactory>();
+                services.AddSingleton<PerRowEmailFactory>();
             }
         );
 
         await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        StaticEmailFactory.Captured.Should().HaveCount(1);
-        PerRowEmailFactory.Captured.Should().HaveCount(2);
+        staticCapture.Captured.Should().HaveCount(1);
+        perRowCapture.Captured.Should().HaveCount(2);
 
         await AssertTableStateAsync(
             scenario.Judge,
             "oracle_factory_static",
             [
-                RowExpectation.Present(Row(1), Columns(("Email", "static-redacted"))),
-                RowExpectation.Present(Row(2), Columns(("Email", "static-redacted"))),
+                RowExpectation.Anonymised(
+                    Row(1),
+                    Columns(("Email", "static-redacted")),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Anonymised(
+                    Row(2),
+                    Columns(("Email", "static-redacted")),
+                    "AnonymisedAt"
+                ),
             ]
         );
         await AssertTableStateAsync(
             scenario.Judge,
             "oracle_factory_per_row",
             [
-                RowExpectation.Present(Row(1), Columns(("Email", "per-row-redacted"))),
-                RowExpectation.Present(Row(2), Columns(("Email", "per-row-redacted"))),
+                RowExpectation.Anonymised(
+                    Row(1),
+                    Columns(("Email", "per-row-redacted")),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Anonymised(
+                    Row(2),
+                    Columns(("Email", "per-row-redacted")),
+                    "AnonymisedAt"
+                ),
             ]
         );
     }
@@ -886,9 +949,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Step_Execute_Async()
     {
-        OutboxStep.Reset();
-        await using var scenario = await CreateScenarioAsync<StepOutboxContext>(
-            RuleProvider(
+        var outboxCapture = new OutboxStepCaptureStore();
+        await using var scenario = await OracleScenario.CreateAsync<StepOutboxContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "retirement-steps",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
@@ -905,7 +969,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                     ]);
                 await context.SaveChangesAsync();
             },
-            extraRegistrations: services => services.AddRetirementStep<StepEntity, OutboxStep>()
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(outboxCapture);
+                services.AddRetirementStep<StepEntity, OutboxStep>();
+            }
         );
 
         var result = await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
@@ -942,8 +1010,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         // The outbox writes belong to the retiring batch's transaction: a second connection
         // saw none of them while the sweep was still running.
-        OutboxStep.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
-        OutboxStep
+        outboxCapture.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
+        outboxCapture
             .OutboxRowsVisibleMidSweep.Should()
             .OnlyContain(visible => visible == 0, "the step's write may not commit independently");
     }
@@ -956,8 +1024,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         var tenantId = Guid.Parse("44444444-4444-4444-4444-444444444444");
         var otherTenantId = Guid.Parse("55555555-5555-5555-5555-555555555555");
 
-        await using var scenario = await CreateScenarioAsync<FlagTimestampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FlagTimestampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1019,8 +1088,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Soft_Delete_Writer_Marker_Property_Name()
     {
-        await using var scenario = await CreateScenarioAsync<FlagTimestampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FlagTimestampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1077,8 +1147,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Soft_Delete_Custom_Writer()
     {
-        await using var scenario = await CreateScenarioAsync<CustomWriterContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<CustomWriterContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-custom",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1132,8 +1203,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Soft_Delete_Flag_And_Timestamp()
     {
-        await using var scenario = await CreateScenarioAsync<FlagTimestampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FlagTimestampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1185,8 +1257,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Soft_Delete_Timestamp_Only()
     {
-        await using var scenario = await CreateScenarioAsync<TimestampOnlyContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<TimestampOnlyContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-timestamp-only",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1231,8 +1304,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Soft_Delete_Unconfigured_Refused()
     {
-        await using var scenario = await CreateScenarioAsync<RefusalContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<RefusalContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "refusal-soft-delete",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1307,8 +1381,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     public async Task Cap_Strategy_Anonymise()
     {
         var capture = new StatementLogCapture(fixture);
-        await using var scenario = await CreateScenarioAsync<NullAnonymiseContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<NullAnonymiseContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-null",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -1362,8 +1437,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Strategy_Soft_Delete()
     {
-        await using var scenario = await CreateScenarioAsync<FlagTimestampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<FlagTimestampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1421,8 +1497,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     public async Task Ruling_Anonymise_Stamp()
     {
         var capture = new StatementLogCapture(fixture);
-        await using var scenario = await CreateScenarioAsync<AnonymiseStampContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<AnonymiseStampContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "anonymise-stamp-marked",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
@@ -1471,7 +1548,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
             scenario.Judge,
             "oracle_stamp_marked",
             [
-                RowExpectation.Anonymised(Row(1), Columns(("Email", null)), "AnonymisedAt"),
+                RowExpectation.Anonymised(Row(1), Columns(("Email", null)), "RedactedAt"),
                 RowExpectation.Present(Row(1), Columns(("DeletedBy", "cohort"))),
             ]
         );
@@ -1487,13 +1564,13 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                 failure.Contains(nameof(UnmarkedAnonymiseEntity), StringComparison.Ordinal)
             );
 
-        // The stamp and the hook's DeletedBy assignment landed in the same SQL UPDATE as the
-        // redaction.
+        // The [RetentionAnonymisedAt]-marked RedactedAt stamp and the hook's DeletedBy
+        // assignment landed in the same SQL UPDATE as the redaction.
         await AssertSingleUpdateStatementAsync(
             capture,
             "oracle_stamp_marked",
             "Email",
-            "AnonymisedAt",
+            "RedactedAt",
             "DeletedBy"
         );
     }
@@ -1502,9 +1579,10 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Retirement_Steps()
     {
-        OutboxStep.Reset();
-        await using var scenario = await CreateScenarioAsync<StepOutboxContext>(
-            RuleProvider(
+        var outboxCapture = new OutboxStepCaptureStore();
+        await using var scenario = await OracleScenario.CreateAsync<StepOutboxContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "retirement-steps",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
@@ -1521,7 +1599,11 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                     ]);
                 await context.SaveChangesAsync();
             },
-            extraRegistrations: services => services.AddRetirementStep<StepEntity, OutboxStep>()
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(outboxCapture);
+                services.AddRetirementStep<StepEntity, OutboxStep>();
+            }
         );
 
         var result = await scenario.SweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
@@ -1548,8 +1630,8 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
 
         // The outbox writes belong to the retiring batch's transaction: a second connection
         // saw none of them while the sweep was still running.
-        OutboxStep.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
-        OutboxStep
+        outboxCapture.OutboxRowsVisibleMidSweep.Should().NotBeEmpty();
+        outboxCapture
             .OutboxRowsVisibleMidSweep.Should()
             .OnlyContain(visible => visible == 0, "the step's write may not commit independently");
     }
@@ -1558,8 +1640,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Soft_Delete_Config()
     {
-        await using var scenario = await CreateScenarioAsync<ConfigRefusalContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<ConfigRefusalContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "config-soft-delete",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1610,8 +1693,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Soft_Delete_In_Scope()
     {
-        await using var scenario = await CreateScenarioAsync<MixedScopeContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<MixedScopeContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-flag-timestamp",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1680,8 +1764,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Soft_Delete_Timestamp_Only()
     {
-        await using var scenario = await CreateScenarioAsync<TimestampOnlyContext>(
-            RuleProvider(
+        await using var scenario = await OracleScenario.CreateAsync<TimestampOnlyContext>(
+            fixture,
+            new StaticRuleProvider(
                 (
                     "soft-delete-timestamp-only",
                     new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
@@ -1737,64 +1822,6 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         usage.AllowMultiple.Should().BeFalse();
     }
 
-    private static IRetentionRuleProvider RuleProvider(
-        params (string Category, RetentionRule Rule)[] rules
-    )
-    {
-        var provider = Substitute.For<IRetentionRuleProvider>();
-        foreach (var (category, rule) in rules)
-        {
-            provider
-                .ResolveAsync(
-                    Arg.Is<RetentionResolutionContext>(context => context.Category == category),
-                    Arg.Any<CancellationToken>()
-                )
-                .Returns(rule);
-        }
-
-        return provider;
-    }
-
-    private async Task<Scenario<TContext>> CreateScenarioAsync<TContext>(
-        IRetentionRuleProvider ruleProvider,
-        Action<CohortOptionsBuilder> configureOptions,
-        Func<TContext, Task> seedAsync,
-        Action<IServiceCollection>? extraRegistrations = null,
-        Func<string, string>? connectionStringTransform = null
-    )
-        where TContext : DbContext
-    {
-        var database = await fixture.CreateDatabaseAsync();
-        var services = new ServiceCollection();
-        services.AddDbContext<TContext>(options =>
-            options.UseNpgsql(
-                connectionStringTransform?.Invoke(database.MigratorConnectionString)
-                    ?? database.MigratorConnectionString
-            )
-        );
-        services.AddCohort<TContext>(configureOptions);
-        services.AddSingleton(ruleProvider);
-        extraRegistrations?.Invoke(services);
-
-        var provider = services.BuildServiceProvider();
-        var scope = provider.CreateAsyncScope();
-        var context = scope.ServiceProvider.GetRequiredService<TContext>();
-        await context.Database.EnsureCreatedAsync();
-        await seedAsync(context);
-
-        return new Scenario<TContext>(database, provider, scope, context);
-    }
-
-    private static async Task AssertTableStateAsync(
-        TablePostStateJudge judge,
-        string table,
-        IReadOnlyList<RowExpectation> expectations
-    )
-    {
-        var judgement = await judge.VerifyAsync("public", table, expectations);
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
-    }
-
     // Locked expects pin hook assignments landing "in the same SQL UPDATE" as the
     // anonymisation: exactly one UPDATE statement may touch the entity's table, and it must
     // name every column that update is claimed to apply.
@@ -1821,59 +1848,6 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
             updates[0]
                 .Should()
                 .Contain($"\"{columnName}\"", $"{columnName} must be assigned in that UPDATE");
-        }
-    }
-
-    private static Dictionary<string, object?> Row(int id) => new() { ["Id"] = id };
-
-    private static Dictionary<string, object?> Columns(params (string Name, object? Value)[] values)
-    {
-        var columns = new Dictionary<string, object?>();
-        foreach (var (name, value) in values)
-        {
-            columns[name] = value;
-        }
-
-        return columns;
-    }
-
-    private sealed class Scenario<TContext> : IAsyncDisposable
-        where TContext : DbContext
-    {
-        private readonly TestPostgresDatabase _database;
-        private readonly ServiceProvider _provider;
-
-        public Scenario(
-            TestPostgresDatabase database,
-            ServiceProvider provider,
-            AsyncServiceScope scope,
-            TContext context
-        )
-        {
-            _database = database;
-            _provider = provider;
-            Scope = scope;
-            Context = context;
-            Judge = new TablePostStateJudge(database.AdminConnectionString);
-        }
-
-        public AsyncServiceScope Scope { get; }
-
-        public TContext Context { get; }
-
-        public TablePostStateJudge Judge { get; }
-
-        public async Task<RetentionSweepResult> SweepAsync(RetentionSweepRequest request)
-        {
-            var sweep = Scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(request);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Scope.DisposeAsync();
-            await _provider.DisposeAsync();
-            await _database.DisposeAsync();
         }
     }
 
@@ -2059,7 +2033,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         public string? Email { get; set; }
 
         [RetentionAnonymisedAt]
-        public DateTimeOffset? AnonymisedAt { get; set; }
+        public DateTimeOffset? RedactedAt { get; set; }
 
         public string? DeletedBy { get; set; }
     }
@@ -2144,6 +2118,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<FlagTimestampEntity>(entity =>
             {
                 entity.ToTable("oracle_sd_flag_ts");
@@ -2157,6 +2132,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<FlagTimestampEntity>(entity =>
             {
                 entity.ToTable("oracle_sd_flag_ts");
@@ -2175,6 +2151,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<TimestampOnlyEntity>(entity =>
             {
                 entity.ToTable("oracle_sd_ts_only");
@@ -2188,6 +2165,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<CustomWriterEntity>(entity =>
             {
                 entity.ToTable("oracle_sd_custom");
@@ -2201,6 +2179,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<UnconfiguredSoftDeleteEntity>(entity =>
             {
                 entity.ToTable("oracle_refusal_sd");
@@ -2224,6 +2203,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<CustomNamesSoftDeleteEntity>(entity =>
             {
                 entity.ToTable("oracle_config_custom");
@@ -2242,6 +2222,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<NullAnonymiseEntity>(entity =>
             {
                 entity.ToTable("oracle_anon_null");
@@ -2256,6 +2237,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<EmptyStringAnonymiseEntity>(entity =>
             {
                 entity.ToTable("oracle_anon_empty_string");
@@ -2270,6 +2252,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<FixedLiteralAnonymiseEntity>(entity =>
             {
                 entity.ToTable("oracle_anon_fixed_literal");
@@ -2283,6 +2266,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<MarkedAnonymiseEntity>(entity =>
             {
                 entity.ToTable("oracle_stamp_marked");
@@ -2301,6 +2285,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<StaticFactoryEntity>(entity =>
             {
                 entity.ToTable("oracle_factory_static");
@@ -2314,6 +2299,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<PerRowFactoryEntity>(entity =>
             {
                 entity.ToTable("oracle_factory_per_row");
@@ -2328,6 +2314,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<WithOriginalFactoryEntity>(entity =>
             {
                 entity.ToTable("oracle_factory_with_original");
@@ -2341,6 +2328,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<StaticFactoryEntity>(entity =>
             {
                 entity.ToTable("oracle_factory_static");
@@ -2358,6 +2346,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<PurgeEntity>(entity =>
             {
                 entity.ToTable("oracle_purge");
@@ -2371,6 +2360,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.ConfigureCohortTables("cohort");
             modelBuilder.Entity<StepEntity>(entity =>
             {
                 entity.ToTable("oracle_step_rows");
@@ -2406,52 +2396,55 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
         }
     }
 
-    private sealed class StaticEmailFactory : IAnonymiseValueFactory
+    private sealed class AnonymiseCaptureStore<TFactory>
+        where TFactory : IAnonymiseValueFactory
     {
-        public static readonly List<AnonymiseValueContext> Captured = [];
+        public List<AnonymiseValueContext> Captured { get; } = [];
+    }
 
+    private sealed class StaticEmailFactory(AnonymiseCaptureStore<StaticEmailFactory> capture)
+        : IAnonymiseValueFactory
+    {
         public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
 
         public object? Create(AnonymiseValueContext context)
         {
-            Captured.Add(context);
+            capture.Captured.Add(context);
             return "static-redacted";
         }
-
-        public static void Reset() => Captured.Clear();
     }
 
-    private sealed class PerRowEmailFactory : IAnonymiseValueFactory
+    private sealed class PerRowEmailFactory(AnonymiseCaptureStore<PerRowEmailFactory> capture)
+        : IAnonymiseValueFactory
     {
-        public static readonly List<AnonymiseValueContext> Captured = [];
-
         public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
 
         public object? Create(AnonymiseValueContext context)
         {
-            Captured.Add(context);
+            capture.Captured.Add(context);
             return "per-row-redacted";
         }
-
-        public static void Reset() => Captured.Clear();
     }
 
-    private sealed class WithOriginalEmailFactory : IAnonymiseValueFactory
+    private sealed class WithOriginalEmailFactory(
+        AnonymiseCaptureStore<WithOriginalEmailFactory> capture
+    ) : IAnonymiseValueFactory
     {
-        public static readonly List<AnonymiseValueContext> Captured = [];
-
         public AnonymiseFactoryExecutionMode ExecutionMode =>
             AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
 
         public object? Create(AnonymiseValueContext context)
         {
-            Captured.Add(context);
+            capture.Captured.Add(context);
             return context.OriginalValue is string original
                 ? original + "-echo"
                 : "echo-missing-original";
         }
+    }
 
-        public static void Reset() => Captured.Clear();
+    private sealed class OutboxStepCaptureStore
+    {
+        public List<long> OutboxRowsVisibleMidSweep { get; } = [];
     }
 
     // Writes the step's outbox row through the shared scoped context, then reads the outbox
@@ -2459,10 +2452,9 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
     // batch's transaction is already visible to that second connection mid-sweep, while a
     // write inside the batch's transaction is not (PostgreSQL MVCC), so every recorded count
     // pins the in-transaction half of the retirement-step rows.
-    private sealed class OutboxStep(StepOutboxContext context) : IRetentionStep<StepEntity>
+    private sealed class OutboxStep(StepOutboxContext context, OutboxStepCaptureStore capture)
+        : IRetentionStep<StepEntity>
     {
-        public static readonly List<long> OutboxRowsVisibleMidSweep = [];
-
         public async Task ExecuteAsync(
             StepEntity row,
             RetirementStepContext stepContext,
@@ -2497,9 +2489,7 @@ public sealed class SweepStrategiesOracleTests(PostgresContainerFixture fixture)
                 );
             }
 
-            OutboxRowsVisibleMidSweep.Add(visible);
+            capture.OutboxRowsVisibleMidSweep.Add(visible);
         }
-
-        public static void Reset() => OutboxRowsVisibleMidSweep.Clear();
     }
 }

@@ -31,26 +31,6 @@ rows:
     shortfall: null
     reason: null
     question: null
-  - id: api_attr_retention_deleted_at
-    where: Cohort/Abstractions/RetentionDeletedAtAttribute.cs
-    status: active
-    when: "A host marks which property on a retained entity holds the soft-delete timestamp."
-    expect: "RetentionDeletedAtAttribute() constructs as a property-level marker (Inherited = false, AllowMultiple = false) identifying the deleted-at property."
-    source: written
-    sourceRef: docs/public-api.md:27
-    shortfall: null
-    reason: null
-    question: null
-  - id: api_attr_retention_soft_delete
-    where: Cohort/Abstractions/RetentionSoftDeleteAttribute.cs
-    status: active
-    when: "A host marks which property on a retained entity is the boolean soft-delete flag."
-    expect: "RetentionSoftDeleteAttribute() constructs as a property-level marker (Inherited = false, AllowMultiple = false) identifying the soft-delete flag property."
-    source: written
-    sourceRef: docs/public-api.md:26
-    shortfall: null
-    reason: null
-    question: null
   - id: api_enum_anonymise_factory_execution_mode_per_row
     where: Cohort/Abstractions/AnonymiseFactoryExecutionMode.cs
     status: shortfall

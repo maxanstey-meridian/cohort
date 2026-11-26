@@ -19,7 +19,7 @@ public abstract record RetentionErasureRequest
     /// <summary>Gets the data-subject scope to erase.</summary>
     public ErasureScope Scope { get; }
 
-    /// <summary>Gets the optional UTC timestamp overriding the injected clock.</summary>
+    /// <summary>Gets the optional timestamp overriding the injected clock.</summary>
     public DateTimeOffset? At { get; }
 
     /// <summary>Gets the transaction ownership mode for the erasure run.</summary>

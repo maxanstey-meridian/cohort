@@ -7,9 +7,10 @@ public sealed class RetentionEntityIdAttribute : Attribute
     /// <summary>Initializes a new <see cref="RetentionEntityIdAttribute" />.</summary>
     public RetentionEntityIdAttribute(string id)
     {
-        Id = Guid.Parse(id);
+        // Stored verbatim so readiness can collect empty or malformed GUIDs into one exception.
+        Id = id;
     }
 
-    /// <summary>Gets the parsed stable entity identifier.</summary>
-    public Guid Id { get; }
+    /// <summary>Gets the raw stable entity identifier string.</summary>
+    public string Id { get; }
 }

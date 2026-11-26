@@ -187,7 +187,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         options.TenantPropertyName.Should().BeNull();
     }
 
-    // Shortfall rows: the readiness slice stubs.
+    // Active rows: the readiness slice extensions.
 
     [Fact]
     public void Api_Ext_Cohort_Model_Builder_Extensions_Configure_Cohort_Tables()
@@ -474,7 +474,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .BeEmpty();
     }
 
-    // Shortfall rows: the readiness refusals.
+    // Active rows: the readiness refusals.
 
     [Fact]
     public async Task Cap_Readiness_Ambiguous_Shared_Table()
@@ -990,7 +990,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         dropped.Should().BeEmpty();
     }
 
-    // Shortfall row: the tenancy ruling.
+    // Active row: the tenancy ruling.
 
     [Fact]
     public async Task Ruling_Tenancy_Config()

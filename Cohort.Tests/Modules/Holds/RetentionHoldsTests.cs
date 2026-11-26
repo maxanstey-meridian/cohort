@@ -6,6 +6,7 @@ using Cohort.Modules.Holds.Contracts;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -226,6 +227,142 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         (await HoldExistsAsync(host.Database.AdminConnectionString, rolledBackHoldId))
             .Should()
             .BeFalse();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_inside_caller_transaction_preserves_caller_lock_timeout_after_Placed()
+    {
+        await using var host = await CreateHostAsync(o =>
+            o.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(1234))
+        );
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 2, _tenantA);
+
+        // Prime readiness outside the caller transaction.
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                    "prime"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        await using var tx = await host.Context.Database.BeginTransactionAsync();
+        var conn = (NpgsqlConnection)host.Context.Database.GetDbConnection();
+        var npgsqlTx = (NpgsqlTransaction)tx.GetDbTransaction();
+
+        await using (
+            var setCmd = new NpgsqlCommand("SET LOCAL lock_timeout = '7777ms';", conn, npgsqlTx)
+        )
+        {
+            await setCmd.ExecuteNonQueryAsync();
+        }
+
+        var outcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                "preserve caller lock_timeout"
+            )
+        );
+        outcome.Should().Be(PlaceHoldOutcome.Placed);
+
+        await using var readCmd = new NpgsqlCommand(
+            "SELECT current_setting('lock_timeout');",
+            conn,
+            npgsqlTx
+        );
+        var effectiveLockTimeout = (string)(await readCmd.ExecuteScalarAsync())!;
+        effectiveLockTimeout.Should().Be("7777ms");
+
+        await tx.CommitAsync();
+    }
+
+    [Fact]
+    public async Task PlaceAsync_cancelled_inside_caller_transaction_rolls_back_savepoint_and_leaves_transaction_usable()
+    {
+        await using var host = await CreateHostAsync(o =>
+            o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(10))
+        );
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 2, _tenantA);
+
+        // Prime readiness outside the caller transaction.
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    Guid.NewGuid(),
+                    RetainedRow.ForKey(_tenantedEntityId, null, 1),
+                    "prime"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var cancelledHoldId = Guid.NewGuid();
+        var afterCancelHoldId = Guid.NewGuid();
+
+        await using var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString);
+        await blockerConn.OpenAsync();
+        await using var blockerTx = await blockerConn.BeginTransactionAsync();
+        await using (
+            var lockCmd = new NpgsqlCommand(
+                """SELECT 1 FROM public.tenanted_hold_items WHERE "Id" = 2 FOR UPDATE;""",
+                blockerConn,
+                blockerTx
+            )
+        )
+        {
+            await lockCmd.ExecuteScalarAsync();
+        }
+
+        await using var callerTx = await host.Context.Database.BeginTransactionAsync();
+        await SeedTenantedItemAsync(host.Context, 3, _tenantA);
+
+        using var cts = new CancellationTokenSource();
+        var placeTask = host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                cancelledHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 2),
+                "cancelled while waiting for row lock"
+            ),
+            cts.Token
+        );
+
+        // Wait until PostgreSQL records the blocked FOR UPDATE lock wait on our database, then
+        // cancel the token so cancellation hits inside the savepoint.
+        await WaitForUnGrantedLockAsync(host.Database.AdminConnectionString);
+        await cts.CancelAsync();
+
+        var act = async () => await placeTask;
+        await act.Should().ThrowAsync<OperationCanceledException>();
+
+        await blockerTx.RollbackAsync();
+
+        // The caller's transaction must still be usable (not in PostgreSQL 25P02 aborted state)
+        // and must preserve the caller's earlier write of item 3.
+        var followUpOutcome = await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                afterCancelHoldId,
+                RetainedRow.ForKey(_tenantedEntityId, null, 3),
+                "hold after cancelled savepoint"
+            )
+        );
+        followUpOutcome.Should().Be(PlaceHoldOutcome.Placed);
+
+        await callerTx.CommitAsync();
+
+        (await HoldExistsAsync(host.Database.AdminConnectionString, cancelledHoldId))
+            .Should()
+            .BeFalse();
+        (await HoldExistsAsync(host.Database.AdminConnectionString, afterCancelHoldId))
+            .Should()
+            .BeTrue();
     }
 
     [Fact]
@@ -490,6 +627,37 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 }
             );
         await context.SaveChangesAsync();
+    }
+
+    private static async Task WaitForUnGrantedLockAsync(string connectionString)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+
+        while (DateTime.UtcNow < deadline)
+        {
+            await using var cmd = new NpgsqlCommand(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
+                      AND NOT l.granted
+                );
+                """,
+                conn
+            );
+            if ((bool)(await cmd.ExecuteScalarAsync())!)
+            {
+                return;
+            }
+
+            await Task.Yield();
+        }
+
+        throw new TimeoutException("Timed out waiting for PlaceAsync to block on the row lock.");
     }
 
     private static async Task<bool> HoldExistsAsync(string connectionString, Guid holdId)

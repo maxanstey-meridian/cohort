@@ -641,6 +641,176 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         installedFunctions.Should().Be(0);
     }
 
+    [Fact]
+    public async Task PreSql_model_refusals_catch_invalid_property_attributes_on_non_ef_base_class()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+        await using var context = new InheritedAttributesModelContext(
+            new DbContextOptionsBuilder<InheritedAttributesModelContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .AddInterceptors(interceptor)
+                .Options
+        );
+
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(nameof(RetainedFromNonEfBaseEntity), StringComparison.Ordinal)
+                && e.Contains(
+                    nameof(NonEfInvalidAttributesBase.BlankSubject),
+                    StringComparison.Ordinal
+                )
+            );
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(nameof(RetainedFromNonEfBaseEntity), StringComparison.Ordinal)
+                && e.Contains(
+                    nameof(NonEfInvalidAttributesBase.NullLiteralSecret),
+                    StringComparison.Ordinal
+                )
+            );
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(nameof(RetainedFromNonEfBaseEntity), StringComparison.Ordinal)
+                && e.Contains(
+                    nameof(NonEfInvalidAttributesBase.InvalidFactorySecret),
+                    StringComparison.Ordinal
+                )
+            );
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(nameof(NonRetainedFromNonEfSubjectBaseEntity), StringComparison.Ordinal)
+                && e.Contains(nameof(NonEfSubjectBase.Email), StringComparison.Ordinal)
+            );
+
+        // EF-mapped ancestor's invalid attribute is reported once on the base entity, not
+        // duplicated onto the derived entity.
+        ex.Errors.Should()
+            .ContainSingle(e =>
+                e.Contains(nameof(EfMappedInvalidBase.BaseNullLiteral), StringComparison.Ordinal)
+            );
+        ex.Errors.Should()
+            .NotContain(e =>
+                e.Contains(nameof(EfMappedDerivedEntity), StringComparison.Ordinal)
+                && e.Contains(nameof(EfMappedInvalidBase.BaseNullLiteral), StringComparison.Ordinal)
+            );
+
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Cancelled_trigger_install_rolls_back_and_leaves_caller_connection_usable()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
+        await blocker.OpenAsync();
+        await using var blockerTx = await blocker.BeginTransactionAsync();
+        await using (
+            var lockCmd = new NpgsqlCommand(
+                "LOCK TABLE public.plain_items IN ACCESS EXCLUSIVE MODE;",
+                blocker,
+                blockerTx
+            )
+        )
+        {
+            await lockCmd.ExecuteNonQueryAsync();
+        }
+
+        var scope = new RecordingExecutionScope();
+        await using var context = new PlainHostContext(
+            new DbContextOptionsBuilder<PlainHostContext>()
+                .UseNpgsql(database.MigratorConnectionString)
+                .Options
+        );
+
+        // Keep the connection caller-owned so CohortConnectionLease leaves it open on exit.
+        await context.Database.OpenConnectionAsync();
+
+        var readiness = CreateReadiness(
+            context,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(30)),
+            scope
+        );
+
+        using var cts = new CancellationTokenSource();
+        var readinessTask = readiness.EnsureReadyAsync(cts.Token);
+
+        // Wait until PostgreSQL reports the trigger-install session blocked on plain_items,
+        // then cancel while inside InstallMissingHoldGuardsAsync.
+        await using var observer = new NpgsqlConnection(database.AdminConnectionString);
+        await observer.OpenAsync();
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline && !readinessTask.IsCompleted)
+        {
+            var waiting = await ExecuteScalarLongAsync(
+                observer,
+                """
+                SELECT count(*)
+                FROM pg_catalog.pg_locks l
+                JOIN pg_catalog.pg_class c ON c.oid = l.relation
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = 'plain_items'
+                  AND NOT l.granted;
+                """
+            );
+            if (waiting > 0)
+            {
+                await cts.CancelAsync();
+                break;
+            }
+
+            await Task.Delay(25);
+        }
+
+        await readinessTask
+            .Invoking(async t => await t)
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+
+        await blockerTx.RollbackAsync();
+
+        // Rollback must have run with CancellationToken.None so the caller's open connection is
+        // not left in an aborted transaction state (SQLSTATE 25P02).
+        var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
+        callerConnection.State.Should().Be(ConnectionState.Open);
+        var probe = await ExecuteScalarLongAsync(callerConnection, "SELECT 1;");
+        probe.Should().Be(1);
+
+        var installedFunctions = await ExecuteScalarLongAsync(
+            observer,
+            $"""
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
+            """
+        );
+        installedFunctions.Should().Be(0);
+    }
+
     private static PostgresCohortReadiness CreateReadiness(
         DbContext dbContext,
         Action<CohortOptionsBuilder> configure,
@@ -1134,6 +1304,72 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
                     .HasForeignKey<SplitDependentEntity>(d => d.Id);
             });
             modelBuilder.Entity<SplitDependentEntity>().ToTable("split_items");
+        }
+    }
+
+    private abstract class NonEfInvalidAttributesBase
+    {
+        [ErasureSubject("  ")]
+        public string BlankSubject { get; set; } = string.Empty;
+
+        [Anonymise(AnonymiseMethod.FixedLiteral)]
+        public string? NullLiteralSecret { get; set; }
+
+        [AnonymiseWith(typeof(string))]
+        public string? InvalidFactorySecret { get; set; }
+    }
+
+    [Retain("inherited", "CreatedAt")]
+    [RetentionEntityId("c1000000-0000-0000-0000-000000000001")]
+    private sealed class RetainedFromNonEfBaseEntity : NonEfInvalidAttributesBase
+    {
+        public int Id { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    private abstract class NonEfSubjectBase
+    {
+        [ErasureSubject("email")]
+        public string Email { get; set; } = string.Empty;
+    }
+
+    private sealed class NonRetainedFromNonEfSubjectBaseEntity : NonEfSubjectBase
+    {
+        public int Id { get; set; }
+    }
+
+    [Retain("ef-base", "CreatedAt")]
+    [RetentionEntityId("c1000000-0000-0000-0000-000000000002")]
+    private abstract class EfMappedInvalidBase
+    {
+        public int Id { get; set; }
+        public DateTime CreatedAt { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral)]
+        public string? BaseNullLiteral { get; set; }
+    }
+
+    private sealed class EfMappedDerivedEntity : EfMappedInvalidBase
+    {
+        public string Extra { get; set; } = string.Empty;
+    }
+
+    private sealed class InheritedAttributesModelContext(
+        DbContextOptions<InheritedAttributesModelContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<RetainedFromNonEfBaseEntity>().ToTable("retained_from_non_ef");
+            modelBuilder
+                .Entity<NonRetainedFromNonEfSubjectBaseEntity>()
+                .ToTable("non_retained_from_non_ef");
+            modelBuilder.Entity<EfMappedInvalidBase>(entity =>
+            {
+                entity.ToTable("ef_mapped_hierarchy");
+                entity.HasDiscriminator<string>("Kind").HasValue<EfMappedDerivedEntity>("derived");
+            });
         }
     }
 }

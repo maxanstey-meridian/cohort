@@ -409,7 +409,7 @@ internal sealed class PostgresCohortReadiness(
         }
         catch (PostgresException ex)
         {
-            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
 
             if (
                 string.Equals(
@@ -443,7 +443,7 @@ internal sealed class PostgresCohortReadiness(
         }
         catch
         {
-            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
     }

@@ -155,6 +155,17 @@ internal sealed class PostgresHoldStore(
         var unitCompleted = false;
         try
         {
+            string? previousLockTimeout = null;
+            if (savepointName is not null)
+            {
+                previousLockTimeout = await ReadLockTimeoutAsync(
+                        connection,
+                        transaction,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+            }
+
             var lockTimeoutMs = (long)options.LockTimeout.TotalMilliseconds;
             await ExecuteNonQueryAsync(
                     connection,
@@ -219,6 +230,7 @@ internal sealed class PostgresHoldStore(
                     transaction,
                     ownedTransaction,
                     savepointName,
+                    previousLockTimeout,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
@@ -234,7 +246,7 @@ internal sealed class PostgresHoldStore(
                         transaction,
                         ownedTransaction,
                         savepointName,
-                        cancellationToken
+                        CancellationToken.None
                     )
                     .ConfigureAwait(false);
             }
@@ -390,11 +402,27 @@ internal sealed class PostgresHoldStore(
         return converter.ConvertToProvider(value) ?? value;
     }
 
+    private static async Task<string> ReadLockTimeoutAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var cmd = new NpgsqlCommand(
+            "SELECT current_setting('lock_timeout');",
+            connection,
+            transaction
+        );
+        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result as string ?? "0";
+    }
+
     private static async Task CommitUnitAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         NpgsqlTransaction? ownedTransaction,
         string? savepointName,
+        string? previousLockTimeout,
         CancellationToken cancellationToken
     )
     {
@@ -406,6 +434,17 @@ internal sealed class PostgresHoldStore(
 
         if (savepointName is not null)
         {
+            if (previousLockTimeout is not null)
+            {
+                await using var restoreCmd = new NpgsqlCommand(
+                    "SELECT set_config('lock_timeout', @previousLockTimeout, true);",
+                    connection,
+                    transaction
+                );
+                restoreCmd.Parameters.AddWithValue("previousLockTimeout", previousLockTimeout);
+                await restoreCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await ExecuteNonQueryAsync(
                     connection,
                     transaction,

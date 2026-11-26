@@ -23,6 +23,9 @@ invariants:
       - RetentionHoldsService.PlaceAsync
       - PostgresHoldStore.PlaceAsync
     proof:
+      - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_in_single_tenant_mode
+      - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_on_tenantless_entity_in_multi_tenant_mode
+      - RetentionHoldsTests.PlaceAsync_rejects_null_or_empty_tenant_on_tenanted_entity_in_multi_tenant_mode
       - RetentionHoldsTests.PlaceAsync_locks_with_for_update_without_firing_update_triggers_or_touching_identity_columns
       - RetentionHoldsTests.PlaceAsync_inside_caller_transaction_uses_savepoints_for_commit_and_rollback
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use

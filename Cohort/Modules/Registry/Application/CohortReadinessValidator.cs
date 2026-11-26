@@ -150,6 +150,7 @@ internal static class CohortReadinessValidator
     {
         ValidateCohortTables(model, errors);
 
+        var modelEntityClrTypes = model.Entities.Select(e => e.ClrType).ToHashSet();
         var seenEntityIds = new Dictionary<Guid, string>();
         var retainedTableOwners =
             new Dictionary<(string Schema, string Table), List<EntityModelSnapshot>>();
@@ -169,7 +170,12 @@ internal static class CohortReadinessValidator
                 );
             }
 
-            ValidatePropertyAttributes(clrType, entity.IsRetainedInHierarchy, errors);
+            ValidatePropertyAttributes(
+                clrType,
+                entity.IsRetainedInHierarchy,
+                modelEntityClrTypes,
+                errors
+            );
 
             if (retainAttr is null)
             {
@@ -229,64 +235,81 @@ internal static class CohortReadinessValidator
     private static void ValidatePropertyAttributes(
         Type clrType,
         bool isRetainedInHierarchy,
+        HashSet<Type> modelEntityClrTypes,
         List<string> errors
     )
     {
-        var properties = clrType.GetProperties(
-            BindingFlags.Public
-                | BindingFlags.NonPublic
-                | BindingFlags.Instance
-                | BindingFlags.DeclaredOnly
-        );
-
-        foreach (var property in properties)
+        for (
+            var current = clrType;
+            current is not null && current != typeof(object);
+            current = current.BaseType
+        )
         {
-            var erasureSubject = property.GetCustomAttribute<ErasureSubjectAttribute>(
-                inherit: false
+            // Ancestor types that are themselves EF entities are validated in their own
+            // ValidateModel iteration; keep walking only through plain non-EF base classes.
+            if (current != clrType && modelEntityClrTypes.Contains(current))
+            {
+                break;
+            }
+
+            var properties = current.GetProperties(
+                BindingFlags.Public
+                    | BindingFlags.NonPublic
+                    | BindingFlags.Instance
+                    | BindingFlags.DeclaredOnly
             );
-            if (erasureSubject is not null)
-            {
-                if (!isRetainedInHierarchy)
-                {
-                    errors.Add(
-                        $"Entity '{clrType.Name}' declares [ErasureSubject] on property '{property.Name}' but is not marked with [Retain]."
-                    );
-                }
 
-                if (string.IsNullOrWhiteSpace(erasureSubject.Kind))
-                {
-                    errors.Add(
-                        $"Entity '{clrType.Name}' declares [ErasureSubject] on property '{property.Name}' with an empty or whitespace subject kind."
-                    );
-                }
-            }
-
-            var anonymise = property.GetCustomAttribute<AnonymiseAttribute>(inherit: false);
-            if (
-                anonymise is not null
-                && anonymise.Method == AnonymiseMethod.FixedLiteral
-                && anonymise.Literal is null
-            )
+            foreach (var property in properties)
             {
-                errors.Add(
-                    $"Entity '{clrType.Name}' property '{property.Name}' uses [Anonymise(AnonymiseMethod.FixedLiteral)] without a non-null literal value."
+                var erasureSubject = property.GetCustomAttribute<ErasureSubjectAttribute>(
+                    inherit: false
                 );
-            }
+                if (erasureSubject is not null)
+                {
+                    if (!isRetainedInHierarchy)
+                    {
+                        errors.Add(
+                            $"Entity '{clrType.Name}' declares [ErasureSubject] on property '{property.Name}' but is not marked with [Retain]."
+                        );
+                    }
 
-            var anonymiseWith = property.GetCustomAttribute<AnonymiseWithAttribute>(inherit: false);
-            if (anonymiseWith is not null)
-            {
-                var factoryType = anonymiseWith.FactoryType;
+                    if (string.IsNullOrWhiteSpace(erasureSubject.Kind))
+                    {
+                        errors.Add(
+                            $"Entity '{clrType.Name}' declares [ErasureSubject] on property '{property.Name}' with an empty or whitespace subject kind."
+                        );
+                    }
+                }
+
+                var anonymise = property.GetCustomAttribute<AnonymiseAttribute>(inherit: false);
                 if (
-                    factoryType is null
-                    || factoryType.IsInterface
-                    || factoryType.IsAbstract
-                    || !typeof(IAnonymiseValueFactory).IsAssignableFrom(factoryType)
+                    anonymise is not null
+                    && anonymise.Method == AnonymiseMethod.FixedLiteral
+                    && anonymise.Literal is null
                 )
                 {
                     errors.Add(
-                        $"Entity '{clrType.Name}' property '{property.Name}' uses [AnonymiseWith] with factory type '{factoryType?.Name ?? "<null>"}', which does not implement {nameof(IAnonymiseValueFactory)}."
+                        $"Entity '{clrType.Name}' property '{property.Name}' uses [Anonymise(AnonymiseMethod.FixedLiteral)] without a non-null literal value."
                     );
+                }
+
+                var anonymiseWith = property.GetCustomAttribute<AnonymiseWithAttribute>(
+                    inherit: false
+                );
+                if (anonymiseWith is not null)
+                {
+                    var factoryType = anonymiseWith.FactoryType;
+                    if (
+                        factoryType is null
+                        || factoryType.IsInterface
+                        || factoryType.IsAbstract
+                        || !typeof(IAnonymiseValueFactory).IsAssignableFrom(factoryType)
+                    )
+                    {
+                        errors.Add(
+                            $"Entity '{clrType.Name}' property '{property.Name}' uses [AnonymiseWith] with factory type '{factoryType?.Name ?? "<null>"}', which does not implement {nameof(IAnonymiseValueFactory)}."
+                        );
+                    }
                 }
             }
         }

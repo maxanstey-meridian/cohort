@@ -207,143 +207,23 @@ internal static class ColumnAssignmentSql
         var storeType = column.StoreType;
         if (!string.IsNullOrWhiteSpace(storeType))
         {
-            if (storeType.Contains("uuid", StringComparison.OrdinalIgnoreCase))
+            var trimmed = storeType.Trim();
+            var isArray = false;
+            while (trimmed.EndsWith("[]", StringComparison.Ordinal))
             {
-                return NpgsqlDbType.Uuid;
+                isArray = true;
+                trimmed = trimmed[..^2].TrimEnd();
             }
 
-            if (storeType.Contains("jsonb", StringComparison.OrdinalIgnoreCase))
+            var inferred = InferScalarStoreType(trimmed);
+            if (isArray)
             {
-                return NpgsqlDbType.Jsonb;
+                return inferred is { } elementType ? NpgsqlDbType.Array | elementType : null;
             }
 
-            if (storeType.Contains("json", StringComparison.OrdinalIgnoreCase))
+            if (inferred is { } scalarType)
             {
-                return NpgsqlDbType.Json;
-            }
-
-            if (storeType.Contains("citext", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Citext;
-            }
-
-            if (
-                storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase)
-                || storeType.Contains(
-                    "timestamp with time zone",
-                    StringComparison.OrdinalIgnoreCase
-                )
-            )
-            {
-                return NpgsqlDbType.TimestampTz;
-            }
-
-            if (storeType.Contains("timestamp", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Timestamp;
-            }
-
-            if (storeType.Equals("date", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Date;
-            }
-
-            if (
-                storeType.Contains("timetz", StringComparison.OrdinalIgnoreCase)
-                || storeType.Contains("time with time zone", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.TimeTz;
-            }
-
-            if (storeType.StartsWith("time", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Time;
-            }
-
-            if (storeType.Contains("interval", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Interval;
-            }
-
-            if (storeType.Contains("bool", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Boolean;
-            }
-
-            if (
-                storeType.Contains("smallint", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("int2", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Smallint;
-            }
-
-            if (
-                storeType.Contains("bigint", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("int8", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Bigint;
-            }
-
-            if (
-                storeType.Contains("integer", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("int4", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("int", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Integer;
-            }
-
-            if (
-                storeType.Contains("numeric", StringComparison.OrdinalIgnoreCase)
-                || storeType.Contains("decimal", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Numeric;
-            }
-
-            if (
-                storeType.Contains("real", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("float4", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Real;
-            }
-
-            if (
-                storeType.Contains("double", StringComparison.OrdinalIgnoreCase)
-                || storeType.Equals("float8", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Double;
-            }
-
-            if (storeType.Contains("bytea", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Bytea;
-            }
-
-            if (
-                storeType.StartsWith("varchar", StringComparison.OrdinalIgnoreCase)
-                || storeType.StartsWith("character varying", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Varchar;
-            }
-
-            if (
-                storeType.StartsWith("char", StringComparison.OrdinalIgnoreCase)
-                || storeType.StartsWith("character", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return NpgsqlDbType.Char;
-            }
-
-            if (storeType.Equals("text", StringComparison.OrdinalIgnoreCase))
-            {
-                return NpgsqlDbType.Text;
+                return scalarType;
             }
         }
 
@@ -430,6 +310,145 @@ internal static class ColumnAssignmentSql
         if (underlyingType == typeof(TimeSpan))
         {
             return NpgsqlDbType.Interval;
+        }
+
+        return null;
+    }
+
+    private static NpgsqlDbType? InferScalarStoreType(string storeType)
+    {
+        if (storeType.Contains("uuid", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Uuid;
+        }
+
+        if (storeType.Contains("jsonb", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Jsonb;
+        }
+
+        if (storeType.Contains("json", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Json;
+        }
+
+        if (storeType.Contains("citext", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Citext;
+        }
+
+        if (storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.TimestampTz;
+        }
+
+        if (storeType.Contains("timestamp", StringComparison.OrdinalIgnoreCase))
+        {
+            return storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
+                ? NpgsqlDbType.TimestampTz
+                : NpgsqlDbType.Timestamp;
+        }
+
+        if (storeType.Equals("date", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Date;
+        }
+
+        if (storeType.Contains("timetz", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.TimeTz;
+        }
+
+        if (storeType.StartsWith("time", StringComparison.OrdinalIgnoreCase))
+        {
+            return storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
+                ? NpgsqlDbType.TimeTz
+                : NpgsqlDbType.Time;
+        }
+
+        if (storeType.Contains("interval", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Interval;
+        }
+
+        if (storeType.Contains("bool", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Boolean;
+        }
+
+        if (
+            storeType.Contains("smallint", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("int2", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Smallint;
+        }
+
+        if (
+            storeType.Contains("bigint", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("int8", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Bigint;
+        }
+
+        if (
+            storeType.Contains("integer", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("int4", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("int", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Integer;
+        }
+
+        if (
+            storeType.Contains("numeric", StringComparison.OrdinalIgnoreCase)
+            || storeType.Contains("decimal", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Numeric;
+        }
+
+        if (
+            storeType.Contains("real", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("float4", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Real;
+        }
+
+        if (
+            storeType.Contains("double", StringComparison.OrdinalIgnoreCase)
+            || storeType.Equals("float8", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Double;
+        }
+
+        if (storeType.Contains("bytea", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Bytea;
+        }
+
+        if (
+            storeType.StartsWith("varchar", StringComparison.OrdinalIgnoreCase)
+            || storeType.StartsWith("character varying", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Varchar;
+        }
+
+        if (
+            storeType.StartsWith("char", StringComparison.OrdinalIgnoreCase)
+            || storeType.StartsWith("character", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return NpgsqlDbType.Char;
+        }
+
+        if (storeType.Equals("text", StringComparison.OrdinalIgnoreCase))
+        {
+            return NpgsqlDbType.Text;
         }
 
         return null;

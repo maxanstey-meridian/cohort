@@ -23,6 +23,7 @@ internal sealed class PostgresAnonymiseBatchStore(
 ) : IAnonymiseBatchStore
 {
     private const int MaxParametersPerValuesStatement = 30000;
+    private readonly TimeZoneInfo _timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
     public async Task<EntitySweepCount> ExecuteEntityAsync(
         string cohortSchema,
@@ -610,7 +611,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         target,
                         anonymisedAtColumn,
                         asOf,
-                        staticFactoryValues: null
+                        _timeZone
                     );
                     var builtSet = ColumnAssignmentSql.BuildSetClause(staticAssignments, "ca");
 
@@ -889,6 +890,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                             target,
                             anonymisedAtColumn,
                             asOf,
+                            _timeZone,
                             staticFactoryValues
                         );
                         var deduplicated = DeduplicateUpdates(orderedUpdates);
@@ -1792,6 +1794,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         hierarchy,
                         factoryPlan,
                         asOf,
+                        _timeZone,
                         staticFactoryValues
                     );
 
@@ -2081,7 +2084,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         PhysicalTableTarget target,
         ColumnMetadata anonymisedAtColumn,
         DateTimeOffset asOf,
-        Dictionary<string, object?>? staticFactoryValues
+        TimeZoneInfo timeZone
     )
     {
         var entity = item.Entity;
@@ -2097,13 +2100,6 @@ internal sealed class PostgresAnonymiseBatchStore(
             {
                 result.Add((col, BuildBuiltInAssignment(member)));
             }
-            else if (
-                staticFactoryValues is not null
-                && staticFactoryValues.TryGetValue(member.PropertyName, out var staticVal)
-            )
-            {
-                result.Add((col, new ColumnAssignment.Set(member.PropertyName, staticVal)));
-            }
         }
 
         result.Add(
@@ -2111,7 +2107,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 anonymisedAtColumn,
                 new ColumnAssignment.Set(
                     item.AnonymisedAtPropertyName,
-                    ConvertAsOfForColumn(anonymisedAtColumn, asOf)
+                    ConvertAsOfForColumn(anonymisedAtColumn, asOf, timeZone)
                 )
             )
         );
@@ -2132,6 +2128,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         PhysicalTableTarget target,
         ColumnMetadata anonymisedAtColumn,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         Dictionary<string, object?> staticFactoryValues
     )
     {
@@ -2191,7 +2188,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 anonymisedAtColumn,
                 new ColumnAssignment.Set(
                     item.AnonymisedAtPropertyName,
-                    ConvertAsOfForColumn(anonymisedAtColumn, asOf)
+                    ConvertAsOfForColumn(anonymisedAtColumn, asOf, timeZone)
                 ),
                 PerRowFactory: null
             )
@@ -2212,6 +2209,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         TptHierarchyMetadata hierarchy,
         EntityFactoryPlan factoryPlan,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         Dictionary<string, object?> staticFactoryValues
     )
     {
@@ -2309,7 +2307,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 anonymisedAtProp.Column,
                 new ColumnAssignment.Set(
                     item.AnonymisedAtPropertyName,
-                    ConvertAsOfForColumn(anonymisedAtProp.Column, asOf)
+                    ConvertAsOfForColumn(anonymisedAtProp.Column, asOf, timeZone)
                 ),
                 PerRowFactory: null
             )
@@ -2400,7 +2398,11 @@ internal sealed class PostgresAnonymiseBatchStore(
         );
     }
 
-    private static object ConvertAsOfForColumn(ColumnMetadata column, DateTimeOffset asOf)
+    private static object ConvertAsOfForColumn(
+        ColumnMetadata column,
+        DateTimeOffset asOf,
+        TimeZoneInfo timeZone
+    )
     {
         var underlyingClrType = Nullable.GetUnderlyingType(column.ClrType) ?? column.ClrType;
         if (underlyingClrType == typeof(DateTime))
@@ -2412,7 +2414,7 @@ internal sealed class PostgresAnonymiseBatchStore(
 
         if (underlyingClrType == typeof(DateOnly))
         {
-            return DateOnly.FromDateTime(asOf.UtcDateTime);
+            return DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(asOf, timeZone).DateTime);
         }
 
         return asOf.ToUniversalTime();
@@ -2434,6 +2436,11 @@ internal sealed class PostgresAnonymiseBatchStore(
 
             var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
                 ?? converter.ProviderClrType;
+            if (TryCoerceTemporalValue(rawValue, targetProviderType, out var coercedTemporal))
+            {
+                return converter.ConvertFromProvider(coercedTemporal);
+            }
+
             var coercedProviderValue = Convert.ChangeType(
                 rawValue,
                 targetProviderType,
@@ -2448,12 +2455,61 @@ internal sealed class PostgresAnonymiseBatchStore(
         }
 
         var underlyingType = Nullable.GetUnderlyingType(column.ClrType) ?? column.ClrType;
+        if (TryCoerceTemporalValue(rawValue, underlyingType, out var coercedValue))
+        {
+            return coercedValue;
+        }
+
         if (underlyingType.IsEnum)
         {
             return Enum.ToObject(underlyingType, rawValue);
         }
 
         return rawValue;
+    }
+
+    private static bool TryCoerceTemporalValue(
+        object rawValue,
+        Type targetType,
+        out object coercedValue
+    )
+    {
+        switch (rawValue)
+        {
+            case DateTime dt when targetType == typeof(DateTimeOffset):
+                coercedValue =
+                    dt.Kind == DateTimeKind.Local
+                        ? new DateTimeOffset(dt).ToUniversalTime()
+                        : new DateTimeOffset(
+                            DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+                            TimeSpan.Zero
+                        );
+                return true;
+
+            case DateTimeOffset dto when targetType == typeof(DateTime):
+                coercedValue = dto.UtcDateTime;
+                return true;
+
+            case DateOnly dateOnly when targetType == typeof(DateTime):
+                coercedValue = dateOnly.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+                return true;
+
+            case DateTime dt when targetType == typeof(DateOnly):
+                coercedValue = DateOnly.FromDateTime(dt);
+                return true;
+
+            case TimeOnly timeOnly when targetType == typeof(TimeSpan):
+                coercedValue = timeOnly.ToTimeSpan();
+                return true;
+
+            case TimeSpan timeSpan when targetType == typeof(TimeOnly):
+                coercedValue = TimeOnly.FromTimeSpan(timeSpan);
+                return true;
+
+            default:
+                coercedValue = rawValue;
+                return false;
+        }
     }
 
     private static string FormatValuesParameterExpression(

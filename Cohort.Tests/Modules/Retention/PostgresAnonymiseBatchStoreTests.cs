@@ -1184,6 +1184,86 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         }
     }
 
+    [Fact]
+    public async Task ExecuteEntityAsync_PerRowWithOriginalValue_CoercesPostgresTemporalTypes_AndDateOnlyStampUsesBusinessTimeZone()
+    {
+        // 2026-06-01T23:30:00Z is 2026-06-02 00:30 in Europe/London (BST).
+        var asOf = new DateTimeOffset(2026, 6, 1, 23, 30, 0, TimeSpan.Zero);
+        var cutoff = asOf.AddDays(-30);
+        var originalSeenAt = new DateTimeOffset(2025, 3, 14, 15, 20, 0, TimeSpan.Zero);
+        var originalConvertedAt = new DateTimeOffset(2024, 11, 5, 9, 45, 0, TimeSpan.Zero);
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+
+        context.TemporalRecords.Add(
+            new TemporalRecord
+            {
+                Id = 1,
+                AnchorAt = cutoff.AddDays(-5),
+                LastSeenAt = originalSeenAt,
+                ConvertedSeenAt = new WrappedTimestamp(originalConvertedAt),
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var runId = await InsertRunRowAsync(context, asOf);
+        var options = new CohortOptionsBuilder()
+            .SingleTenant()
+            .BatchSize(10)
+            .TimeZone("Europe/London")
+            .Build();
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var entityMeta = registry.Entities.Single(e => e.EntityType == typeof(TemporalRecord));
+
+        var dtoFactory = new TruncateDateTimeOffsetToYearFactory();
+        var wrappedFactory = new TruncateWrappedTimestampToYearFactory();
+
+        var services = new ServiceCollection();
+        services.AddSingleton(dtoFactory);
+        services.AddSingleton(wrappedFactory);
+        using var provider = services.BuildServiceProvider();
+
+        var store = CreateStore(context, options, provider);
+        var workItem = new AnonymiseEntityWorkItem(
+            entityMeta,
+            new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
+            cutoff,
+            new DateOnly(2026, 5, 3),
+            nameof(TemporalRecord.AnonymisedOn),
+            []
+        );
+
+        var count = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            asOf,
+            workItem
+        );
+
+        count.Affected.Should().Be(1);
+
+        dtoFactory.ObservedOriginalValues.Should().ContainSingle();
+        dtoFactory.ObservedOriginalValues[0].Should().BeOfType<DateTimeOffset>();
+        dtoFactory.ObservedOriginalValues[0].Should().Be(originalSeenAt);
+
+        wrappedFactory.ObservedOriginalValues.Should().ContainSingle();
+        wrappedFactory
+            .ObservedOriginalValues[0]
+            .Should()
+            .Be(new WrappedTimestamp(originalConvertedAt));
+
+        var updated = await context.TemporalRecords.AsNoTracking().SingleAsync(r => r.Id == 1);
+        updated.LastSeenAt.Should().Be(new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        updated
+            .ConvertedSeenAt.Should()
+            .Be(new WrappedTimestamp(new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+        updated.AnonymisedOn.Should().Be(new DateOnly(2026, 6, 2));
+    }
+
     private static PostgresAnonymiseBatchStore CreateStore(
         AnonymiseStoreTestDbContext context,
         CohortOptions options,
@@ -1364,6 +1444,40 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
     }
 
     private readonly record struct SecretCode(string Value);
+
+    private readonly record struct WrappedTimestamp(DateTimeOffset Value);
+
+    private sealed class TruncateDateTimeOffsetToYearFactory : IAnonymiseValueFactory
+    {
+        public List<object?> ObservedOriginalValues { get; } = [];
+
+        public AnonymiseFactoryExecutionMode ExecutionMode =>
+            AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
+
+        public object? Create(AnonymiseValueContext context)
+        {
+            ObservedOriginalValues.Add(context.OriginalValue);
+            var dto = (DateTimeOffset)context.OriginalValue!;
+            return new DateTimeOffset(dto.Year, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        }
+    }
+
+    private sealed class TruncateWrappedTimestampToYearFactory : IAnonymiseValueFactory
+    {
+        public List<object?> ObservedOriginalValues { get; } = [];
+
+        public AnonymiseFactoryExecutionMode ExecutionMode =>
+            AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
+
+        public object? Create(AnonymiseValueContext context)
+        {
+            ObservedOriginalValues.Add(context.OriginalValue);
+            var wrapped = (WrappedTimestamp)context.OriginalValue!;
+            return new WrappedTimestamp(
+                new DateTimeOffset(wrapped.Value.Year, 1, 1, 0, 0, 0, TimeSpan.Zero)
+            );
+        }
+    }
 
     private sealed class RecordingStaticFactory : IAnonymiseValueFactory
     {
@@ -1621,6 +1735,24 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public string ChildNote { get; set; } = string.Empty;
     }
 
+    [Retain("anon-temporal", nameof(AnchorAt))]
+    [RetentionEntityId("a4000000-0000-0000-0000-000000000009")]
+    private sealed class TemporalRecord
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset? AnchorAt { get; set; }
+
+        [AnonymiseWith(typeof(TruncateDateTimeOffsetToYearFactory))]
+        public DateTimeOffset? LastSeenAt { get; set; }
+
+        [AnonymiseWith(typeof(TruncateWrappedTimestampToYearFactory))]
+        public WrappedTimestamp? ConvertedSeenAt { get; set; }
+
+        [RetentionAnonymisedAt]
+        public DateOnly? AnonymisedOn { get; set; }
+    }
+
     private sealed class AnonymiseStoreTestDbContext(
         DbContextOptions<AnonymiseStoreTestDbContext> options
     ) : DbContext(options)
@@ -1640,6 +1772,8 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public DbSet<TpcAnonBeta> TpcBetas => Set<TpcAnonBeta>();
 
         public DbSet<TphAnonRoot> TphRoots => Set<TphAnonRoot>();
+
+        public DbSet<TemporalRecord> TemporalRecords => Set<TemporalRecord>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -1711,6 +1845,20 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
                 e.HasDiscriminator<string>("kind")
                     .HasValue<TphAnonRoot>("root")
                     .HasValue<TphAnonChild>("child");
+            });
+
+            var wrappedTimestampConverter = new ValueConverter<WrappedTimestamp?, DateTimeOffset?>(
+                v => v.HasValue ? v.Value.Value : null,
+                dto => dto.HasValue ? new WrappedTimestamp(dto.Value) : null
+            );
+
+            modelBuilder.Entity<TemporalRecord>(e =>
+            {
+                e.ToTable("anon_temporal_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.Property(x => x.ConvertedSeenAt).HasConversion(wrappedTimestampConverter);
+                e.Property(x => x.AnonymisedOn).HasColumnName("anonymised_on");
             });
         }
     }

@@ -250,4 +250,48 @@ public sealed class ColumnAssignmentSqlTests
         nonNullText.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
         nonNullText.Value.Should().Be("hello");
     }
+
+    [Theory]
+    [InlineData("uuid[]", typeof(Guid[]), NpgsqlDbType.Array | NpgsqlDbType.Uuid)]
+    [InlineData("integer[]", typeof(int[]), NpgsqlDbType.Array | NpgsqlDbType.Integer)]
+    [InlineData("integer[][]", typeof(int[,]), NpgsqlDbType.Array | NpgsqlDbType.Integer)]
+    [InlineData("text[]", typeof(string[]), NpgsqlDbType.Array | NpgsqlDbType.Text)]
+    [InlineData("varchar(50)[]", typeof(string[]), NpgsqlDbType.Array | NpgsqlDbType.Varchar)]
+    [InlineData("jsonb[]", typeof(string[]), NpgsqlDbType.Array | NpgsqlDbType.Jsonb)]
+    [InlineData("boolean[]", typeof(bool[]), NpgsqlDbType.Array | NpgsqlDbType.Boolean)]
+    [InlineData("timestamp(6) with time zone", typeof(DateTimeOffset?), NpgsqlDbType.TimestampTz)]
+    [InlineData("timestamp(3) without time zone", typeof(DateTime?), NpgsqlDbType.Timestamp)]
+    [InlineData("time(6) with time zone", typeof(DateTimeOffset?), NpgsqlDbType.TimeTz)]
+    [InlineData("time(3) without time zone", typeof(TimeOnly?), NpgsqlDbType.Time)]
+    [InlineData(
+        "timestamp(6) with time zone[]",
+        typeof(DateTimeOffset[]),
+        NpgsqlDbType.Array | NpgsqlDbType.TimestampTz
+    )]
+    public void CreateNullableTypedParameter_HandlesArrayAndPrecisionQualifiedTemporalStoreTypes(
+        string storeType,
+        Type clrType,
+        NpgsqlDbType expectedDbType
+    )
+    {
+        var column = new ColumnMetadata("col", clrType, storeType, null);
+
+        var parameter = ColumnAssignmentSql.CreateNullableTypedParameter(column, "p0", null);
+
+        parameter.ParameterName.Should().Be("p0");
+        parameter.NpgsqlDbType.Should().Be(expectedDbType);
+        parameter.Value.Should().Be(DBNull.Value);
+    }
+
+    [Fact]
+    public void CreateNullableTypedParameter_LeavesUnknownArrayStoreTypeUntypedForNull()
+    {
+        var column = new ColumnMetadata("custom_tags", typeof(string[]), "custom_tag_enum[]", null);
+
+        var parameter = ColumnAssignmentSql.CreateNullableTypedParameter(column, "p0", null);
+
+        parameter.ParameterName.Should().Be("p0");
+        parameter.NpgsqlDbType.Should().Be(NpgsqlDbType.Unknown);
+        parameter.Value.Should().Be(DBNull.Value);
+    }
 }

@@ -689,7 +689,10 @@ internal sealed class PostgresSoftDeleteBatchStore(
                         }
                     );
                     updateCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf }
+                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                        {
+                            Value = asOf.ToUniversalTime(),
+                        }
                     );
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
@@ -1211,7 +1214,10 @@ internal sealed class PostgresSoftDeleteBatchStore(
                         }
                     );
                     classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf }
+                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                        {
+                            Value = asOf.ToUniversalTime(),
+                        }
                     );
 
                     await using var reader = await classifyCmd

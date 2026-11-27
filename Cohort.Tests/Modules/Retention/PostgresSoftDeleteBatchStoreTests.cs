@@ -941,6 +941,90 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         (await context.TphAllMarkedChildren.FindAsync(501))!.IsDeleted.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task NonUtcAsOf_SoftDeletesSingleTableAndTptRowsWithoutThrowing()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        var nonUtcAsOf = new DateTimeOffset(2026, 4, 15, 14, 0, 0, TimeSpan.FromHours(2));
+        var flagDueId = Guid.NewGuid();
+        context.FlagRecords.Add(
+            new FlagSoftDeleteRecord
+            {
+                Id = flagDueId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                Version = 1,
+            }
+        );
+        context.TptDerivedRecords.Add(
+            new TptDerivedRecord
+            {
+                Id = 601,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                BaseNote = "tpt-non-utc",
+                DerivedDeletedAt = null,
+            }
+        );
+        await context.SaveChangesAsync();
+
+        var options = CreateOptions(batchSize: 50);
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var flagEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(FlagSoftDeleteRecord)
+        );
+        var tptDerivedEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(TptDerivedRecord)
+        );
+        var runId = Guid.NewGuid();
+        await SeedRunRowAsync(db.MigratorConnectionString, runId);
+        var store = CreateStore(context, options);
+
+        var flagCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            nonUtcAsOf,
+            CreateWorkItem(
+                flagEntity,
+                nameof(FlagSoftDeleteRecord.IsDeleted),
+                [
+                    new ColumnAssignment.Set(nameof(FlagSoftDeleteRecord.IsDeleted), true),
+                    new ColumnAssignment.Set(nameof(FlagSoftDeleteRecord.DeletedAt), nonUtcAsOf),
+                ]
+            )
+        );
+        var tptCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            nonUtcAsOf,
+            CreateWorkItem(
+                tptDerivedEntity,
+                nameof(TptDerivedRecord.IsDeleted),
+                [
+                    new ColumnAssignment.Set(nameof(TptDerivedRecord.IsDeleted), true),
+                    new ColumnAssignment.Set(nameof(TptDerivedRecord.DerivedDeletedAt), nonUtcAsOf),
+                ]
+            )
+        );
+
+        flagCount.Affected.Should().Be(1);
+        tptCount.Affected.Should().Be(1);
+
+        context.ChangeTracker.Clear();
+        var flagRow = await context.FlagRecords.FindAsync(flagDueId);
+        flagRow!.IsDeleted.Should().BeTrue();
+        flagRow.DeletedAt.Should().Be(nonUtcAsOf.ToUniversalTime());
+
+        var tptRow = await context.TptDerivedRecords.FindAsync(601);
+        tptRow!.IsDeleted.Should().BeTrue();
+        tptRow.DerivedDeletedAt.Should().Be(nonUtcAsOf.ToUniversalTime());
+    }
+
     private static async Task WithAccessExclusiveTableLockAsync(
         string connectionString,
         string qualifiedTable,

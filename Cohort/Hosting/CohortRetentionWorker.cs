@@ -122,7 +122,7 @@ internal sealed class CohortRetentionWorker : BackgroundService
             await using var tenantScope = _scopeFactory.CreateAsyncScope();
             var tenantSource =
                 tenantScope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
-            tenants = await tenantSource.GetTenantsAsync(stoppingToken).ConfigureAwait(false);
+            tenants = await tenantSource.GetTenantsAsync(stoppingToken).ConfigureAwait(false) ?? [];
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -136,6 +136,14 @@ internal sealed class CohortRetentionWorker : BackgroundService
         foreach (var tenant in tenants)
         {
             stoppingToken.ThrowIfCancellationRequested();
+            if (tenant is null)
+            {
+                _logger.LogError(
+                    "IRetentionTenantSource returned a null TenantContext; skipping entry."
+                );
+                continue;
+            }
+
             await RunSweepInScopeAsync(
                     RetentionSweepRequest.Tenanted(tenant),
                     $"tenant '{tenant.Id}'",
@@ -145,7 +153,7 @@ internal sealed class CohortRetentionWorker : BackgroundService
         }
 
         stoppingToken.ThrowIfCancellationRequested();
-        if (await HasRetainedTenantlessEntitiesAsync().ConfigureAwait(false))
+        if (await HasRetainedTenantlessEntitiesAsync(stoppingToken).ConfigureAwait(false))
         {
             await RunSweepInScopeAsync(
                     RetentionSweepRequest.Untenanted(),
@@ -178,44 +186,61 @@ internal sealed class CohortRetentionWorker : BackgroundService
         }
     }
 
-    private async ValueTask<bool> HasRetainedTenantlessEntitiesAsync()
+    private async ValueTask<bool> HasRetainedTenantlessEntitiesAsync(
+        CancellationToken stoppingToken
+    )
     {
         if (_hasRetainedTenantlessEntities is { } cached)
         {
             return cached;
         }
 
-        await using var scope = _scopeFactory.CreateAsyncScope();
-        var accessor = scope.ServiceProvider.GetService<ICohortDbContextAccessor>();
-        var dbContext = accessor?.TryGetDbContext();
-        if (dbContext is null)
+        try
         {
-            _hasRetainedTenantlessEntities = false;
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var accessor = scope.ServiceProvider.GetService<ICohortDbContextAccessor>();
+            var dbContext = accessor?.TryGetDbContext();
+            if (dbContext is null)
+            {
+                _hasRetainedTenantlessEntities = false;
+                return false;
+            }
+
+            var hasTenantless = false;
+            foreach (var entityType in dbContext.Model.GetEntityTypes())
+            {
+                if (entityType.IsOwned())
+                {
+                    continue;
+                }
+
+                var clrType = entityType.ClrType;
+                if (
+                    clrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
+                    && clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
+                        is not null
+                )
+                {
+                    hasTenantless = true;
+                    break;
+                }
+            }
+
+            _hasRetainedTenantlessEntities = hasTenantless;
+            return hasTenantless;
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to inspect host DbContext model for retained [RetentionTenantless] entities."
+            );
             return false;
         }
-
-        var hasTenantless = false;
-        foreach (var entityType in dbContext.Model.GetEntityTypes())
-        {
-            if (entityType.IsOwned())
-            {
-                continue;
-            }
-
-            var clrType = entityType.ClrType;
-            if (
-                clrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
-                && clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
-                    is not null
-            )
-            {
-                hasTenantless = true;
-                break;
-            }
-        }
-
-        _hasRetainedTenantlessEntities = hasTenantless;
-        return hasTenantless;
     }
 
     private static CronExpression ParseCron(string schedule)

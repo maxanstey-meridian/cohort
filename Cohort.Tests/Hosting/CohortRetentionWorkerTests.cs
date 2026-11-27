@@ -1,6 +1,7 @@
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
+using Cohort.Tests.Support;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -324,6 +325,136 @@ public sealed class CohortRetentionWorkerTests
                 .Which.Tenant.Id.Should()
                 .Be(_tenantOneId);
             tick2Tenant.Release.TrySetResult(EmptyResult(startUtc));
+        });
+    }
+
+    [Fact]
+    public async Task MultiTenant_isolates_dbcontext_resolution_failure_during_tenantless_detection_and_retries_next_tick()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+        var tenantSource = new FakeTenantSource([new TenantContext(_tenantOneId)]);
+        var dbContextAttempts = 0;
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddScoped<WithTenantlessContext>(_ =>
+        {
+            if (Interlocked.Increment(ref dbContextAttempts) == 1)
+            {
+                throw new InvalidOperationException("dbcontext unavailable");
+            }
+
+            var options = new DbContextOptionsBuilder<WithTenantlessContext>()
+                .UseNpgsql("Host=localhost;Database=cohort_unused")
+                .Options;
+            return new WithTenantlessContext(options);
+        });
+        services.AddCohort<WithTenantlessContext>(options =>
+            options.MultiTenant("TenantId").Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddSingleton<IRetentionTenantSource>(tenantSource);
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+        services.AddCohortWorker();
+
+        await using var provider = services.BuildServiceProvider();
+        await WithStartedWorkerAsync(provider, clock, recorder, async () =>
+        {
+            // Tick 1: tenant sweep succeeds, DbContext lookup throws during tenantless detection,
+            // error is logged, untenanted sweep is skipped, and the worker parks on the next timer.
+            clock.Advance(TimeSpan.FromMinutes(6));
+            var tick1Tenant = await recorder.WaitForCallAsync(0, _timeout);
+            var timersBeforeRelease = clock.TimerRegistrations;
+            tick1Tenant.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            recorder.CallsCount.Should().Be(1);
+            logger
+                .Entries.Should()
+                .ContainSingle(e =>
+                    e.Level == LogLevel.Error && e.Exception!.Message == "dbcontext unavailable"
+                );
+
+            // Tick 2: DbContext lookup is retried (failure was not cached), succeeds, and runs
+            // both the tenant sweep and the untenanted sweep.
+            clock.Advance(TimeSpan.FromHours(24));
+            var tick2Tenant = await recorder.WaitForCallAsync(1, _timeout);
+            tick2Tenant
+                .Request.Should()
+                .BeOfType<RetentionSweepRequest.TenantedRequest>()
+                .Which.Tenant.Id.Should()
+                .Be(_tenantOneId);
+            tick2Tenant.Release.TrySetResult(EmptyResult(startUtc));
+
+            var tick2Tenantless = await recorder.WaitForCallAsync(2, _timeout);
+            tick2Tenantless.Request.Should().BeOfType<RetentionSweepRequest.UntenantedRequest>();
+            tick2Tenantless.Release.TrySetResult(EmptyResult(startUtc));
+            dbContextAttempts.Should().Be(2);
+        });
+    }
+
+    [Fact]
+    public async Task MultiTenant_handles_null_tenant_list_and_null_tenant_entries_without_crashing()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+        var tenantSource = new SequenceTenantSource([
+            null!,
+            [null!, new TenantContext(_tenantOneId)],
+        ]);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddDbContext<WithTenantlessContext>(options =>
+            options.UseNpgsql("Host=localhost;Database=cohort_unused")
+        );
+        services.AddCohort<WithTenantlessContext>(options =>
+            options.MultiTenant("TenantId").Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddSingleton<IRetentionTenantSource>(tenantSource);
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+        services.AddCohortWorker();
+
+        await using var provider = services.BuildServiceProvider();
+        await WithStartedWorkerAsync(provider, clock, recorder, async () =>
+        {
+            // Tick 1: null tenant list coalesces to empty; tenantless sweep still runs.
+            clock.Advance(TimeSpan.FromMinutes(6));
+            var tick1Tenantless = await recorder.WaitForCallAsync(0, _timeout);
+            tick1Tenantless.Request.Should().BeOfType<RetentionSweepRequest.UntenantedRequest>();
+            var timersBeforeRelease = clock.TimerRegistrations;
+            tick1Tenantless.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            // Tick 2: null entry is logged and skipped; valid tenant and tenantless sweep run.
+            clock.Advance(TimeSpan.FromHours(24));
+            var tick2Tenant = await recorder.WaitForCallAsync(1, _timeout);
+            tick2Tenant
+                .Request.Should()
+                .BeOfType<RetentionSweepRequest.TenantedRequest>()
+                .Which.Tenant.Id.Should()
+                .Be(_tenantOneId);
+            tick2Tenant.Release.TrySetResult(EmptyResult(startUtc));
+
+            var tick2Tenantless = await recorder.WaitForCallAsync(2, _timeout);
+            tick2Tenantless.Request.Should().BeOfType<RetentionSweepRequest.UntenantedRequest>();
+            tick2Tenantless.Release.TrySetResult(EmptyResult(startUtc));
+
+            logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error);
         });
     }
 
@@ -894,89 +1025,17 @@ public sealed class CohortRetentionWorkerTests
         }
     }
 
-    private sealed class ObservableFakeTimeProvider(DateTimeOffset start) : FakeTimeProvider(start)
+    private sealed class SequenceTenantSource(IReadOnlyList<IReadOnlyList<TenantContext>> responses)
+        : IRetentionTenantSource
     {
-        private readonly object _gate = new();
-        private int _registrations;
-        private TaskCompletionSource? _signal;
+        private int _index;
 
-        public int TimerRegistrations
-        {
-            get
-            {
-                lock (_gate)
-                {
-                    return _registrations;
-                }
-            }
-        }
-
-        public async Task WaitForTimerRegistrationAsync(int expectedCount, TimeSpan timeout)
-        {
-            while (true)
-            {
-                TaskCompletionSource signal;
-                lock (_gate)
-                {
-                    if (_registrations >= expectedCount)
-                    {
-                        return;
-                    }
-
-                    signal = _signal ??= new TaskCompletionSource(
-                        TaskCreationOptions.RunContinuationsAsynchronously
-                    );
-                }
-
-                await signal.Task.WaitAsync(timeout);
-            }
-        }
-
-        public override ITimer CreateTimer(
-            TimerCallback callback,
-            object? state,
-            TimeSpan dueTime,
-            TimeSpan period
+        public Task<IReadOnlyList<TenantContext>> GetTenantsAsync(
+            CancellationToken cancellationToken = default
         )
         {
-            var inner = base.CreateTimer(callback, state, dueTime, period);
-            if (dueTime != Timeout.InfiniteTimeSpan)
-            {
-                RecordRegistration();
-            }
-
-            return new ObservingTimer(this, inner);
-        }
-
-        private void RecordRegistration()
-        {
-            TaskCompletionSource? signal;
-            lock (_gate)
-            {
-                _registrations++;
-                signal = _signal;
-                _signal = null;
-            }
-
-            signal?.TrySetResult();
-        }
-
-        private sealed class ObservingTimer(ObservableFakeTimeProvider owner, ITimer inner) : ITimer
-        {
-            public bool Change(TimeSpan dueTime, TimeSpan period)
-            {
-                var changed = inner.Change(dueTime, period);
-                if (changed && dueTime != Timeout.InfiniteTimeSpan)
-                {
-                    owner.RecordRegistration();
-                }
-
-                return changed;
-            }
-
-            public void Dispose() => inner.Dispose();
-
-            public ValueTask DisposeAsync() => inner.DisposeAsync();
+            var current = _index < responses.Count ? responses[_index++] : [];
+            return Task.FromResult(current);
         }
     }
 

@@ -95,3 +95,21 @@ invariants:
     related:
       - REG-001
       - HOLD-001
+  - id: RET-005
+    title: HostDeleteGuard locks target and cascade-reachable rows before checking active holds and positive LegalMin and runs deleteAction safely in-transaction
+    rule: HostDeleteGuardService validates tenancy compatibility and resolves retention rules inside IRetentionExecutionScope.RunAsync with verbatim TenantContext forwarding (preserving Jurisdiction and Tags, passing null for tenantless entities) while computing positive LegalMin cutoffs via CalendarCutoff.Compute and CalendarCutoff.ComputeDate; HostDeleteCascadePlanner.Plan walks all direct and transitive ON DELETE CASCADE paths without stopping at retained intermediates; inside PostgresUnitOfWork, PostgresHostDeleteGuardStore.ExecuteAsync locks target rows (across all five mapping shapes in deterministic order) and cascade-reachable rows with FOR UPDATE before a fresh READ COMMITTED snapshot checks active holds via HoldSqlContract.ActiveHoldExistsPredicate and positive LegalMin, suppresses deleteAction and rolls back to return HostDeleteOutcome.Protected when any target or cascade-reachable retained descendant is protected, enlists owned transactions onto DbContext for deleteAction while preserving caller-owned transactions via savepoints, and catches SQLSTATE CH001 (direct or inner) to roll back cleanly and return HostDeleteOutcome.Protected.
+    why: Locking target and cascade-reachable rows before evaluating active holds and LegalMin in a fresh READ COMMITTED snapshot prevents concurrent PlaceHold or anchor updates from slipping past the guard, walking through retained intermediates catches protected grandchildren, forwarding TenantContext verbatim preserves jurisdiction- and tag-dependent LegalMin rules, DbContext enlistment and savepoints keep host deletes atomic without breaking caller transactions, and rolling back SQLSTATE CH001 turns concurrent trigger rejections into a clean Protected outcome.
+    owner:
+      - HostDeleteGuardService.ExecuteAsync
+      - HostDeleteCascadePlanner.Plan
+      - PostgresHostDeleteGuardStore.ExecuteAsync
+      - CalendarCutoff.Compute
+      - CalendarCutoff.ComputeDate
+      - HoldSqlContract.ActiveHoldExistsPredicate
+    proof:
+      - HostDeleteCascadePlannerTests
+      - HostDeleteGuardTests
+      - HostDeleteOracleTests
+    related:
+      - REG-004
+      - HOLD-001

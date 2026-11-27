@@ -17,7 +17,8 @@ internal static class RetentionModule
         services.AddScoped<ISoftDeleteBatchStore, PostgresSoftDeleteBatchStore>();
         services.AddScoped<IAnonymiseBatchStore, PostgresAnonymiseBatchStore>();
         services.AddScoped<IRetentionSweep, RetentionSweepService>();
-        services.AddScoped<IHostDeleteGuard, StubHostDeleteGuard>();
+        services.AddScoped<IHostDeleteGuardStore, PostgresHostDeleteGuardStore>();
+        services.AddScoped<IHostDeleteGuard, HostDeleteGuardService>();
         return services;
     }
 

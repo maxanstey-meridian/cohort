@@ -1,5 +1,5 @@
 {
-  "lockedAt": "2026-11-26T23:56:51.075Z",
+  "lockedAt": "2026-11-27T13:39:29.158Z",
   "kind": "cli",
   "rows": {
     "api_attr_erasure_subject": "1af29408680e5f8c89310942b35ec4a0f1754167b991706ff784d48cab8303ea",
@@ -27,10 +27,10 @@
     "api_port_retention_holds_place_async": "86d991e7dc04a1e85fd48fba48142000136d9ac2e5982c435e5e9d200626e022",
     "api_port_retention_holds_remove_async": "ea02791632cb6ff265c32183fed1018145aded26e874fc88968b4dcc805ef41d",
     "ruling_holds_in_scope": "0f6b3121b506a307f339355d2db91d078f00fef22ecb00711649e484fba5880a",
-    "api_enum_host_delete_outcome_executed": "d39b511cef86990f1354a476ce2adcfbc1f3219cf03cedbd58610b929ebe7ab3",
-    "api_enum_host_delete_outcome_protected": "aa7110d550182cf4726fb4069d6357334d2852cb6f5d1ddf1b0fc8b738eb366c",
-    "api_port_host_delete_guard_execute_async": "5d9a4bfd4aa5d05f84a67e9f9e2018df69463f654039f89ce86af1d071792091",
-    "ruling_host_deletes": "5ac6db11dc5b126763120a5d8ae48f65b6d10d0410544df23e7ed7857bee50f3",
+    "api_enum_host_delete_outcome_executed": "9d0f84ca4a425392f4cdd66c2cef0ba04e0285a106ddc25c4c10d0cedb6005ad",
+    "api_enum_host_delete_outcome_protected": "b806dedc81fd5567dc04fa93676996a59faec0bc1341b19b00924cd4a61a901b",
+    "api_port_host_delete_guard_execute_async": "77260ec9bd76557ef6b3ab2ed7060f45e4a45d783d2b33101766e91aec1efdae",
+    "ruling_host_deletes": "2dfc8bb57a13b6546485c9c3bb3c3e8a58b633ead8edcc6825e7aab8242a7f04",
     "api_attr_exempt_from_retention": "d5375643a60da5da207582bb09d807070b7d25ecd5c7661c691e574b9959a88a",
     "api_attr_retain": "7ef3ef0d037f2c7a0c8b430c0093f0607b1853dc7868753847576549d59da2f1",
     "api_attr_retention_entity_id": "8a0c5b571b51b17e9fa7e1b0ceeb7e088ec02d39ddd656a0fe088b8091cb49c4",

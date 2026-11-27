@@ -1,0 +1,1248 @@
+using System.Diagnostics.CodeAnalysis;
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
+using Cohort.Modules.Retention.Application.Ports;
+using Cohort.Modules.Retention.Domain;
+using FluentAssertions;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Retention;
+
+public sealed class HostDeleteCascadePlannerTests
+{
+    private static readonly Guid _idA = Guid.Parse("51000000-0000-0000-0000-000000000001");
+    private static readonly Guid _idB = Guid.Parse("51000000-0000-0000-0000-000000000002");
+    private static readonly Guid _idC = Guid.Parse("51000000-0000-0000-0000-000000000003");
+    private static readonly Guid _idD = Guid.Parse("51000000-0000-0000-0000-000000000004");
+
+    private static readonly Guid _tenant1 = Guid.Parse("61000000-0000-0000-0000-000000000001");
+    private static readonly Guid _tenant2 = Guid.Parse("61000000-0000-0000-0000-000000000002");
+
+    private static readonly DateTimeOffset _fixedNow = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+
+    // --- HostDeleteCascadePlanner tests ---
+
+    [Fact]
+    public void Planner_discovers_direct_cascade_retained_child()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var child = PlainEntity(_idB, "child", "public", "children");
+        var registry = new FakeRetentionRegistry(parent, child);
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_parent",
+                "public",
+                "children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
+
+        var path = plans[_idA].Should().ContainSingle().Subject;
+        path.TargetSchema.Should().Be("public");
+        path.TargetTable.Should().Be("parents");
+        path.DescendantEntity.EntityId.Should().Be(_idB);
+        path.Hops.Should().ContainSingle();
+        path.Hops[0].ChildTable.Should().Be("children");
+        path.Hops[0].ParentTable.Should().Be("parents");
+        path.Hops[0].IsSelfReference.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Planner_discovers_transitive_cascade_through_unmarked_middle()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var leaf = PlainEntity(_idB, "leaf", "public", "retained_leaves");
+        var registry = new FakeRetentionRegistry(parent, leaf);
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_mid_parent",
+                "public",
+                "unmarked_mid",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_leaf_mid",
+                "public",
+                "retained_leaves",
+                ["mid_id"],
+                "public",
+                "unmarked_mid",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
+
+        var path = plans[_idA].Should().ContainSingle().Subject;
+        path.DescendantEntity.EntityId.Should().Be(_idB);
+        path.Hops.Select(h => h.ChildTable).Should().Equal("unmarked_mid", "retained_leaves");
+    }
+
+    [Fact]
+    public void Planner_continues_past_retained_middle_to_discover_retained_grandchild()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var middle = PlainEntity(_idB, "middle", "public", "retained_middle");
+        var grandchild = PlainEntity(_idC, "grandchild", "public", "retained_grandchildren");
+        var registry = new FakeRetentionRegistry(parent, middle, grandchild);
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_mid_parent",
+                "public",
+                "retained_middle",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_gc_mid",
+                "public",
+                "retained_grandchildren",
+                ["mid_id"],
+                "public",
+                "retained_middle",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
+
+        plans[_idA].Should().HaveCount(2);
+        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
+        plans[_idA][0].Hops.Select(h => h.ChildTable).Should().Equal("retained_middle");
+        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idC);
+        plans[_idA]
+            [1]
+            .Hops.Select(h => h.ChildTable)
+            .Should()
+            .Equal("retained_middle", "retained_grandchildren");
+    }
+
+    [Fact]
+    public void Planner_ignores_non_cascade_delete_actions()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var restrictChild = PlainEntity(_idB, "restrict", "public", "restrict_children");
+        var noActionChild = PlainEntity(_idC, "noaction", "public", "noaction_children");
+        var setNullChild = PlainEntity(_idD, "setnull", "public", "setnull_children");
+        var registry = new FakeRetentionRegistry(
+            parent,
+            restrictChild,
+            noActionChild,
+            setNullChild
+        );
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_restrict",
+                "public",
+                "restrict_children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                2,
+                "fk_noaction",
+                "public",
+                "noaction_children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.NoAction
+            ),
+            Edge(
+                3,
+                "fk_setnull",
+                "public",
+                "setnull_children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.SetNull
+            ),
+            Edge(
+                4,
+                "fk_setdefault",
+                "public",
+                "setnull_children",
+                ["other_parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.SetDefault
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
+
+        plans[_idA].Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Planner_emits_all_retained_tph_owners_and_continues_to_descendants()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var tphSub1 = TphEntity(_idB, "tph1", "public", "tph_items", "Sub1");
+        var tphSub2 = TphEntity(_idC, "tph2", "public", "tph_items", "Sub2");
+        var grandchild = PlainEntity(_idD, "gc", "public", "retained_gc");
+        var registry = new FakeRetentionRegistry(parent, tphSub1, tphSub2, grandchild);
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tph_parent",
+                "public",
+                "tph_items",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_gc_tph",
+                "public",
+                "retained_gc",
+                ["tph_id"],
+                "public",
+                "tph_items",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
+
+        plans[_idA].Should().HaveCount(3);
+        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
+        plans[_idA][0].Hops.Select(h => h.ChildTable).Should().Equal("tph_items");
+        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idC);
+        plans[_idA][1].Hops.Select(h => h.ChildTable).Should().Equal("tph_items");
+        plans[_idA][2].DescendantEntity.EntityId.Should().Be(_idD);
+        plans[_idA][2].Hops.Select(h => h.ChildTable).Should().Equal("tph_items", "retained_gc");
+    }
+
+    [Fact]
+    public void Planner_excludes_self_owned_tpt_link_but_follows_separately_retained_tpt_subtype()
+    {
+        var baseTarget = Table("public", "tpt_base");
+        var ownedDerivedTarget = Table("public", "tpt_owned_derived");
+        var separateSubTarget = Table("public", "tpt_separate_sub");
+
+        var ownedLink = new TptInheritanceLink(
+            "public",
+            "tpt_owned_derived",
+            ["id"],
+            "public",
+            "tpt_base",
+            ["id"]
+        );
+        var separateLink = new TptInheritanceLink(
+            "public",
+            "tpt_separate_sub",
+            ["id"],
+            "public",
+            "tpt_base",
+            ["id"]
+        );
+
+        var tptBase = new RetainedEntityMetadata(
+            typeof(EntityA),
+            _idA,
+            "tpt-base",
+            "tpt_base",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            PhysicalTables: [baseTarget, ownedDerivedTarget],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [],
+                OwnedDescendantTables: [ownedDerivedTarget],
+                ExcludedSubtypeTables: [separateSubTarget],
+                InheritanceLinks: [ownedLink, separateLink],
+                AnchorTableIndex: -1,
+                TenantTableIndex: null
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var tptSeparateSub = new RetainedEntityMetadata(
+            typeof(EntityB),
+            _idB,
+            "tpt-separate-sub",
+            "tpt_separate_sub",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            PhysicalTables: [separateSubTarget, baseTarget],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [baseTarget],
+                OwnedDescendantTables: [],
+                ExcludedSubtypeTables: [],
+                InheritanceLinks: [ownedLink, separateLink],
+                AnchorTableIndex: 0,
+                TenantTableIndex: null
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var derivedChild = PlainEntity(_idC, "derived-child", "public", "owned_derived_children");
+        var registry = new FakeRetentionRegistry(tptBase, tptSeparateSub, derivedChild);
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tpt_owned",
+                "public",
+                "tpt_owned_derived",
+                ["id"],
+                "public",
+                "tpt_base",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_tpt_separate",
+                "public",
+                "tpt_separate_sub",
+                ["id"],
+                "public",
+                "tpt_base",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_child_owned_derived",
+                "public",
+                "owned_derived_children",
+                ["derived_id"],
+                "public",
+                "tpt_owned_derived",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([tptBase, tptSeparateSub], registry, edges);
+
+        // Base target excludes self-owned tpt_owned_derived -> tpt_base, discovers tpt_separate_sub
+        // via tpt_base, and discovers owned_derived_children directly from tpt_owned_derived.
+        plans[_idA].Should().HaveCount(2);
+        plans[_idA]
+            .Should()
+            .ContainSingle(p =>
+                p.TargetTable == "tpt_base"
+                && p.DescendantEntity.EntityId == _idB
+                && p.Hops.Count == 1
+                && p.Hops[0].ChildTable == "tpt_separate_sub"
+            );
+        plans[_idA]
+            .Should()
+            .ContainSingle(p =>
+                p.TargetTable == "tpt_owned_derived"
+                && p.DescendantEntity.EntityId == _idC
+                && p.Hops.Count == 1
+                && p.Hops[0].ChildTable == "owned_derived_children"
+            );
+        plans[_idA].Should().NotContain(p => p.DescendantEntity.EntityId == _idA);
+
+        // Separately retained subtype excludes its own tpt_separate_sub -> tpt_base link so it does
+        // not emit itself as a cascade descendant.
+        plans[_idB].Should().NotContain(p => p.DescendantEntity.EntityId == _idB);
+    }
+
+    [Fact]
+    public void Planner_terminates_on_cyclic_cascades_and_discovers_both_diamond_paths()
+    {
+        var entityA = PlainEntity(_idA, "a", "public", "table_a");
+        var entityB = PlainEntity(_idB, "b", "public", "table_b");
+        var entityC = PlainEntity(_idC, "c", "public", "table_c");
+        var entityD = PlainEntity(_idD, "d", "public", "table_d");
+        var registry = new FakeRetentionRegistry(entityA, entityB, entityC, entityD);
+
+        var edges = new[]
+        {
+            // Cycle A <-> B
+            Edge(
+                1,
+                "fk_b_a",
+                "public",
+                "table_b",
+                ["a_id"],
+                "public",
+                "table_a",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_a_b",
+                "public",
+                "table_a",
+                ["b_id"],
+                "public",
+                "table_b",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            // Diamond A -> B -> D and A -> C -> D
+            Edge(
+                3,
+                "fk_c_a",
+                "public",
+                "table_c",
+                ["a_id"],
+                "public",
+                "table_a",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                4,
+                "fk_d_b",
+                "public",
+                "table_d",
+                ["b_id"],
+                "public",
+                "table_b",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                5,
+                "fk_d_c",
+                "public",
+                "table_d",
+                ["c_id"],
+                "public",
+                "table_c",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([entityA], registry, edges);
+
+        // Discovers B (1 hop), C (1 hop), A via B (2 hops), D via B (2 hops), D via C (2 hops),
+        // and C via B -> A (3 hops), D via B -> A -> C (4 hops) — all finite with no infinite loop.
+        plans[_idA]
+            .Should()
+            .Contain(p => p.DescendantEntity.EntityId == _idB && p.Hops.Count == 1);
+        plans[_idA]
+            .Should()
+            .Contain(p =>
+                p.DescendantEntity.EntityId == _idA
+                && p.Hops.Count == 2
+                && p.Hops[0].ChildTable == "table_b"
+                && p.Hops[1].ChildTable == "table_a"
+            );
+        plans[_idA]
+            .Should()
+            .Contain(p =>
+                p.DescendantEntity.EntityId == _idD
+                && p.Hops.Count == 2
+                && p.Hops[0].ChildTable == "table_b"
+                && p.Hops[1].ChildTable == "table_d"
+            );
+        plans[_idA]
+            .Should()
+            .Contain(p =>
+                p.DescendantEntity.EntityId == _idD
+                && p.Hops.Count == 2
+                && p.Hops[0].ChildTable == "table_c"
+                && p.Hops[1].ChildTable == "table_d"
+            );
+    }
+
+    [Fact]
+    public void Planner_supports_direct_and_intermediate_self_referencing_cascades_without_infinite_recursion()
+    {
+        var parent = PlainEntity(_idA, "parent", "public", "parents");
+        var node = PlainEntity(_idB, "node", "public", "nodes");
+        var registry = new FakeRetentionRegistry(parent, node);
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_node_parent",
+                "public",
+                "nodes",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_node_self",
+                "public",
+                "nodes",
+                ["parent_node_id"],
+                "public",
+                "nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([parent, node], registry, edges);
+
+        var directSelf = plans[_idB].Should().ContainSingle().Subject;
+        directSelf.DescendantEntity.EntityId.Should().Be(_idB);
+        directSelf.Hops.Should().ContainSingle();
+        directSelf.Hops[0].ChildTable.Should().Be("nodes");
+        directSelf.Hops[0].ParentTable.Should().Be("nodes");
+        directSelf.Hops[0].IsSelfReference.Should().BeTrue();
+
+        plans[_idA].Should().HaveCount(2);
+        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
+        plans[_idA][0].Hops.Should().ContainSingle();
+        plans[_idA][0].Hops[0].IsSelfReference.Should().BeFalse();
+
+        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idB);
+        plans[_idA][1].Hops.Should().HaveCount(2);
+        plans[_idA][1].Hops[0].IsSelfReference.Should().BeFalse();
+        plans[_idA][1].Hops[1].IsSelfReference.Should().BeTrue();
+    }
+
+    // --- HostDeleteGuardService unit tests ---
+
+    [Fact]
+    public async Task Service_rejects_null_rows_or_null_delete_action()
+    {
+        var entity = PlainEntity(_idA, "cat-a", "public", "items");
+        var harness = CreateService(SingleTenantOptions(), [entity]);
+
+        var actNullRows = () => harness.Service.ExecuteAsync(null!, _ => Task.CompletedTask);
+        await actNullRows.Should().ThrowAsync<ArgumentNullException>();
+
+        var actNullAction = () => harness.Service.ExecuteAsync([], null!);
+        await actNullAction.Should().ThrowAsync<ArgumentNullException>();
+    }
+
+    [Fact]
+    public async Task Service_empty_rows_validates_tenancy_invokes_delete_once_and_skips_store_and_rules()
+    {
+        var entity = PlainEntity(_idA, "cat-a", "public", "items");
+        var singleHarness = CreateServiceWithoutRuleProvider(SingleTenantOptions(), [entity]);
+
+        var deleteRuns = 0;
+        var outcome = await singleHarness.Service.ExecuteAsync([], _ =>
+        {
+            deleteRuns++;
+            return Task.CompletedTask;
+        });
+
+        outcome.Should().Be(HostDeleteOutcome.Executed);
+        deleteRuns.Should().Be(1);
+        singleHarness.Readiness.Calls.Should().Be(1);
+        singleHarness.Store.Calls.Should().BeEmpty();
+
+        var invalidSingle = () =>
+            singleHarness.Service.ExecuteAsync(
+                [],
+                _ => Task.CompletedTask,
+                new TenantContext(_tenant1)
+            );
+        await invalidSingle.Should().ThrowAsync<ArgumentException>();
+
+        var multiHarness = CreateServiceWithoutRuleProvider(MultiTenantOptions(), [entity]);
+        var invalidMulti = () =>
+            multiHarness.Service.ExecuteAsync(
+                [],
+                _ => Task.CompletedTask,
+                new TenantContext(Guid.Empty)
+            );
+        await invalidMulti.Should().ThrowAsync<ArgumentException>();
+
+        var multiRuns = 0;
+        var multiOutcome = await multiHarness.Service.ExecuteAsync(
+            [],
+            _ =>
+            {
+                multiRuns++;
+                return Task.CompletedTask;
+            },
+            new TenantContext(_tenant1)
+        );
+        multiOutcome.Should().Be(HostDeleteOutcome.Executed);
+        multiRuns.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Service_throws_when_rule_provider_is_missing_for_non_empty_rows()
+    {
+        var entity = PlainEntity(_idA, "cat-a", "public", "items");
+        var harness = CreateServiceWithoutRuleProvider(SingleTenantOptions(), [entity]);
+
+        var act = () =>
+            harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 1)], _ =>
+                Task.CompletedTask
+            );
+
+        await act.Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*IRetentionRuleProvider*");
+    }
+
+    [Fact]
+    public async Task Service_validates_row_null_unknown_entity_and_key_count()
+    {
+        var entity = PlainEntity(_idA, "cat-a", "public", "items");
+        var harness = CreateService(SingleTenantOptions(), [entity]);
+
+        var actNullRow = () => harness.Service.ExecuteAsync([null!], _ => Task.CompletedTask);
+        await actNullRow.Should().ThrowAsync<ArgumentException>();
+
+        var actUnknown = () =>
+            harness.Service.ExecuteAsync([RetainedRow.ForKey(_idB, null, 1)], _ =>
+                Task.CompletedTask
+            );
+        await actUnknown.Should().ThrowAsync<ArgumentException>();
+
+        var actWrongKeyCount = () =>
+            harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 1, 2)], _ =>
+                Task.CompletedTask
+            );
+        await actWrongKeyCount.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task Service_validates_single_tenant_and_multi_tenant_compatibility()
+    {
+        var singleEntity = PlainEntity(_idA, "cat-a", "public", "items");
+        var singleHarness = CreateService(SingleTenantOptions(), [singleEntity]);
+
+        var actSingleWithTenantArg = () =>
+            singleHarness.Service.ExecuteAsync(
+                [RetainedRow.ForKey(_idA, null, 1)],
+                _ => Task.CompletedTask,
+                new TenantContext(_tenant1)
+            );
+        await actSingleWithTenantArg.Should().ThrowAsync<ArgumentException>();
+
+        var actSingleWithRowTenant = () =>
+            singleHarness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, _tenant1, 1)], _ =>
+                Task.CompletedTask
+            );
+        await actSingleWithRowTenant.Should().ThrowAsync<ArgumentException>();
+
+        var tenanted = MultiTenantEntity(_idA, "cat-tenanted", "public", "tenanted_items");
+        var tenantless = PlainEntity(_idB, "cat-tenantless", "public", "tenantless_items");
+        var multiHarness = CreateService(MultiTenantOptions(), [tenanted, tenantless]);
+
+        var actEmptyTenantArg = () =>
+            multiHarness.Service.ExecuteAsync(
+                [RetainedRow.ForKey(_idA, _tenant1, 1)],
+                _ => Task.CompletedTask,
+                new TenantContext(Guid.Empty)
+            );
+        await actEmptyTenantArg.Should().ThrowAsync<ArgumentException>();
+
+        var actTenantlessWithTenantId = () =>
+            multiHarness.Service.ExecuteAsync([RetainedRow.ForKey(_idB, _tenant1, 1)], _ =>
+                Task.CompletedTask
+            );
+        await actTenantlessWithTenantId.Should().ThrowAsync<ArgumentException>();
+
+        var actTenantedWithNullTenantId = () =>
+            multiHarness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 1)], _ =>
+                Task.CompletedTask
+            );
+        await actTenantedWithNullTenantId.Should().ThrowAsync<ArgumentException>();
+
+        var actTenantedWithEmptyTenantId = () =>
+            multiHarness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, Guid.Empty, 1)], _ =>
+                Task.CompletedTask
+            );
+        await actTenantedWithEmptyTenantId.Should().ThrowAsync<ArgumentException>();
+
+        var actMismatchedTenantArg = () =>
+            multiHarness.Service.ExecuteAsync(
+                [RetainedRow.ForKey(_idA, _tenant1, 1)],
+                _ => Task.CompletedTask,
+                new TenantContext(_tenant2)
+            );
+        await actMismatchedTenantArg.Should().ThrowAsync<ArgumentException>();
+
+        var actMixedRowTenants = () =>
+            multiHarness.Service.ExecuteAsync(
+                [RetainedRow.ForKey(_idA, _tenant1, 1), RetainedRow.ForKey(_idA, _tenant2, 2)],
+                _ => Task.CompletedTask
+            );
+        await actMixedRowTenants.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task Service_forwards_tenant_context_verbatim_and_passes_null_for_tenantless_descendant()
+    {
+        var parent = MultiTenantEntity(_idA, "parent-cat", "public", "parents");
+        var tenantlessChild = PlainEntity(_idB, "tenantless-child-cat", "public", "children");
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_parent",
+                "public",
+                "children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Category == "parent-cat"
+                ? new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+                : new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(7)
+                )
+        );
+
+        var harness = CreateService(
+            MultiTenantOptions(timeZone: "Europe/London"),
+            [parent, tenantlessChild],
+            edges: edges,
+            ruleProvider: ruleProvider,
+            storeOutcome: HostDeleteOutcome.Protected
+        );
+
+        var suppliedTenant = new TenantContext(
+            _tenant1,
+            "UK",
+            new Dictionary<string, string> { ["tier"] = "regulated" }
+        );
+
+        var outcome = await harness.Service.ExecuteAsync(
+            [RetainedRow.ForKey(_idA, _tenant1, 42)],
+            _ => Task.CompletedTask,
+            suppliedTenant
+        );
+
+        outcome.Should().Be(HostDeleteOutcome.Protected);
+        harness
+            .Scope.Contexts.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.Tenant(_tenant1));
+
+        ruleProvider
+            .ReceivedContexts.Should()
+            .ContainSingle(c =>
+                c.Category == "parent-cat"
+                && ReferenceEquals(c.Tenant, suppliedTenant)
+                && c.Now == _fixedNow
+            );
+        ruleProvider
+            .ReceivedContexts.Should()
+            .ContainSingle(c =>
+                c.Category == "tenantless-child-cat" && c.Tenant == null && c.Now == _fixedNow
+            );
+
+        var londonTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+        var call = harness.Store.Calls.Should().ContainSingle().Subject;
+        call.AsOfUtc.Should().Be(_fixedNow.ToUniversalTime());
+
+        var target = call.Targets.Should().ContainSingle().Subject;
+        target
+            .LegalMinCutoff.Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(_fixedNow, RetentionPeriod.FromDays(30), londonTz),
+                    CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(30), londonTz)
+                )
+            );
+        var cascadeTarget = target.CascadeTargets.Should().ContainSingle().Subject;
+        cascadeTarget.DescendantEntity.EntityId.Should().Be(_idB);
+        cascadeTarget
+            .LegalMinCutoff.Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(_fixedNow, RetentionPeriod.FromDays(7), londonTz),
+                    CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(7), londonTz)
+                )
+            );
+    }
+
+    [Fact]
+    public async Task Service_treats_zero_or_null_legal_min_and_missing_rule_as_no_cutoff_and_deduplicates_resolution()
+    {
+        var entityZero = PlainEntity(_idA, "cat-zero", "public", "items_zero");
+        var entityNullMin = PlainEntity(_idB, "cat-null-min", "public", "items_null_min");
+        var entityNoRule = PlainEntity(_idC, "cat-no-rule", "public", "items_no_rule");
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "cat-zero" => new RetentionRule(
+                    RetentionPeriod.FromDays(10),
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.Zero
+                ),
+                "cat-null-min" => new RetentionRule(
+                    RetentionPeriod.FromDays(10),
+                    RetentionStrategy.Purge,
+                    LegalMin: null
+                ),
+                _ => null,
+            }
+        );
+
+        var harness = CreateService(
+            SingleTenantOptions(),
+            [entityZero, entityNullMin, entityNoRule],
+            ruleProvider: ruleProvider
+        );
+
+        var outcome = await harness.Service.ExecuteAsync(
+            [
+                RetainedRow.ForKey(_idA, null, 1),
+                RetainedRow.ForKey(_idA, null, 2),
+                RetainedRow.ForKey(_idB, null, 1),
+                RetainedRow.ForKey(_idC, null, 1),
+            ],
+            _ => Task.CompletedTask
+        );
+
+        outcome.Should().Be(HostDeleteOutcome.Executed);
+        harness
+            .Scope.Contexts.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+
+        // Each distinct entity is resolved exactly once even though _idA has 2 rows.
+        ruleProvider.ReceivedContexts.Should().HaveCount(3);
+
+        var call = harness.Store.Calls.Should().ContainSingle().Subject;
+        call.Targets.Should().HaveCount(4);
+        call.Targets.Should().OnlyContain(t => t.LegalMinCutoff == null);
+    }
+
+    [Fact]
+    public async Task Service_infers_tenant_context_from_row_when_tenant_arg_is_null_and_uses_system_scope_for_tenantless_only()
+    {
+        var tenanted = MultiTenantEntity(_idA, "cat-tenanted", "public", "tenanted_items");
+        var tenantless = PlainEntity(_idB, "cat-tenantless", "public", "tenantless_items");
+
+        var ruleProvider = new FakeRetentionRuleProvider(_ => new RetentionRule(
+            RetentionPeriod.Zero,
+            RetentionStrategy.Purge
+        ));
+        var harness = CreateService(
+            MultiTenantOptions(),
+            [tenanted, tenantless],
+            ruleProvider: ruleProvider
+        );
+
+        await harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, _tenant1, 1)], _ =>
+            Task.CompletedTask
+        );
+
+        harness.Scope.Contexts.Last().Should().Be(new RetentionExecutionContext.Tenant(_tenant1));
+        ruleProvider.ReceivedContexts.Last().Tenant.Should().Be(new TenantContext(_tenant1));
+
+        await harness.Service.ExecuteAsync([RetainedRow.ForKey(_idB, null, 1)], _ =>
+            Task.CompletedTask
+        );
+
+        harness
+            .Scope.Contexts.Last()
+            .Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+        ruleProvider.ReceivedContexts.Last().Tenant.Should().BeNull();
+    }
+
+    // --- Helpers & hand-written fakes ---
+
+    private sealed record ServiceHarness(
+        HostDeleteGuardService Service,
+        FakeCohortReadiness Readiness,
+        FakeExecutionScope Scope,
+        FakeHostDeleteGuardStore Store
+    );
+
+    private static ServiceHarness CreateService(
+        CohortOptions options,
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        IReadOnlyList<ForeignKeyEdge>? edges = null,
+        IRetentionRuleProvider? ruleProvider = null,
+        HostDeleteOutcome storeOutcome = HostDeleteOutcome.Executed
+    ) =>
+        CreateServiceCore(
+            options,
+            entities,
+            edges,
+            ruleProvider
+                ?? new FakeRetentionRuleProvider(_ => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge
+                )),
+            storeOutcome
+        );
+
+    private static ServiceHarness CreateServiceWithoutRuleProvider(
+        CohortOptions options,
+        IReadOnlyList<RetainedEntityMetadata> entities
+    ) =>
+        CreateServiceCore(
+            options,
+            entities,
+            edges: null,
+            ruleProvider: null,
+            HostDeleteOutcome.Executed
+        );
+
+    private static ServiceHarness CreateServiceCore(
+        CohortOptions options,
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        IReadOnlyList<ForeignKeyEdge>? edges,
+        IRetentionRuleProvider? ruleProvider,
+        HostDeleteOutcome storeOutcome
+    )
+    {
+        var registry = new FakeRetentionRegistry(entities);
+        var readiness = new FakeCohortReadiness(registry);
+        var fkReader = new FakeForeignKeyGraphReader(edges ?? []);
+        var store = new FakeHostDeleteGuardStore(storeOutcome);
+        var scope = new FakeExecutionScope();
+        var clock = new FakeTimeProvider(_fixedNow);
+
+        var service = new HostDeleteGuardService(
+            readiness,
+            fkReader,
+            store,
+            scope,
+            options,
+            clock,
+            ruleProvider
+        );
+
+        return new ServiceHarness(service, readiness, scope, store);
+    }
+
+    private static CohortOptions SingleTenantOptions(string timeZone = "UTC") =>
+        new(
+            TenancyMode.SingleTenant,
+            tenantPropertyName: null,
+            softDeleteWriter: null,
+            anonymisedAtPropertyName: null,
+            anonymiseUpdateHook: null,
+            batchSize: 100,
+            lockTimeout: TimeSpan.FromSeconds(5),
+            schedule: null,
+            timeZone: timeZone
+        );
+
+    private static CohortOptions MultiTenantOptions(string timeZone = "UTC") =>
+        new(
+            TenancyMode.MultiTenant,
+            tenantPropertyName: "TenantId",
+            softDeleteWriter: null,
+            anonymisedAtPropertyName: null,
+            anonymiseUpdateHook: null,
+            batchSize: 100,
+            lockTimeout: TimeSpan.FromSeconds(5),
+            schedule: null,
+            timeZone: timeZone
+        );
+
+    private static ColumnMetadata IntColumn(string name) =>
+        new(name, typeof(int), "integer", ValueConverter: null);
+
+    private static ColumnMetadata AnchorColumn() =>
+        new("anchor", typeof(DateTimeOffset), "timestamp with time zone", ValueConverter: null);
+
+    private static ColumnMetadata TenantColumn() =>
+        new("tenant_id", typeof(Guid), "uuid", ValueConverter: null);
+
+    private static PhysicalTableTarget Table(
+        string schema,
+        string tableName,
+        ColumnMetadata? tenantColumn = null
+    ) => new(schema, tableName, [IntColumn("id")], AnchorColumn(), tenantColumn);
+
+    private static RetainedEntityMetadata PlainEntity(
+        Guid entityId,
+        string category,
+        string schema,
+        string tableName
+    ) =>
+        new(
+            typeof(EntityA),
+            entityId,
+            category,
+            tableName,
+            schema,
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Plain,
+            PhysicalTables: [Table(schema, tableName)],
+            TphFilter: null,
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+    private static RetainedEntityMetadata MultiTenantEntity(
+        Guid entityId,
+        string category,
+        string schema,
+        string tableName
+    ) =>
+        new(
+            typeof(EntityA),
+            entityId,
+            category,
+            tableName,
+            schema,
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Plain,
+            PhysicalTables: [Table(schema, tableName, TenantColumn())],
+            TphFilter: null,
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+    private static RetainedEntityMetadata TphEntity(
+        Guid entityId,
+        string category,
+        string schema,
+        string tableName,
+        string discriminatorValue
+    ) =>
+        new(
+            typeof(EntityB),
+            entityId,
+            category,
+            tableName,
+            schema,
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table(schema, tableName)],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: [discriminatorValue]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+    private static ForeignKeyEdge Edge(
+        uint oid,
+        string name,
+        string childSchema,
+        string childTable,
+        IReadOnlyList<string> childCols,
+        string parentSchema,
+        string parentTable,
+        IReadOnlyList<string> parentCols,
+        ForeignKeyDeleteAction action
+    ) =>
+        new(
+            oid,
+            name,
+            childSchema,
+            childTable,
+            childSchema,
+            childTable,
+            childCols,
+            parentSchema,
+            parentTable,
+            parentSchema,
+            parentTable,
+            parentCols,
+            action,
+            IsDeferrable: false,
+            InitiallyDeferred: false,
+            SetNullColumns: null
+        );
+
+    private sealed class EntityA;
+
+    private sealed class EntityB;
+
+    private sealed class FakeRetentionRegistry(IReadOnlyList<RetainedEntityMetadata> entities)
+        : IRetentionRegistry
+    {
+        private readonly Dictionary<Guid, RetainedEntityMetadata> _byId = entities.ToDictionary(e =>
+            e.EntityId
+        );
+
+        public FakeRetentionRegistry(params RetainedEntityMetadata[] entities)
+            : this((IReadOnlyList<RetainedEntityMetadata>)entities) { }
+
+        public string CohortSchema => "public";
+
+        public IReadOnlyList<RetainedEntityMetadata> Entities => entities;
+
+        public bool TryGetByEntityId(
+            Guid entityId,
+            [NotNullWhen(true)] out RetainedEntityMetadata? metadata
+        ) => _byId.TryGetValue(entityId, out metadata);
+    }
+
+    private sealed class FakeCohortReadiness(IRetentionRegistry registry) : ICohortReadiness
+    {
+        public int Calls { get; private set; }
+
+        public Task<IRetentionRegistry> EnsureReadyAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            Calls++;
+            return Task.FromResult(registry);
+        }
+    }
+
+    private sealed class FakeForeignKeyGraphReader(IReadOnlyList<ForeignKeyEdge> edges)
+        : IForeignKeyGraphReader
+    {
+        public Task<ForeignKeyGraph> ReadAsync(
+            IRetentionRegistry registry,
+            CancellationToken cancellationToken = default
+        ) =>
+            Task.FromResult(
+                new ForeignKeyGraph(edges, [], new Dictionary<Guid, EntityForeignKeyPlan>())
+            );
+    }
+
+    private sealed class FakeExecutionScope : IRetentionExecutionScope
+    {
+        public List<RetentionExecutionContext> Contexts { get; } = [];
+
+        public async Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Contexts.Add(context);
+            await work().ConfigureAwait(false);
+        }
+    }
+
+    private sealed class FakeRetentionRuleProvider(
+        Func<RetentionResolutionContext, RetentionRule?> resolver
+    ) : IRetentionRuleProvider
+    {
+        public List<RetentionResolutionContext> ReceivedContexts { get; } = [];
+
+        public Task<RetentionRule?> ResolveAsync(
+            RetentionResolutionContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            ReceivedContexts.Add(context);
+            return Task.FromResult(resolver(context));
+        }
+    }
+
+    private sealed record StoreCall(
+        string CohortSchema,
+        DateTimeOffset AsOfUtc,
+        IReadOnlyList<HostDeleteTargetRow> Targets
+    );
+
+    private sealed class FakeHostDeleteGuardStore(HostDeleteOutcome outcome) : IHostDeleteGuardStore
+    {
+        public List<StoreCall> Calls { get; } = [];
+
+        public Task<HostDeleteOutcome> ExecuteAsync(
+            string cohortSchema,
+            DateTimeOffset asOfUtc,
+            IReadOnlyList<HostDeleteTargetRow> targets,
+            Func<CancellationToken, Task> deleteAction,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Calls.Add(new StoreCall(cohortSchema, asOfUtc, targets));
+            return Task.FromResult(outcome);
+        }
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+}

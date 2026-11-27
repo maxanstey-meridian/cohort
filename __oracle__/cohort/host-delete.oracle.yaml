@@ -3,41 +3,41 @@ slice: host-delete
 rows:
   - id: api_enum_host_delete_outcome_executed
     where: Cohort/Abstractions/HostDeleteOutcome.cs
-    status: shortfall
+    status: active
     when: "The harness resolves IHostDeleteGuard from AddCohort<TestDbContext>'s container and calls ExecuteAsync with rows for retained rows under neither an active hold nor a positive LegalMin, passing the delete action to run."
     expect: "exit 0; ExecuteAsync runs the delete action and returns HostDeleteOutcome.Executed, the closed outcome HostDeleteOutcome exposes for a delete that ran with none of the target rows held or inside a positive LegalMin per docs/public-api.md:38."
     source: written
     sourceRef: "docs/public-api.md:38"
-    shortfall: "Today's only registered IHostDeleteGuard is StubHostDeleteGuard, which throws NotImplementedException with message \"Not implemented: slice 'host-delete'\" for every ExecuteAsync call, so Executed is never returned."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_host_delete_outcome_protected
     where: Cohort/Abstractions/HostDeleteOutcome.cs
-    status: shortfall
+    status: active
     when: "The harness resolves IHostDeleteGuard from AddCohort<TestDbContext>'s container and calls ExecuteAsync with rows where at least one target row or a cascade-reachable retained child of one is under an active hold or inside a positive LegalMin, passing the delete action to run."
     expect: "exit 0; ExecuteAsync suppresses the delete action so it never runs and returns HostDeleteOutcome.Protected, the closed outcome HostDeleteOutcome exposes for a delete blocked by an active hold or positive LegalMin per docs/public-api.md:38."
     source: ruling
     sourceRef: docs/rulings.json#ruling-host-deletes
-    shortfall: "Today's only registered IHostDeleteGuard is StubHostDeleteGuard, which throws NotImplementedException with message \"Not implemented: slice 'host-delete'\" for every ExecuteAsync call, so Protected is never returned."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_host_delete_guard_execute_async
     where: Cohort/Abstractions/IHostDeleteGuard.cs
-    status: shortfall
+    status: active
     when: "AddCohort<TestDbContext> is configured and the harness resolves IHostDeleteGuard from the container and calls ExecuteAsync(rows, deleteAction, tenant, cancellationToken) with a set of RetainedRow targets, a delete action to run, and an optional TenantContext? tenant = null (omitted in single-tenant runs, or populated with Jurisdiction and Tags in multi-tenant runs)."
     expect: "exit 0; ExecuteAsync forwards the supplied TenantContext? (or null when omitted) into RetentionResolutionContext when calling IRetentionRuleProvider.ResolveAsync for LegalMin checks, checks each target row and any cascade-reachable retained child for an active hold or a positive LegalMin, runs the delete action once and returns HostDeleteOutcome.Executed when none is protected, and runs no delete action and returns HostDeleteOutcome.Protected when any is held or inside a positive LegalMin."
     source: ruling
     sourceRef: docs/rulings.json#ruling-host-deletes
-    shortfall: "Today's only registered IHostDeleteGuard is StubHostDeleteGuard, which throws NotImplementedException with message \"Not implemented: slice 'host-delete'\" for every ExecuteAsync call, so the delete action never runs under the guard, no TenantContext is forwarded, and no outcome is returned."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_host_deletes
     where: docs/rulings.json#ruling-host-deletes
-    status: shortfall
+    status: active
     when: "Host code deletes a retained row directly in SQL while an active hold sits on it or a cascade-reachable retained child, or deletes through IHostDeleteGuard.ExecuteAsync while an active hold or positive LegalMin protects the row or a cascade-reachable retained child."
     expect: "The delete is blocked: a direct SQL delete of the held row fails with SQLSTATE CH001 (HoldGuard.SqlState), and a delete through IHostDeleteGuard runs no delete action and returns HostDeleteOutcome.Protected when held or inside a positive LegalMin."
     source: ruling
     sourceRef: docs/rulings.json#ruling-host-deletes
-    shortfall: "Today nothing blocks host deletes: IHostDeleteGuard resolves to StubHostDeleteGuard, which throws NotImplementedException for every ExecuteAsync call, and CreateCohortHoldGuard and GuardHeldRows throw NotImplementedException so no hold-guard trigger can be installed to raise SQLSTATE CH001 on direct SQL deletes."
+    shortfall: null
     reason: null
     question: null

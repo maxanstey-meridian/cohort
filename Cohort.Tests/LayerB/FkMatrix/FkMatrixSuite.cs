@@ -270,7 +270,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                     }
                     else
                     {
-                        await ExecuteHostDeleteCellAsync(
+                        await ExecuteHostDeleteCellAsync<TParent, TChild>(
                             serviceProvider,
                             cell,
                             schemaName,
@@ -417,7 +417,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
         LayerBExecutionHelper.EnsureJudgeMatch(ledgerJudgement, $"{cell.CaseId} sweep ledger");
     }
 
-    private static async Task ExecuteHostDeleteCellAsync(
+    private static async Task ExecuteHostDeleteCellAsync<TParent, TChild>(
         IServiceProvider serviceProvider,
         FkMatrixCell cell,
         string schemaName,
@@ -425,6 +425,8 @@ public sealed class FkMatrixSuite : ILayerBSuite
         FkMatrixRunContext runContext,
         CancellationToken cancellationToken
     )
+        where TParent : class, IFkParentEntity
+        where TChild : class, IFkChildEntity
     {
         var parentIsRetained = FkMatrixExpectedOutcome.IsRetained(cell.ParentRole);
         int[] rowIds = parentIsRetained ? [1, 2] : [1];
@@ -512,25 +514,43 @@ public sealed class FkMatrixSuite : ILayerBSuite
                 async ct =>
                 {
                     deleteActionRuns++;
+                    var dbContext = serviceProvider.GetRequiredService<
+                        FkCellDbContext<TParent, TChild>
+                    >();
                     if (expected.ExpectParentBlocked)
                     {
+                        await TestSqlHelpers.ExecuteSqlAsync(
+                            dbContext,
+                            "SAVEPOINT fk_matrix_check;",
+                            ct
+                        );
                         try
                         {
                             await TestSqlHelpers.ExecuteSqlAsync(
-                                runContext.Database.TenantRoleConnectionString,
+                                dbContext,
                                 $"DELETE FROM {schemaName}.parents WHERE id = 2;",
+                                ct
+                            );
+                            await TestSqlHelpers.ExecuteSqlAsync(
+                                dbContext,
+                                "RELEASE SAVEPOINT fk_matrix_check;",
                                 ct
                             );
                         }
                         catch (PostgresException ex) when (ex.SqlState == "23503")
                         {
                             fkBlockedInGuardAction = true;
+                            await TestSqlHelpers.ExecuteSqlAsync(
+                                dbContext,
+                                "ROLLBACK TO SAVEPOINT fk_matrix_check; RELEASE SAVEPOINT fk_matrix_check;",
+                                ct
+                            );
                         }
                     }
                     else
                     {
                         await TestSqlHelpers.ExecuteSqlAsync(
-                            runContext.Database.TenantRoleConnectionString,
+                            dbContext,
                             $"DELETE FROM {schemaName}.parents WHERE id = 2;",
                             ct
                         );

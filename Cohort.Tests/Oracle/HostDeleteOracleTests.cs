@@ -15,9 +15,8 @@ using static Cohort.Tests.Support.TestSqlHelpers;
 namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/host-delete.oracle.yaml (Decision D1). Test method names
-// normalise (lowercase, alphanumeric only) to their row id (Decision D4). Every row in this slice
-// is a shortfall row, so every test carries [Trait("OracleStatus", "shortfall")] (Decision D3),
-// asserts the locked expect, and fails plainly against today's Phase 0 stubs.
+// normalise (lowercase, alphanumeric only) to their row id (Decision D4). All rows in this slice
+// are active and prove the locked IHostDeleteGuard and CH001 hold-guard expectations.
 [Collection(PostgresCollection.Name)]
 public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
 {
@@ -43,10 +42,9 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         "4a000000-0000-0000-0000-000000000005"
     );
 
-    // Shortfall row: the Executed outcome.
+    // Active row: the Executed outcome.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Host_Delete_Outcome_Executed()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -79,10 +77,9 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         );
     }
 
-    // Shortfall row: the Protected outcome.
+    // Active row: the Protected outcome.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Host_Delete_Outcome_Protected()
     {
         await using var scenario = await CreateRowsScenarioAsync(o => o.SingleTenant());
@@ -116,10 +113,9 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         );
     }
 
-    // Shortfall row: the port contract.
+    // Active row: the port contract.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Host_Delete_Guard_Execute_Async()
     {
         var singleTenantProvider = CascadeRuleProvider();
@@ -271,10 +267,9 @@ public sealed class HostDeleteOracleTests(PostgresContainerFixture fixture)
         );
     }
 
-    // Shortfall row: the host-deletes ruling.
+    // Active row: the host-deletes ruling.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Host_Deletes()
     {
         await using var scenario = await CreateCascadeScenarioAsync(o => o.SingleTenant());

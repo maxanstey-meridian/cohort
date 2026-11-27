@@ -1,3 +1,4 @@
+using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Modules.Registry.Contracts;
 
@@ -9,7 +10,9 @@ internal sealed record AnonymiseEntityWorkItem(
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
     string AnonymisedAtPropertyName,
-    IReadOnlyList<ColumnAssignment> HookAssignments
+    IReadOnlyList<ColumnAssignment> HookAssignments,
+    TimeZoneInfo? TimeZone = null,
+    IReadOnlyDictionary<Type, IAnonymiseValueFactory>? ResolvedFactories = null
 );
 
 internal interface IAnonymiseBatchStore

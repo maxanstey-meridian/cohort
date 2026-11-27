@@ -272,16 +272,9 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
                 && c.At == _sweepAt
             );
 
-        if (strategy == RetentionStrategy.SoftDelete)
-        {
-            observations.Step1SawMutatedEntity.Should().BeTrue();
-            observations.ExternalConnSawUncommittedMutation.Should().BeFalse();
-        }
-        else
-        {
-            observations.Step1SawMutatedEntity.Should().BeTrue();
-            observations.ExternalConnSawUncommittedMutation.Should().BeFalse();
-        }
+        observations.Step1SawPreMutationEntity.Should().BeTrue();
+        observations.Step1SawUpdatedDatabaseInTransaction.Should().BeTrue();
+        observations.ExternalConnSawUncommittedMutation.Should().BeFalse();
 
         observations.ExternalConnSawStep1OutboxMidSweep.Should().BeFalse();
 
@@ -570,6 +563,193 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
                 .DeletedAt.Should()
                 .BeNull();
         }
+
+        // D: Custom SoftDeleteWriter omitting MarkerPropertyName records EntityFailures without
+        //    touching rows and continues valid entities.
+        await using (
+            var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-sd",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                    ),
+                    ("misc-anon", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant().SoftDelete(new MarkerOmittingSoftDeleteWriter())
+            )
+        )
+        {
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(
+                    new MiscSoftDeleteRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Note = "untouched",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result
+                .EntityFailures.Should()
+                .ContainSingle(f =>
+                    f.Contains(nameof(MiscSoftDeleteRow)) && f.Contains("DeletedAt")
+                );
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            var sdRow = await host.Context.Set<MiscSoftDeleteRow>().AsNoTracking().SingleAsync();
+            sdRow.DeletedAt.Should().BeNull();
+            sdRow.Note.Should().Be("untouched");
+            (await host.Context.Set<MiscValidPurgeRow>().CountAsync()).Should().Be(0);
+        }
+
+        // E: Unresolvable [AnonymiseWith] factory records EntityFailures without failing the run
+        //    or aborting other entities.
+        await using (
+            var host = await CreateHostAsync<UnresolvableFactoryDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-unresolvable-factory",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                    ),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant().Anonymise("AnonymisedAt")
+            )
+        )
+        {
+            host.Context.Set<MiscUnresolvableFactoryRow>()
+                .Add(
+                    new MiscUnresolvableFactoryRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Secret = "keep-secret",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result
+                .EntityFailures.Should()
+                .ContainSingle(f =>
+                    f.Contains(nameof(MiscUnresolvableFactoryRow))
+                    && f.Contains(nameof(UnresolvableAnonymiseFactory))
+                );
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            var anonRow = await host
+                .Context.Set<MiscUnresolvableFactoryRow>()
+                .AsNoTracking()
+                .SingleAsync();
+            anonRow.Secret.Should().Be("keep-secret");
+            anonRow.AnonymisedAt.Should().BeNull();
+            (await host.Context.Set<MiscValidPurgeRow>().CountAsync()).Should().Be(0);
+
+            await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
+            await conn.OpenAsync();
+            await using var runCmd = new NpgsqlCommand(
+                "SELECT status FROM public.retention_runs WHERE run_id = @runId;",
+                conn
+            );
+            runCmd.Parameters.AddWithValue("runId", result.SweepId);
+            (await runCmd.ExecuteScalarAsync()).Should().Be("completed");
+        }
+    }
+
+    [Fact]
+    public async Task Non_utc_asOf_offset_is_preserved_across_writer_hook_factory_and_steps_while_db_stores_equivalent_instant()
+    {
+        var callerAsOf = new DateTimeOffset(2026, 6, 15, 14, 0, 0, TimeSpan.FromHours(2));
+        var observations = new OffsetObservationStore();
+
+        await using var host = await CreateHostAsync<OffsetPropagationDbContext>(
+            new StaticRuleProvider(
+                (
+                    "offset-sd",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                ),
+                (
+                    "offset-anon",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                ),
+                ("offset-purge", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+            ),
+            options =>
+                options
+                    .SingleTenant()
+                    .SoftDelete(new RecordingSoftDeleteWriter(observations))
+                    .Anonymise("AnonymisedAt", ctx =>
+                    {
+                        observations.HookNow = ctx.Now;
+                        return [new ColumnAssignment.Set("UpdatedBy", "cohort")];
+                    }),
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(observations);
+                services.AddSingleton<OffsetRecordingFactory>();
+                services.AddRetirementStep<OffsetSoftDeleteRow, OffsetSoftDeleteStep>();
+                services.AddRetirementStep<OffsetAnonymiseRow, OffsetAnonymiseStep>();
+                services.AddRetirementStep<OffsetPurgeRow, OffsetPurgeStep>();
+            }
+        );
+
+        host.Context.Set<OffsetSoftDeleteRow>()
+            .Add(new OffsetSoftDeleteRow { Id = 1, Anchor = _dueAnchor });
+        host.Context.Set<OffsetAnonymiseRow>()
+            .Add(
+                new OffsetAnonymiseRow
+                {
+                    Id = 1,
+                    Anchor = _dueAnchor,
+                    Email = "user@example.com",
+                }
+            );
+        host.Context.Set<OffsetPurgeRow>().Add(new OffsetPurgeRow { Id = 1, Anchor = _dueAnchor });
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(callerAsOf));
+        result.EntityFailures.Should().BeEmpty();
+        result.Counts.Should().HaveCount(3);
+        result.Counts.Should().OnlyContain(c => c.Affected == 1);
+
+        observations.WriterNow.Should().Be(callerAsOf);
+        observations.WriterNow!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        observations.HookNow.Should().Be(callerAsOf);
+        observations.HookNow!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        observations.FactoryNow.Should().Be(callerAsOf);
+        observations.FactoryNow!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        observations.SoftDeleteStepAt.Should().Be(callerAsOf);
+        observations.SoftDeleteStepAt!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        observations.AnonymiseStepAt.Should().Be(callerAsOf);
+        observations.AnonymiseStepAt!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        observations.PurgeStepAt.Should().Be(callerAsOf);
+        observations.PurgeStepAt!.Value.Offset.Should().Be(TimeSpan.FromHours(2));
+
+        var sdRow = await host.Context.Set<OffsetSoftDeleteRow>().AsNoTracking().SingleAsync();
+        sdRow.DeletedAt.Should().Be(callerAsOf.ToUniversalTime());
+
+        var anonRow = await host.Context.Set<OffsetAnonymiseRow>().AsNoTracking().SingleAsync();
+        anonRow.AnonymisedAt.Should().Be(callerAsOf.ToUniversalTime());
+        anonRow.Email.Should().Be("offset:+02:00");
+        anonRow.UpdatedBy.Should().Be("cohort");
     }
 
     [Fact]
@@ -870,7 +1050,8 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         public string ExternalConnectionString { get; set; } = string.Empty;
         public List<string> ExecutionOrder { get; } = [];
         public List<RetirementStepContext> Contexts { get; } = [];
-        public bool Step1SawMutatedEntity { get; set; }
+        public bool Step1SawPreMutationEntity { get; set; }
+        public bool Step1SawUpdatedDatabaseInTransaction { get; set; }
         public bool ExternalConnSawUncommittedMutation { get; set; }
         public bool ExternalConnSawStep1OutboxMidSweep { get; set; }
     }
@@ -888,10 +1069,19 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         {
             store.ExecutionOrder.Add($"first:{row.Id}");
             store.Contexts.Add(context);
-            store.Step1SawMutatedEntity =
+            store.Step1SawPreMutationEntity =
                 context.Strategy == RetentionStrategy.SoftDelete
-                    ? row.IsDeleted && row.DeletedAt is not null
-                    : row.Email == "[redacted]" && row.AnonymisedAt is not null;
+                    ? !row.IsDeleted && row.DeletedAt is null
+                    : row.Email == "before@example.com" && row.AnonymisedAt is null;
+
+            var dbRow = await dbContext
+                .Set<StepRollbackEntity>()
+                .AsNoTracking()
+                .SingleAsync(r => r.Id == row.Id, cancellationToken);
+            store.Step1SawUpdatedDatabaseInTransaction =
+                context.Strategy == RetentionStrategy.SoftDelete
+                    ? dbRow.IsDeleted && dbRow.DeletedAt is not null
+                    : dbRow.Email == "[redacted]" && dbRow.AnonymisedAt is not null;
 
             await using var conn = new NpgsqlConnection(store.ExternalConnectionString);
             await conn.OpenAsync(cancellationToken);
@@ -982,6 +1172,7 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         public int Id { get; set; }
         public DateTimeOffset Anchor { get; set; }
         public DateTimeOffset? DeletedAt { get; set; }
+        public string? Note { get; set; }
     }
 
     [Retain("misc-anon", "Anchor")]
@@ -1108,5 +1299,189 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
             RetirementStepContext context,
             CancellationToken cancellationToken = default
         ) => throw new InvalidOperationException("tpt-step-boom");
+    }
+
+    private sealed class MarkerOmittingSoftDeleteWriter : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "DeletedAt";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
+            [new ColumnAssignment.Set("Note", "should-not-write")];
+    }
+
+    private sealed class UnregisteredDependency;
+
+    private sealed class UnresolvableAnonymiseFactory(UnregisteredDependency dependency)
+        : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
+
+        public object? Create(AnonymiseValueContext context) => dependency.ToString();
+    }
+
+    [Retain("misc-unresolvable-factory", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000008")]
+    private sealed class MiscUnresolvableFactoryRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [AnonymiseWith(typeof(UnresolvableAnonymiseFactory))]
+        public string Secret { get; set; } = string.Empty;
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class UnresolvableFactoryDbContext(
+        DbContextOptions<UnresolvableFactoryDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<MiscUnresolvableFactoryRow>(e =>
+            {
+                e.ToTable("it_misc_unresolvable_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<MiscValidPurgeRow>(e =>
+            {
+                e.ToTable("it_misc_valid_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    private sealed class OffsetObservationStore
+    {
+        public DateTimeOffset? WriterNow { get; set; }
+        public DateTimeOffset? HookNow { get; set; }
+        public DateTimeOffset? FactoryNow { get; set; }
+        public DateTimeOffset? SoftDeleteStepAt { get; set; }
+        public DateTimeOffset? AnonymiseStepAt { get; set; }
+        public DateTimeOffset? PurgeStepAt { get; set; }
+    }
+
+    private sealed class RecordingSoftDeleteWriter(OffsetObservationStore store) : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "DeletedAt";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context)
+        {
+            store.WriterNow = context.Now;
+            return [new ColumnAssignment.Set("DeletedAt", context.Now)];
+        }
+    }
+
+    private sealed class OffsetRecordingFactory(OffsetObservationStore store)
+        : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
+
+        public object? Create(AnonymiseValueContext context)
+        {
+            store.FactoryNow = context.Now;
+            var sign = context.Now.Offset < TimeSpan.Zero ? "-" : "+";
+            var abs = context.Now.Offset.Duration();
+            return $"offset:{sign}{abs:hh\\:mm}";
+        }
+    }
+
+    [Retain("offset-sd", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000009")]
+    private sealed class OffsetSoftDeleteRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? DeletedAt { get; set; }
+    }
+
+    [Retain("offset-anon", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000a")]
+    private sealed class OffsetAnonymiseRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [AnonymiseWith(typeof(OffsetRecordingFactory))]
+        public string Email { get; set; } = string.Empty;
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+        public string? UpdatedBy { get; set; }
+    }
+
+    [Retain("offset-purge", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000b")]
+    private sealed class OffsetPurgeRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class OffsetPropagationDbContext(
+        DbContextOptions<OffsetPropagationDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<OffsetSoftDeleteRow>(e =>
+            {
+                e.ToTable("it_offset_sd_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<OffsetAnonymiseRow>(e =>
+            {
+                e.ToTable("it_offset_anon_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<OffsetPurgeRow>(e =>
+            {
+                e.ToTable("it_offset_purge_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    private sealed class OffsetSoftDeleteStep(OffsetObservationStore store)
+        : IRetentionStep<OffsetSoftDeleteRow>
+    {
+        public Task ExecuteAsync(
+            OffsetSoftDeleteRow row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.SoftDeleteStepAt = context.At;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class OffsetAnonymiseStep(OffsetObservationStore store)
+        : IRetentionStep<OffsetAnonymiseRow>
+    {
+        public Task ExecuteAsync(
+            OffsetAnonymiseRow row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.AnonymiseStepAt = context.At;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class OffsetPurgeStep(OffsetObservationStore store)
+        : IRetentionStep<OffsetPurgeRow>
+    {
+        public Task ExecuteAsync(
+            OffsetPurgeRow row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.PurgeStepAt = context.At;
+            return Task.CompletedTask;
+        }
     }
 }

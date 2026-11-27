@@ -17,7 +17,7 @@ internal interface IPurgeBatchStore
         string cohortSchema,
         Guid runId,
         Guid? tenantId,
-        DateTimeOffset asOfUtc,
+        DateTimeOffset asOf,
         PurgeEntityWorkItem item,
         CancellationToken cancellationToken = default
     );

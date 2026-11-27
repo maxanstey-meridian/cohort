@@ -31,11 +31,19 @@ internal sealed class TypedRetentionStepExecutor<TEntity, TStep>(TStep step)
     }
 }
 
+internal sealed record LoadedRetentionEntity(string RecordKey, object Entity);
+
 internal sealed class RetentionStepBatchExecutor
 {
-    private static readonly MethodInfo _loadEntitiesTypedMethod =
+    private static readonly MethodInfo _loadEntitiesKeyedTypedMethod =
         typeof(RetentionStepBatchExecutor).GetMethod(
-            nameof(LoadEntitiesTypedAsync),
+            nameof(LoadEntitiesKeyedTypedAsync),
+            BindingFlags.Static | BindingFlags.NonPublic
+        )!;
+
+    private static readonly MethodInfo _createKeyListBoxMethod =
+        typeof(RetentionStepBatchExecutor).GetMethod(
+            nameof(CreateKeyListBox),
             BindingFlags.Static | BindingFlags.NonPublic
         )!;
 
@@ -58,7 +66,12 @@ internal sealed class RetentionStepBatchExecutor
 
     private static readonly ConcurrentDictionary<
         Type,
-        Func<DbContext, IReadOnlyList<object[]>, CancellationToken, Task<IReadOnlyList<object>>>
+        Func<
+            DbContext,
+            IReadOnlyList<(string RecordKey, object[] PkValues)>,
+            CancellationToken,
+            Task<IReadOnlyList<LoadedRetentionEntity>>
+        >
     > _typedLoaderCache = new();
 
     private readonly Dictionary<Type, IReadOnlyList<IRetentionStepExecutor>> _executorsByEntityType;
@@ -110,15 +123,57 @@ internal sealed class RetentionStepBatchExecutor
             return [];
         }
 
+        var keyedRows = new (string RecordKey, object[] PkValues)[retiringPkRows.Count];
+        for (var i = 0; i < retiringPkRows.Count; i++)
+        {
+            keyedRows[i] = (string.Empty, retiringPkRows[i]);
+        }
+
+        var loaded = await LoadEntitiesKeyedAsync(
+                dbContext,
+                unitOfWork,
+                queryEntityType,
+                keyedRows,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        var result = new object[loaded.Count];
+        for (var i = 0; i < loaded.Count; i++)
+        {
+            result[i] = loaded[i].Entity;
+        }
+
+        return result;
+    }
+
+    public async Task<IReadOnlyList<LoadedRetentionEntity>> LoadEntitiesKeyedAsync(
+        DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
+        Type queryEntityType,
+        IReadOnlyList<(string RecordKey, object[] PkValues)> retiringRows,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(unitOfWork);
+        ArgumentNullException.ThrowIfNull(queryEntityType);
+        ArgumentNullException.ThrowIfNull(retiringRows);
+
+        if (retiringRows.Count == 0)
+        {
+            return [];
+        }
+
         var loader = _typedLoaderCache.GetOrAdd(queryEntityType, static type =>
         {
-            var closedMethod = _loadEntitiesTypedMethod.MakeGenericMethod(type);
+            var closedMethod = _loadEntitiesKeyedTypedMethod.MakeGenericMethod(type);
             return closedMethod.CreateDelegate<
                 Func<
                     DbContext,
-                    IReadOnlyList<object[]>,
+                    IReadOnlyList<(string RecordKey, object[] PkValues)>,
                     CancellationToken,
-                    Task<IReadOnlyList<object>>
+                    Task<IReadOnlyList<LoadedRetentionEntity>>
                 >
             >();
         });
@@ -134,7 +189,7 @@ internal sealed class RetentionStepBatchExecutor
 
         try
         {
-            return await loader(dbContext, retiringPkRows, cancellationToken).ConfigureAwait(false);
+            return await loader(dbContext, retiringRows, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -173,11 +228,26 @@ internal sealed class RetentionStepBatchExecutor
 
         var enlisted =
             dbContext.Database.CurrentTransaction is null && unitOfWork.Transaction is not null;
+        var disableAutoTransaction =
+            !enlisted
+            && unitOfWork.HasCallerTransaction
+            && dbContext.Database.CurrentTransaction is null
+            && unitOfWork.Transaction is null;
+        var previousAutoTransactionBehavior = dbContext.Database.AutoTransactionBehavior;
+
         if (enlisted)
         {
             await dbContext
                 .Database.UseTransactionAsync(unitOfWork.Transaction, cancellationToken)
                 .ConfigureAwait(false);
+        }
+        else if (disableAutoTransaction)
+        {
+            // When the caller opened a raw NpgsqlTransaction directly on the connection, EF Core's
+            // default AutoTransactionBehavior.WhenNeeded tries to begin a nested transaction on
+            // SaveChangesAsync and throws; disabling it lets commands run in the active transaction
+            // and PostgresUnitOfWork savepoint.
+            dbContext.Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
         }
 
         try
@@ -193,6 +263,11 @@ internal sealed class RetentionStepBatchExecutor
         }
         finally
         {
+            if (disableAutoTransaction)
+            {
+                dbContext.Database.AutoTransactionBehavior = previousAutoTransactionBehavior;
+            }
+
             if (enlisted)
             {
                 await dbContext
@@ -202,9 +277,11 @@ internal sealed class RetentionStepBatchExecutor
         }
     }
 
-    private static async Task<IReadOnlyList<object>> LoadEntitiesTypedAsync<TQueryEntity>(
+    private static async Task<
+        IReadOnlyList<LoadedRetentionEntity>
+    > LoadEntitiesKeyedTypedAsync<TQueryEntity>(
         DbContext dbContext,
-        IReadOnlyList<object[]> retiringPkRows,
+        IReadOnlyList<(string RecordKey, object[] PkValues)> retiringRows,
         CancellationToken cancellationToken
     )
         where TQueryEntity : class
@@ -220,14 +297,17 @@ internal sealed class RetentionStepBatchExecutor
             );
 
         var pkProperties = primaryKey.Properties;
-        var convertedRows = new List<object[]>(retiringPkRows.Count);
-        foreach (var rawRow in retiringPkRows)
+        var convertedRows = new List<object[]>(retiringRows.Count);
+        var recordKeyByPk = new Dictionary<PkTupleKey, string>(retiringRows.Count);
+
+        foreach (var (recordKey, rawRow) in retiringRows)
         {
+            ArgumentNullException.ThrowIfNull(rawRow);
             if (rawRow.Length != pkProperties.Count)
             {
                 throw new ArgumentException(
                     $"Expected {pkProperties.Count} primary key values for '{typeof(TQueryEntity).FullName}', but received {rawRow.Length}.",
-                    nameof(retiringPkRows)
+                    nameof(retiringRows)
                 );
             }
 
@@ -238,6 +318,7 @@ internal sealed class RetentionStepBatchExecutor
             }
 
             convertedRows.Add(converted);
+            recordKeyByPk.TryAdd(new PkTupleKey(converted), recordKey);
         }
 
         IQueryable<TQueryEntity> query = dbContext
@@ -249,14 +330,108 @@ internal sealed class RetentionStepBatchExecutor
         query = query.Where(predicate);
         query = ApplyPkOrdering(query, pkProperties);
 
-        var loaded = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-        var result = new object[loaded.Count];
-        for (var i = 0; i < loaded.Count; i++)
+        var hasShadowPk = false;
+        for (var i = 0; i < pkProperties.Count; i++)
         {
-            result[i] = loaded[i];
+            if (pkProperties[i].IsShadowProperty())
+            {
+                hasShadowPk = true;
+                break;
+            }
+        }
+
+        var result = new List<LoadedRetentionEntity>(retiringRows.Count);
+
+        if (hasShadowPk)
+        {
+            var projected = await ProjectWithPkValuesAsync(query, pkProperties, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var row in projected)
+            {
+                if (
+                    TryBuildLoadedKey(row.KeyValues, out var key)
+                    && recordKeyByPk.TryGetValue(key, out var recordKey)
+                )
+                {
+                    result.Add(new LoadedRetentionEntity(recordKey, row.Entity));
+                }
+            }
+
+            return result;
+        }
+
+        var loaded = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        var getters = new IClrPropertyGetter[pkProperties.Count];
+        for (var i = 0; i < pkProperties.Count; i++)
+        {
+            getters[i] = pkProperties[i].GetGetter();
+        }
+
+        foreach (var entity in loaded)
+        {
+            var values = new object?[pkProperties.Count];
+            for (var i = 0; i < getters.Length; i++)
+            {
+                values[i] = getters[i].GetClrValue(entity);
+            }
+
+            if (
+                TryBuildLoadedKey(values, out var key)
+                && recordKeyByPk.TryGetValue(key, out var recordKey)
+            )
+            {
+                result.Add(new LoadedRetentionEntity(recordKey, entity));
+            }
         }
 
         return result;
+    }
+
+    private static Task<List<ProjectedEntity<TQueryEntity>>> ProjectWithPkValuesAsync<TQueryEntity>(
+        IQueryable<TQueryEntity> query,
+        IReadOnlyList<IProperty> pkProperties,
+        CancellationToken cancellationToken
+    )
+        where TQueryEntity : class
+    {
+        var entityParam = Expression.Parameter(typeof(TQueryEntity), "e");
+        var pkExprs = new Expression[pkProperties.Count];
+        for (var i = 0; i < pkProperties.Count; i++)
+        {
+            var efProp = BuildEfPropertyCall(entityParam, pkProperties[i]);
+            pkExprs[i] = Expression.Convert(efProp, typeof(object));
+        }
+
+        var arrayExpr = Expression.NewArrayInit(typeof(object), pkExprs);
+        var ctor = typeof(ProjectedEntity<TQueryEntity>).GetConstructor([
+            typeof(TQueryEntity),
+            typeof(object?[]),
+        ])!;
+        var body = Expression.New(ctor, entityParam, arrayExpr);
+        var selector = Expression.Lambda<Func<TQueryEntity, ProjectedEntity<TQueryEntity>>>(
+            body,
+            entityParam
+        );
+
+        return query.Select(selector).ToListAsync(cancellationToken);
+    }
+
+    private static bool TryBuildLoadedKey(object?[] values, out PkTupleKey key)
+    {
+        var nonNullValues = new object[values.Length];
+        for (var i = 0; i < values.Length; i++)
+        {
+            if (values[i] is not { } value)
+            {
+                key = default;
+                return false;
+            }
+
+            nonNullValues[i] = value;
+        }
+
+        key = new PkTupleKey(nonNullValues);
+        return true;
     }
 
     private static Expression<Func<TQueryEntity, bool>> BuildPkPredicate<TQueryEntity>(
@@ -265,46 +440,43 @@ internal sealed class RetentionStepBatchExecutor
     )
     {
         var entityParam = Expression.Parameter(typeof(TQueryEntity), "e");
+        Expression? combined = null;
 
-        if (pkProperties.Count == 1)
+        for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
         {
-            var pkProperty = pkProperties[0];
+            var pkProperty = pkProperties[colIndex];
             var keyType = pkProperty.ClrType;
-            var listType = typeof(List<>).MakeGenericType(keyType);
-            var keyList = (IList)Activator.CreateInstance(listType, pkRows.Count)!;
-            for (var i = 0; i < pkRows.Count; i++)
-            {
-                keyList.Add(pkRows[i][0]);
-            }
-
+            var box = _createKeyListBoxMethod
+                .MakeGenericMethod(keyType)
+                .Invoke(null, [pkRows, colIndex])!;
+            var valuesExpr = Expression.Field(
+                Expression.Constant(box),
+                nameof(KeyListBox<object>.Values)
+            );
             var efPropertyCall = BuildEfPropertyCall(entityParam, pkProperty);
             var containsMethod = _enumerableContainsMethod.MakeGenericMethod(keyType);
-            var containsCall = Expression.Call(
-                containsMethod,
-                Expression.Constant(keyList, typeof(IEnumerable<>).MakeGenericType(keyType)),
-                efPropertyCall
-            );
+            var containsCall = Expression.Call(containsMethod, valuesExpr, efPropertyCall);
 
-            return Expression.Lambda<Func<TQueryEntity, bool>>(containsCall, entityParam);
-        }
-
-        Expression? combined = null;
-        for (var rowIndex = 0; rowIndex < pkRows.Count; rowIndex++)
-        {
-            Expression? rowMatch = null;
-            for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
-            {
-                var pkProperty = pkProperties[colIndex];
-                var efPropertyCall = BuildEfPropertyCall(entityParam, pkProperty);
-                var valueExpr = Expression.Constant(pkRows[rowIndex][colIndex], pkProperty.ClrType);
-                var eq = BuildEqualityExpression(efPropertyCall, valueExpr, pkProperty.ClrType);
-                rowMatch = rowMatch is null ? eq : Expression.AndAlso(rowMatch, eq);
-            }
-
-            combined = combined is null ? rowMatch! : Expression.OrElse(combined, rowMatch!);
+            combined = combined is null ? containsCall : Expression.AndAlso(combined, containsCall);
         }
 
         return Expression.Lambda<Func<TQueryEntity, bool>>(combined!, entityParam);
+    }
+
+    private static KeyListBox<T> CreateKeyListBox<T>(List<object[]> pkRows, int colIndex)
+    {
+        var seen = new HashSet<T>();
+        var values = new List<T>(pkRows.Count);
+        for (var i = 0; i < pkRows.Count; i++)
+        {
+            var value = (T)pkRows[i][colIndex];
+            if (seen.Add(value))
+            {
+                values.Add(value);
+            }
+        }
+
+        return new KeyListBox<T>(values);
     }
 
     private static IQueryable<TQueryEntity> ApplyPkOrdering<TQueryEntity>(
@@ -353,30 +525,9 @@ internal sealed class RetentionStepBatchExecutor
         return Expression.Call(closedEfProperty, entityParam, Expression.Constant(property.Name));
     }
 
-    private static Expression BuildEqualityExpression(
-        Expression left,
-        Expression right,
-        Type clrType
-    )
+    internal static object ConvertPkValue(IProperty property, object rawValue)
     {
-        try
-        {
-            return Expression.Equal(left, right);
-        }
-        catch (InvalidOperationException)
-        {
-            var equalsMethod = clrType.GetMethod(nameof(object.Equals), [clrType])
-                ?? typeof(object).GetMethod(nameof(object.Equals), [typeof(object)])!;
-            var arg =
-                equalsMethod.GetParameters()[0].ParameterType == clrType
-                    ? right
-                    : Expression.Convert(right, typeof(object));
-            return Expression.Call(left, equalsMethod, arg);
-        }
-    }
-
-    private static object ConvertPkValue(IProperty property, object rawValue)
-    {
+        ArgumentNullException.ThrowIfNull(property);
         ArgumentNullException.ThrowIfNull(rawValue);
 
         if (property.GetValueConverter() is { } converter)
@@ -396,11 +547,14 @@ internal sealed class RetentionStepBatchExecutor
 
             var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
                 ?? converter.ProviderClrType;
-            var coercedProviderValue = Convert.ChangeType(
+            var coercedProviderValue = PostgresParameterBinder.TryCoerceTemporalValue(
                 rawValue,
                 targetProviderType,
-                CultureInfo.InvariantCulture
-            );
+                timeZone: null,
+                out var temporalProviderValue
+            )
+                ? AdjustTemporalKindForProperty(temporalProviderValue, property)
+                : Convert.ChangeType(rawValue, targetProviderType, CultureInfo.InvariantCulture);
             return converter.ConvertFromProvider(coercedProviderValue)
                 ?? throw new InvalidOperationException(
                     $"ValueConverter for primary key property '{property.Name}' returned null."
@@ -418,6 +572,51 @@ internal sealed class RetentionStepBatchExecutor
             return Enum.ToObject(underlyingType, rawValue);
         }
 
+        if (
+            PostgresParameterBinder.TryCoerceTemporalValue(
+                rawValue,
+                underlyingType,
+                timeZone: null,
+                out var temporalValue
+            )
+        )
+        {
+            return AdjustTemporalKindForProperty(temporalValue, property);
+        }
+
         return Convert.ChangeType(rawValue, underlyingType, CultureInfo.InvariantCulture);
+    }
+
+    private static object AdjustTemporalKindForProperty(object value, IProperty property)
+    {
+        if (
+            value is DateTime dt
+            && PostgresParameterBinder.IsTimestampWithoutTimeZone(property.GetColumnType())
+        )
+        {
+            return DateTime.SpecifyKind(dt, DateTimeKind.Unspecified);
+        }
+
+        return value;
+    }
+
+    private sealed class KeyListBox<T>(List<T> values)
+    {
+        public readonly List<T> Values = values;
+    }
+
+    private sealed record ProjectedEntity<TQueryEntity>(TQueryEntity Entity, object?[] KeyValues);
+
+    private readonly struct PkTupleKey(object[] values) : IEquatable<PkTupleKey>
+    {
+        private readonly object[] _values = values;
+
+        public bool Equals(PkTupleKey other) =>
+            StructuralComparisons.StructuralEqualityComparer.Equals(_values, other._values);
+
+        public override bool Equals(object? obj) => obj is PkTupleKey other && Equals(other);
+
+        public override int GetHashCode() =>
+            StructuralComparisons.StructuralEqualityComparer.GetHashCode(_values);
     }
 }

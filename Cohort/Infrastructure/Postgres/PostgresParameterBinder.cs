@@ -6,22 +6,99 @@ namespace Cohort.Infrastructure.Postgres;
 
 internal static class PostgresParameterBinder
 {
-    internal static object ConvertColumnValue(ColumnMetadata column, object value)
+    internal static bool TryCoerceTemporalValue(
+        object rawValue,
+        Type targetType,
+        TimeZoneInfo? timeZone,
+        out object coercedValue
+    )
+    {
+        ArgumentNullException.ThrowIfNull(rawValue);
+        ArgumentNullException.ThrowIfNull(targetType);
+
+        var underlyingTargetType = Nullable.GetUnderlyingType(targetType) ?? targetType;
+
+        switch (rawValue)
+        {
+            case DateTimeOffset dto when underlyingTargetType == typeof(DateOnly):
+                var zoned = timeZone is not null ? TimeZoneInfo.ConvertTime(dto, timeZone) : dto;
+                coercedValue = DateOnly.FromDateTime(zoned.DateTime);
+                return true;
+
+            case DateTimeOffset dto when underlyingTargetType == typeof(DateTime):
+                coercedValue = dto.UtcDateTime;
+                return true;
+
+            case DateTime dt when underlyingTargetType == typeof(DateTimeOffset):
+                coercedValue =
+                    dt.Kind == DateTimeKind.Local
+                        ? new DateTimeOffset(dt).ToUniversalTime()
+                        : new DateTimeOffset(
+                            DateTime.SpecifyKind(dt, DateTimeKind.Utc),
+                            TimeSpan.Zero
+                        );
+                return true;
+
+            case DateOnly d when underlyingTargetType == typeof(DateTime):
+                coercedValue = d.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+                return true;
+
+            case DateTime dt when underlyingTargetType == typeof(DateOnly):
+                coercedValue = DateOnly.FromDateTime(dt);
+                return true;
+
+            case TimeOnly t when underlyingTargetType == typeof(TimeSpan):
+                coercedValue = t.ToTimeSpan();
+                return true;
+
+            case TimeSpan ts when underlyingTargetType == typeof(TimeOnly):
+                coercedValue = TimeOnly.FromTimeSpan(ts);
+                return true;
+
+            default:
+                coercedValue = rawValue;
+                return false;
+        }
+    }
+
+    internal static object ConvertColumnValue(
+        ColumnMetadata column,
+        object value,
+        TimeZoneInfo? timeZone = null
+    )
     {
         ArgumentNullException.ThrowIfNull(column);
         ArgumentNullException.ThrowIfNull(value);
 
         if (column.ValueConverter is not { } converter)
         {
+            var underlyingClrType = Nullable.GetUnderlyingType(column.ClrType) ?? column.ClrType;
+            if (
+                !underlyingClrType.IsInstanceOfType(value)
+                && TryCoerceTemporalValue(value, underlyingClrType, timeZone, out var coerced)
+            )
+            {
+                return AdjustTemporalKind(coerced, column.StoreType);
+            }
+
             return value;
         }
 
-        if (
-            !converter.ModelClrType.IsInstanceOfType(value)
-            && converter.ProviderClrType.IsInstanceOfType(value)
-        )
+        if (converter.ModelClrType.IsInstanceOfType(value))
+        {
+            return converter.ConvertToProvider(value) ?? value;
+        }
+
+        if (converter.ProviderClrType.IsInstanceOfType(value))
         {
             return value;
+        }
+
+        var underlyingModelType = Nullable.GetUnderlyingType(converter.ModelClrType)
+            ?? converter.ModelClrType;
+        if (TryCoerceTemporalValue(value, underlyingModelType, timeZone, out var coercedModel))
+        {
+            value = AdjustTemporalKind(coercedModel, column.StoreType);
         }
 
         return converter.ConvertToProvider(value) ?? value;
@@ -30,14 +107,15 @@ internal static class PostgresParameterBinder
     internal static NpgsqlParameter CreateTypedParameter(
         ColumnMetadata column,
         string parameterName,
-        object value
+        object value,
+        TimeZoneInfo? timeZone = null
     )
     {
         ArgumentNullException.ThrowIfNull(column);
         ArgumentException.ThrowIfNullOrWhiteSpace(parameterName);
         ArgumentNullException.ThrowIfNull(value);
 
-        var providerValue = ConvertColumnValue(column, value);
+        var providerValue = ConvertColumnValue(column, value, timeZone);
         return CreateProviderParameter(column, parameterName, providerValue);
     }
 
@@ -162,9 +240,25 @@ internal static class PostgresParameterBinder
                     Value = timeSpanValue,
                 };
 
+            case Array when !string.IsNullOrWhiteSpace(storeType):
+                return new NpgsqlParameter(parameterName, providerValue)
+                {
+                    DataTypeName = storeType,
+                };
+
             default:
                 return new NpgsqlParameter(parameterName, providerValue);
         }
+    }
+
+    private static object AdjustTemporalKind(object coercedValue, string storeType)
+    {
+        if (coercedValue is DateTime coercedDateTime && IsTimestampWithoutTimeZone(storeType))
+        {
+            return DateTime.SpecifyKind(coercedDateTime, DateTimeKind.Unspecified);
+        }
+
+        return coercedValue;
     }
 
     internal static NpgsqlParameter CreateCutoffParameter(

@@ -9,7 +9,8 @@ internal sealed record SoftDeleteEntityWorkItem(
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
     string MarkerPropertyName,
-    IReadOnlyList<ColumnAssignment> Assignments
+    IReadOnlyList<ColumnAssignment> Assignments,
+    TimeZoneInfo? TimeZone = null
 );
 
 internal interface ISoftDeleteBatchStore

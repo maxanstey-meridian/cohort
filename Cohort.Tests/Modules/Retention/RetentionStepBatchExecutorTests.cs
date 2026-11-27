@@ -287,6 +287,537 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(4);
     }
 
+    [Fact]
+    public async Task LoadEntitiesAsync_CompositePk_EmitsIdenticalParameterizedSqlAcrossBatchesWithoutCrossProduct()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            await setupContext.Database.EnsureCreatedAsync();
+
+            setupContext.CompositePkItems.AddRange(
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("A"),
+                    Sequence = 1,
+                    Note = "A-1",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("A"),
+                    Sequence = 2,
+                    Note = "A-2-cross",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("B"),
+                    Sequence = 1,
+                    Note = "B-1-cross",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("B"),
+                    Sequence = 2,
+                    Note = "B-2",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("C"),
+                    Sequence = 10,
+                    Note = "C-10",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("C"),
+                    Sequence = 20,
+                    Note = "C-20-cross",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("D"),
+                    Sequence = 10,
+                    Note = "D-10-cross",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("D"),
+                    Sequence = 20,
+                    Note = "D-20",
+                },
+                new CompositePkItem
+                {
+                    Partition = new PartitionCode("E"),
+                    Sequence = 30,
+                    Note = "E-30",
+                }
+            );
+
+            await setupContext.SaveChangesAsync();
+        }
+
+        var capture = new StatementLogCapture(postgres);
+        var capturedConnectionString = capture.BuildCapturedConnectionString(
+            db.MigratorConnectionString
+        );
+
+        await using var context = CreateDbContext(capturedConnectionString);
+        var executor = new RetentionStepBatchExecutor([]);
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        var batch1 = await executor.LoadEntitiesAsync(
+            context,
+            uow,
+            typeof(CompositePkItem),
+            [
+                ["B", 2],
+                ["A", 1],
+            ]
+        );
+        batch1
+            .Cast<CompositePkItem>()
+            .Select(x => (x.Partition.Value, x.Sequence, x.Note))
+            .Should()
+            .Equal(("A", 1, "A-1"), ("B", 2, "B-2"));
+
+        var batch2 = await executor.LoadEntitiesAsync(
+            context,
+            uow,
+            typeof(CompositePkItem),
+            [
+                ["E", 30],
+                ["C", 10],
+                ["D", 20],
+            ]
+        );
+        batch2
+            .Cast<CompositePkItem>()
+            .Select(x => (x.Partition.Value, x.Sequence, x.Note))
+            .Should()
+            .Equal(("C", 10, "C-10"), ("D", 20, "D-20"), ("E", 30, "E-30"));
+
+        await uow.CommitAsync();
+
+        var statements = await capture.ReadStatementsAsync();
+        var compositeSelects = statements
+            .Where(s => s.Contains("composite_pk_items", StringComparison.Ordinal))
+            .ToList();
+
+        compositeSelects.Should().HaveCount(2);
+        compositeSelects[0].Should().Be(compositeSelects[1]);
+        compositeSelects[0].Should().Contain("= ANY ($1)");
+        compositeSelects[0].Should().Contain("= ANY ($2)");
+        compositeSelects[0].Should().NotContain("'A'");
+        compositeSelects[0].Should().NotContain("'B'");
+        compositeSelects[0].Should().NotContain("'C'");
+        compositeSelects[0].Should().NotContain("'D'");
+        compositeSelects[0].Should().NotContain("'E'");
+        compositeSelects[0].Should().NotContain(" OR ");
+    }
+
+    [Fact]
+    public void ConvertPkValue_CoercesTemporalTypes_WithAndWithoutValueConverters()
+    {
+        using var context = CreateDbContext("Host=localhost;Database=unused");
+        var entityType = context.Model.FindEntityType(typeof(TemporalPkHolder))!;
+
+        var dateOnlyProp = entityType.FindProperty(nameof(TemporalPkHolder.DateOnlyKey))!;
+        var dateTimeUtcProp = entityType.FindProperty(nameof(TemporalPkHolder.DateTimeUtcKey))!;
+        var dateTimeWithoutTzProp = entityType.FindProperty(
+            nameof(TemporalPkHolder.DateTimeWithoutTzKey)
+        )!;
+        var dateTimeOffsetProp = entityType.FindProperty(
+            nameof(TemporalPkHolder.DateTimeOffsetKey)
+        )!;
+        var timeOnlyProp = entityType.FindProperty(nameof(TemporalPkHolder.TimeOnlyKey))!;
+        var timeSpanProp = entityType.FindProperty(nameof(TemporalPkHolder.TimeSpanKey))!;
+        var convertedDateKeyProp = entityType.FindProperty(
+            nameof(TemporalPkHolder.ConvertedDateKey)
+        )!;
+
+        var offsetInstant = new DateTimeOffset(2026, 4, 15, 14, 30, 0, TimeSpan.FromHours(2));
+        var utcDateTime = new DateTime(2026, 4, 15, 12, 30, 0, DateTimeKind.Utc);
+        var dateOnly = new DateOnly(2026, 4, 15);
+        var timeOnly = new TimeOnly(9, 15, 30);
+        var timeSpan = new TimeSpan(9, 15, 30);
+
+        RetentionStepBatchExecutor
+            .ConvertPkValue(dateOnlyProp, offsetInstant)
+            .Should()
+            .Be(new DateOnly(2026, 4, 15));
+        RetentionStepBatchExecutor
+            .ConvertPkValue(dateOnlyProp, utcDateTime)
+            .Should()
+            .Be(new DateOnly(2026, 4, 15));
+
+        var coercedUtcDt = (DateTime)
+            RetentionStepBatchExecutor.ConvertPkValue(dateTimeUtcProp, offsetInstant);
+        coercedUtcDt.Should().Be(utcDateTime);
+        coercedUtcDt.Kind.Should().Be(DateTimeKind.Utc);
+
+        var coercedWithoutTzDt = (DateTime)
+            RetentionStepBatchExecutor.ConvertPkValue(dateTimeWithoutTzProp, offsetInstant);
+        coercedWithoutTzDt.Should().Be(new DateTime(2026, 4, 15, 12, 30, 0));
+        coercedWithoutTzDt.Kind.Should().Be(DateTimeKind.Unspecified);
+
+        RetentionStepBatchExecutor
+            .ConvertPkValue(dateTimeWithoutTzProp, dateOnly)
+            .Should()
+            .Be(new DateTime(2026, 4, 15, 0, 0, 0, DateTimeKind.Unspecified));
+
+        RetentionStepBatchExecutor
+            .ConvertPkValue(dateTimeOffsetProp, utcDateTime)
+            .Should()
+            .Be(new DateTimeOffset(2026, 4, 15, 12, 30, 0, TimeSpan.Zero));
+
+        RetentionStepBatchExecutor.ConvertPkValue(timeOnlyProp, timeSpan).Should().Be(timeOnly);
+        RetentionStepBatchExecutor.ConvertPkValue(timeSpanProp, timeOnly).Should().Be(timeSpan);
+
+        // ValueConverter branch: DateKey wraps DateOnly, raw value arrives as DateTime.
+        RetentionStepBatchExecutor
+            .ConvertPkValue(convertedDateKeyProp, utcDateTime)
+            .Should()
+            .Be(new DateKey(dateOnly));
+    }
+
+    [Fact]
+    public async Task ExecuteStepsAsync_SupportsRawNpgsqlTransaction_OnCommitRollbackAndException()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await context.Database.EnsureCreatedAsync();
+
+        var key1 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000101"));
+        context.SinglePkItems.Add(
+            new SinglePkItem
+            {
+                Id = key1,
+                Label = "raw-tx-item",
+                IsHidden = false,
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var trace = new List<string>();
+        var executor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<SinglePkItem, RecordingOutboxStep>(
+                new RecordingOutboxStep(context, "raw-step", trace)
+            ),
+        ]);
+        var stepContext = new RetirementStepContext(
+            Guid.NewGuid(),
+            "items",
+            RetentionStrategy.SoftDelete,
+            null,
+            new DateTimeOffset(2026, 4, 15, 12, 0, 0, TimeSpan.Zero)
+        );
+
+        var connection = (NpgsqlConnection)context.Database.GetDbConnection();
+        await connection.OpenAsync();
+
+        // Commit path: raw NpgsqlTransaction opened directly on connection (no UseTransaction).
+        await using (var rawTx = await connection.BeginTransactionAsync())
+        {
+            context.Database.CurrentTransaction.Should().BeNull();
+            context
+                .Database.AutoTransactionBehavior.Should()
+                .Be(AutoTransactionBehavior.WhenNeeded);
+
+            await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromSeconds(5)
+                )
+            )
+            {
+                uow.HasCallerTransaction.Should().BeTrue();
+                uow.Transaction.Should().BeNull();
+
+                var loaded = await executor.LoadEntitiesAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    [
+                        [key1.Value],
+                    ]
+                );
+                loaded.Should().ContainSingle();
+
+                await executor.ExecuteStepsAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    loaded,
+                    stepContext
+                );
+
+                context
+                    .Database.AutoTransactionBehavior.Should()
+                    .Be(AutoTransactionBehavior.WhenNeeded);
+                context.Database.CurrentTransaction.Should().BeNull();
+                (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(0);
+
+                await uow.CommitAsync();
+            }
+
+            (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(0);
+            await rawTx.CommitAsync();
+        }
+
+        trace.Should().Equal("raw-step:raw-tx-item");
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(1);
+
+        // Savepoint rollback path: uow rolls back its savepoint while rawTx commits cleanly.
+        await using (var rawTx = await connection.BeginTransactionAsync())
+        {
+            await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromSeconds(5)
+                )
+            )
+            {
+                var loaded = await executor.LoadEntitiesAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    [
+                        [key1.Value],
+                    ]
+                );
+
+                await executor.ExecuteStepsAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    loaded,
+                    stepContext
+                );
+
+                await uow.RollbackAsync();
+            }
+
+            await rawTx.CommitAsync();
+        }
+
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(1);
+
+        // Outer rawTx rollback path: uow commits savepoint, caller rolls back rawTx.
+        await using (var rawTx = await connection.BeginTransactionAsync())
+        {
+            await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromSeconds(5)
+                )
+            )
+            {
+                var loaded = await executor.LoadEntitiesAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    [
+                        [key1.Value],
+                    ]
+                );
+
+                await executor.ExecuteStepsAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    loaded,
+                    stepContext
+                );
+
+                await uow.CommitAsync();
+            }
+
+            await rawTx.RollbackAsync();
+        }
+
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(1);
+
+        // Exception path: AutoTransactionBehavior is restored in finally when a step throws.
+        var failingExecutor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<SinglePkItem, FailingStep>(new FailingStep()),
+        ]);
+        await using (var rawTx = await connection.BeginTransactionAsync())
+        {
+            await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromSeconds(5)
+                )
+            )
+            {
+                var loaded = await failingExecutor.LoadEntitiesAsync(
+                    context,
+                    uow,
+                    typeof(SinglePkItem),
+                    [
+                        [key1.Value],
+                    ]
+                );
+
+                var act = () =>
+                    failingExecutor.ExecuteStepsAsync(
+                        context,
+                        uow,
+                        typeof(SinglePkItem),
+                        loaded,
+                        stepContext
+                    );
+                await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("step boom");
+                context
+                    .Database.AutoTransactionBehavior.Should()
+                    .Be(AutoTransactionBehavior.WhenNeeded);
+                await uow.RollbackAsync();
+            }
+
+            await rawTx.RollbackAsync();
+        }
+    }
+
+    [Fact]
+    public async Task LoadEntitiesKeyedAsync_PairsRecordKeysInPkOrder_ForSingleCompositeAndShadowPks()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await context.Database.EnsureCreatedAsync();
+
+        var key1 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000201"));
+        var key2 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000202"));
+
+        context.SinglePkItems.AddRange(
+            new SinglePkItem
+            {
+                Id = key2,
+                Label = "second",
+                IsHidden = false,
+            },
+            new SinglePkItem
+            {
+                Id = key1,
+                Label = "first",
+                IsHidden = false,
+            }
+        );
+
+        context.CompositePkItems.AddRange(
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("B"),
+                Sequence = 2,
+                Note = "B-2",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("A"),
+                Sequence = 1,
+                Note = "A-1",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("A"),
+                Sequence = 2,
+                Note = "A-2-cross",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("B"),
+                Sequence = 1,
+                Note = "B-1-cross",
+            }
+        );
+
+        AddShadowItem(context, "A", 1, "shadow-A-1");
+        AddShadowItem(context, "A", 2, "shadow-A-2-cross");
+        AddShadowItem(context, "B", 1, "shadow-B-1-cross");
+        AddShadowItem(context, "B", 2, "shadow-B-2");
+
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var executor = new RetentionStepBatchExecutor([]);
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        // Empty input fast-returns empty.
+        var empty = await executor.LoadEntitiesKeyedAsync(context, uow, typeof(SinglePkItem), []);
+        empty.Should().BeEmpty();
+
+        // Single PK: input order reversed, output must be PK-ordered with matching RecordKey.
+        var loadedSingle = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(SinglePkItem),
+            [("rk-2", [key2.Value]), ("rk-1", [key1.Value])]
+        );
+        loadedSingle
+            .Select(x => (x.RecordKey, ((SinglePkItem)x.Entity).Label))
+            .Should()
+            .Equal(("rk-1", "first"), ("rk-2", "second"));
+
+        // Composite PK: exact RecordKey pairing in PK order, cross-product excluded.
+        var loadedComposite = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(CompositePkItem),
+            [("rk-B-2", ["B", 2]), ("rk-A-1", ["A", 1])]
+        );
+        loadedComposite
+            .Select(x => (x.RecordKey, ((CompositePkItem)x.Entity).Note))
+            .Should()
+            .Equal(("rk-A-1", "A-1"), ("rk-B-2", "B-2"));
+
+        // Shadow composite PK: exact RecordKey pairing in PK order, cross-product excluded.
+        var loadedShadow = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(ShadowPkItem),
+            [("rk-shadow-B-2", ["B", 2]), ("rk-shadow-A-1", ["A", 1])]
+        );
+        loadedShadow
+            .Select(x => (x.RecordKey, ((ShadowPkItem)x.Entity).Payload))
+            .Should()
+            .Equal(("rk-shadow-A-1", "shadow-A-1"), ("rk-shadow-B-2", "shadow-B-2"));
+
+        context.ChangeTracker.Entries().Should().BeEmpty();
+        await uow.CommitAsync();
+    }
+
+    private static void AddShadowItem(
+        StepExecutorTestDbContext context,
+        string tenant,
+        int seq,
+        string payload
+    )
+    {
+        var item = new ShadowPkItem { Payload = payload };
+        var entry = context.Entry(item);
+        entry.Property("ShadowTenant").CurrentValue = tenant;
+        entry.Property("ShadowSeq").CurrentValue = seq;
+        entry.State = EntityState.Added;
+    }
+
     private static StepExecutorTestDbContext CreateDbContext(string connectionString)
     {
         var options = new DbContextOptionsBuilder<StepExecutorTestDbContext>()
@@ -341,9 +872,20 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         }
     }
 
+    private sealed class FailingStep : IRetentionStep<SinglePkItem>
+    {
+        public Task ExecuteAsync(
+            SinglePkItem row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        ) => throw new InvalidOperationException("step boom");
+    }
+
     private readonly record struct TypedItemId(Guid Value);
 
     private readonly record struct PartitionCode(string Value);
+
+    private readonly record struct DateKey(DateOnly Value);
 
     private sealed class SinglePkItem
     {
@@ -361,6 +903,28 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         public int Sequence { get; set; }
 
         public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class ShadowPkItem
+    {
+        public string Payload { get; set; } = string.Empty;
+    }
+
+    private sealed class TemporalPkHolder
+    {
+        public DateOnly DateOnlyKey { get; set; }
+
+        public DateTime DateTimeUtcKey { get; set; }
+
+        public DateTime DateTimeWithoutTzKey { get; set; }
+
+        public DateTimeOffset DateTimeOffsetKey { get; set; }
+
+        public TimeOnly TimeOnlyKey { get; set; }
+
+        public TimeSpan TimeSpanKey { get; set; }
+
+        public DateKey ConvertedDateKey { get; set; }
     }
 
     private abstract class TpcBase
@@ -393,6 +957,8 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
 
         public DbSet<CompositePkItem> CompositePkItems => Set<CompositePkItem>();
 
+        public DbSet<ShadowPkItem> ShadowPkItems => Set<ShadowPkItem>();
+
         public DbSet<TpcAlpha> TpcAlphas => Set<TpcAlpha>();
 
         public DbSet<TpcBeta> TpcBetas => Set<TpcBeta>();
@@ -422,6 +988,26 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                     .HasConversion(v => v.Value, v => new PartitionCode(v));
                 b.Property(x => x.Sequence).HasColumnName("seq_num");
                 b.Property(x => x.Note).HasColumnName("note_text");
+            });
+
+            modelBuilder.Entity<ShadowPkItem>(b =>
+            {
+                b.ToTable("shadow_pk_items");
+                b.Property<string>("ShadowTenant").HasColumnName("shadow_tenant");
+                b.Property<int>("ShadowSeq").HasColumnName("shadow_seq");
+                b.HasKey("ShadowTenant", "ShadowSeq");
+                b.Property(x => x.Payload).HasColumnName("payload");
+            });
+
+            modelBuilder.Entity<TemporalPkHolder>(b =>
+            {
+                b.ToTable("temporal_pk_holders");
+                b.HasKey(x => x.DateOnlyKey);
+                b.Property(x => x.DateTimeUtcKey).HasColumnType("timestamp with time zone");
+                b.Property(x => x.DateTimeWithoutTzKey)
+                    .HasColumnType("timestamp without time zone");
+                b.Property(x => x.ConvertedDateKey)
+                    .HasConversion(v => v.Value, v => new DateKey(v));
             });
 
             modelBuilder.Entity<TpcBase>().UseTpcMappingStrategy();

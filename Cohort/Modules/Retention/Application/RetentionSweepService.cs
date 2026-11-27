@@ -17,6 +17,7 @@ internal sealed class RetentionSweepService(
     IRetentionExecutionScope executionScope,
     CohortOptions options,
     TimeProvider timeProvider,
+    IAnonymiseValueFactoryResolver factoryResolver,
     IRetentionRuleProvider? ruleProvider = null
 ) : IRetentionSweep
 {
@@ -42,7 +43,6 @@ internal sealed class RetentionSweepService(
         }
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
-        var asOfUtc = asOf.ToUniversalTime();
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         var entityFailures = new List<string>();
@@ -122,6 +122,7 @@ internal sealed class RetentionSweepService(
                                         effectiveCutoffDate,
                                         scopedTenantId,
                                         asOf,
+                                        timeZone,
                                         entityFailures,
                                         out var softDeleteWorkItem
                                     )
@@ -141,6 +142,7 @@ internal sealed class RetentionSweepService(
                                         effectiveCutoffDate,
                                         scopedTenantId,
                                         asOf,
+                                        timeZone,
                                         entityFailures,
                                         out var anonymiseWorkItem
                                     )
@@ -223,7 +225,7 @@ internal sealed class RetentionSweepService(
                                         registry.CohortSchema,
                                         runId,
                                         tenantId,
-                                        asOfUtc,
+                                        asOf,
                                         purge.WorkItem,
                                         cancellationToken
                                     )
@@ -233,7 +235,7 @@ internal sealed class RetentionSweepService(
                                         registry.CohortSchema,
                                         runId,
                                         tenantId,
-                                        asOfUtc,
+                                        asOf,
                                         softDelete.WorkItem,
                                         cancellationToken
                                     )
@@ -243,7 +245,7 @@ internal sealed class RetentionSweepService(
                                         registry.CohortSchema,
                                         runId,
                                         tenantId,
-                                        asOfUtc,
+                                        asOf,
                                         anonymise.WorkItem,
                                         cancellationToken
                                     )
@@ -302,6 +304,7 @@ internal sealed class RetentionSweepService(
         DateOnly effectiveCutoffDate,
         Guid? scopedTenantId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         List<string> entityFailures,
         out SoftDeleteEntityWorkItem workItem
     )
@@ -343,6 +346,7 @@ internal sealed class RetentionSweepService(
             return false;
         }
 
+        var targetsMarkerProperty = false;
         for (var i = 0; i < assignments.Count; i++)
         {
             var assignment = assignments[i];
@@ -361,6 +365,19 @@ internal sealed class RetentionSweepService(
                 );
                 return false;
             }
+
+            if (StringComparer.Ordinal.Equals(assignment.PropertyName, writer.MarkerPropertyName))
+            {
+                targetsMarkerProperty = true;
+            }
+        }
+
+        if (!targetsMarkerProperty)
+        {
+            entityFailures.Add(
+                $"SoftDelete writer for entity '{entity.EntityType.Name}' did not include a column assignment targeting marker property '{writer.MarkerPropertyName}'."
+            );
+            return false;
         }
 
         workItem = new SoftDeleteEntityWorkItem(
@@ -369,7 +386,8 @@ internal sealed class RetentionSweepService(
             effectiveCutoffUtc,
             effectiveCutoffDate,
             writer.MarkerPropertyName,
-            assignments
+            assignments,
+            timeZone
         );
         return true;
     }
@@ -381,6 +399,7 @@ internal sealed class RetentionSweepService(
         DateOnly effectiveCutoffDate,
         Guid? scopedTenantId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         List<string> entityFailures,
         out AnonymiseEntityWorkItem workItem
     )
@@ -438,13 +457,50 @@ internal sealed class RetentionSweepService(
             }
         }
 
+        var resolvedFactories = new Dictionary<Type, IAnonymiseValueFactory>();
+        for (var i = 0; i < entity.AnonymiseMembers.Count; i++)
+        {
+            var member = entity.AnonymiseMembers[i];
+            if (member.Kind != AnonymiseMemberKind.Factory)
+            {
+                continue;
+            }
+
+            if (member.FactoryType is null)
+            {
+                entityFailures.Add(
+                    $"Anonymise member '{member.PropertyName}' on entity '{entity.EntityType.Name}' has no factory type configured."
+                );
+                return false;
+            }
+
+            if (resolvedFactories.ContainsKey(member.FactoryType))
+            {
+                continue;
+            }
+
+            try
+            {
+                resolvedFactories[member.FactoryType] = factoryResolver.Resolve(member.FactoryType);
+            }
+            catch (Exception ex)
+            {
+                entityFailures.Add(
+                    $"Anonymise factory '{member.FactoryType.Name}' for member '{member.PropertyName}' on entity '{entity.EntityType.Name}' could not be resolved: {ex.Message}"
+                );
+                return false;
+            }
+        }
+
         workItem = new AnonymiseEntityWorkItem(
             entity,
             rule,
             effectiveCutoffUtc,
             effectiveCutoffDate,
             anonymisedAtPropertyName,
-            hookAssignments
+            hookAssignments,
+            timeZone,
+            resolvedFactories
         );
         return true;
     }

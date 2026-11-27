@@ -547,10 +547,11 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         );
 
         // First run: step 1 writes to outbox, step 2 throws -> everything must roll back.
-        var observedDeletedInStep = new List<bool>();
+        var observedEntityDeleted = new List<bool>();
+        var observedDbDeleted = new List<bool>();
         var failingExecutor = new RetentionStepBatchExecutor([
             new TypedRetentionStepExecutor<FlagSoftDeleteRecord, OutboxFlagStep>(
-                new OutboxFlagStep(context, "step-1", observedDeletedInStep)
+                new OutboxFlagStep(context, "step-1", observedEntityDeleted, observedDbDeleted)
             ),
             new TypedRetentionStepExecutor<FlagSoftDeleteRecord, ThrowingFlagStep>(
                 new ThrowingFlagStep()
@@ -568,7 +569,8 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             );
         await failAct.Should().ThrowAsync<InvalidOperationException>().WithMessage("boom");
 
-        observedDeletedInStep.Should().Equal(true);
+        observedEntityDeleted.Should().Equal(false);
+        observedDbDeleted.Should().Equal(true);
         context.ChangeTracker.Clear();
         (await context.FlagRecords.FindAsync(dueId))!.IsDeleted.Should().BeFalse();
         (await context.Outbox.CountAsync()).Should().Be(0);
@@ -577,10 +579,11 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             .BeEmpty();
 
         // Second run: succeeding step commits both soft-delete and outbox atomically.
-        var trace = new List<bool>();
+        var traceEntity = new List<bool>();
+        var traceDb = new List<bool>();
         var succeedingExecutor = new RetentionStepBatchExecutor([
             new TypedRetentionStepExecutor<FlagSoftDeleteRecord, OutboxFlagStep>(
-                new OutboxFlagStep(context, "step-ok", trace)
+                new OutboxFlagStep(context, "step-ok", traceEntity, traceDb)
             ),
         ]);
         var succeedingStore = CreateStore(context, options, succeedingExecutor);
@@ -594,7 +597,8 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         );
 
         count.Affected.Should().Be(1);
-        trace.Should().Equal(true);
+        traceEntity.Should().Equal(false);
+        traceDb.Should().Equal(true);
         context.ChangeTracker.Clear();
         var updated = await context.FlagRecords.FindAsync(dueId);
         updated!.IsDeleted.Should().BeTrue();
@@ -1025,6 +1029,452 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         tptRow.DerivedDeletedAt.Should().Be(nonUtcAsOf.ToUniversalTime());
     }
 
+    [Fact]
+    public async Task FlagAndTimestamp_AndTimestampOnly_CoerceDateOnlyUsingBusinessTimeZone_AndValueConvertedDateTime()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        // 2026-04-15 22:30 UTC is 2026-04-16 07:30 in Asia/Tokyo (+09:00), so DateOnly coercion
+        // must stamp 2026-04-16 rather than the UTC calendar date 2026-04-15.
+        var tokyoTz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo");
+        var lateUtcAsOf = new DateTimeOffset(2026, 4, 15, 22, 30, 0, TimeSpan.Zero);
+        var expectedTokyoDate = new DateOnly(2026, 4, 16);
+
+        var dateFlagId = Guid.NewGuid();
+        var dateTsId = Guid.NewGuid();
+        var vcDtFlagId = Guid.NewGuid();
+        var vcDtTsId = Guid.NewGuid();
+
+        context.DateOnlyFlagRecords.Add(
+            new DateOnlySoftDeleteRecord
+            {
+                Id = dateFlagId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                DeletedDate = null,
+            }
+        );
+        context.DateOnlyTimestampRecords.Add(
+            new DateOnlyTimestampRecord
+            {
+                Id = dateTsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                DeletedDate = null,
+            }
+        );
+        context.ConvertedDateTimeFlagRecords.Add(
+            new ConvertedDateTimeSoftDeleteRecord
+            {
+                Id = vcDtFlagId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                DeletedAt = null,
+            }
+        );
+        context.ConvertedDateTimeTimestampRecords.Add(
+            new ConvertedDateTimeTimestampRecord
+            {
+                Id = vcDtTsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                DeletedAt = null,
+            }
+        );
+        await context.SaveChangesAsync();
+
+        var options = CreateOptions(batchSize: 50, timeZone: "Asia/Tokyo");
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var runId = Guid.NewGuid();
+        await SeedRunRowAsync(db.MigratorConnectionString, runId);
+        var store = CreateStore(context, options);
+
+        // 1. FlagAndTimestamp on DateOnly column (using options.TimeZone fallback when
+        // item.TimeZone is null)
+        var dateFlagEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(DateOnlySoftDeleteRecord)
+        );
+        var dateFlagWriter = SoftDeleteWriters.FlagAndTimestamp(
+            nameof(DateOnlySoftDeleteRecord.IsDeleted),
+            nameof(DateOnlySoftDeleteRecord.DeletedDate)
+        );
+        var dateFlagAssignments = dateFlagWriter.GetAssignments(
+            new ColumnAssignmentContext(
+                dateFlagEntity.EntityType,
+                dateFlagEntity.Category,
+                null,
+                lateUtcAsOf
+            )
+        );
+        var dateFlagCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            lateUtcAsOf,
+            CreateWorkItem(dateFlagEntity, dateFlagWriter.MarkerPropertyName, dateFlagAssignments)
+        );
+        dateFlagCount.Affected.Should().Be(1);
+
+        // 2. TimestampOnly on DateOnly column (using explicit item.TimeZone)
+        var dateTsEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(DateOnlyTimestampRecord)
+        );
+        var dateTsWriter = SoftDeleteWriters.TimestampOnly(
+            nameof(DateOnlyTimestampRecord.DeletedDate)
+        );
+        var dateTsAssignments = dateTsWriter.GetAssignments(
+            new ColumnAssignmentContext(
+                dateTsEntity.EntityType,
+                dateTsEntity.Category,
+                null,
+                lateUtcAsOf
+            )
+        );
+        var dateTsCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            lateUtcAsOf,
+            CreateWorkItem(
+                dateTsEntity,
+                dateTsWriter.MarkerPropertyName,
+                dateTsAssignments,
+                timeZone: tokyoTz
+            )
+        );
+        dateTsCount.Affected.Should().Be(1);
+
+        // 3. FlagAndTimestamp on ValueConverter-backed DateTime column
+        var vcDtFlagEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(ConvertedDateTimeSoftDeleteRecord)
+        );
+        var vcDtFlagWriter = SoftDeleteWriters.FlagAndTimestamp(
+            nameof(ConvertedDateTimeSoftDeleteRecord.IsDeleted),
+            nameof(ConvertedDateTimeSoftDeleteRecord.DeletedAt)
+        );
+        var vcDtFlagAssignments = vcDtFlagWriter.GetAssignments(
+            new ColumnAssignmentContext(
+                vcDtFlagEntity.EntityType,
+                vcDtFlagEntity.Category,
+                null,
+                lateUtcAsOf
+            )
+        );
+        var vcDtFlagCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            lateUtcAsOf,
+            CreateWorkItem(
+                vcDtFlagEntity,
+                vcDtFlagWriter.MarkerPropertyName,
+                vcDtFlagAssignments,
+                timeZone: tokyoTz
+            )
+        );
+        vcDtFlagCount.Affected.Should().Be(1);
+
+        // 4. TimestampOnly on ValueConverter-backed DateTime column
+        var vcDtTsEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(ConvertedDateTimeTimestampRecord)
+        );
+        var vcDtTsWriter = SoftDeleteWriters.TimestampOnly(
+            nameof(ConvertedDateTimeTimestampRecord.DeletedAt)
+        );
+        var vcDtTsAssignments = vcDtTsWriter.GetAssignments(
+            new ColumnAssignmentContext(
+                vcDtTsEntity.EntityType,
+                vcDtTsEntity.Category,
+                null,
+                lateUtcAsOf
+            )
+        );
+        var vcDtTsCount = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            lateUtcAsOf,
+            CreateWorkItem(
+                vcDtTsEntity,
+                vcDtTsWriter.MarkerPropertyName,
+                vcDtTsAssignments,
+                timeZone: tokyoTz
+            )
+        );
+        vcDtTsCount.Affected.Should().Be(1);
+
+        context.ChangeTracker.Clear();
+
+        var loadedDateFlag = await context.DateOnlyFlagRecords.FindAsync(dateFlagId);
+        loadedDateFlag!.IsDeleted.Should().BeTrue();
+        loadedDateFlag.DeletedDate.Should().Be(expectedTokyoDate);
+
+        var loadedDateTs = await context.DateOnlyTimestampRecords.FindAsync(dateTsId);
+        loadedDateTs!.DeletedDate.Should().Be(expectedTokyoDate);
+
+        var loadedVcDtFlag = await context.ConvertedDateTimeFlagRecords.FindAsync(vcDtFlagId);
+        loadedVcDtFlag!.IsDeleted.Should().BeTrue();
+        loadedVcDtFlag.DeletedAt.Should().Be(lateUtcAsOf.UtcDateTime);
+
+        var loadedVcDtTs = await context.ConvertedDateTimeTimestampRecords.FindAsync(vcDtTsId);
+        loadedVcDtTs!.DeletedAt.Should().Be(lateUtcAsOf.UtcDateTime);
+    }
+
+    [Fact]
+    public async Task BeforeUpdateTriggerReturningNull_ExcludesSuppressedRowsFromSingleTable_WithAndWithoutSteps()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        var suppressedWithStepsId = Guid.Parse("00000000-0000-0000-0000-000000000101");
+        var allowedWithStepsId = Guid.Parse("00000000-0000-0000-0000-000000000102");
+        var suppressedNoStepsId = Guid.Parse("00000000-0000-0000-0000-000000000201");
+        var allowedNoStepsId = Guid.Parse("00000000-0000-0000-0000-000000000202");
+
+        context.FlagRecords.AddRange(
+            new FlagSoftDeleteRecord
+            {
+                Id = suppressedWithStepsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                Version = 1,
+            },
+            new FlagSoftDeleteRecord
+            {
+                Id = allowedWithStepsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                Version = 1,
+            }
+        );
+        await context.SaveChangesAsync();
+
+        await ExecuteSqlAsync(
+            db.MigratorConnectionString,
+            $"""
+            CREATE OR REPLACE FUNCTION public.suppress_flag_soft_delete() RETURNS trigger AS $$
+            BEGIN
+                IF OLD.id IN ('{suppressedWithStepsId:D}'::uuid, '{suppressedNoStepsId:D}'::uuid) THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+
+            CREATE TRIGGER trg_suppress_flag_soft_delete
+            BEFORE UPDATE ON public.flag_records
+            FOR EACH ROW EXECUTE FUNCTION public.suppress_flag_soft_delete();
+            """
+        );
+
+        var options = CreateOptions(batchSize: 50);
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var entity = registry.Entities.Single(e => e.EntityType == typeof(FlagSoftDeleteRecord));
+        var writer = SoftDeleteWriters.FlagAndTimestamp(
+            nameof(FlagSoftDeleteRecord.IsDeleted),
+            nameof(FlagSoftDeleteRecord.DeletedAt)
+        );
+        var assignments = writer.GetAssignments(
+            new ColumnAssignmentContext(entity.EntityType, entity.Category, null, _asOf)
+        );
+
+        // 1. With IRetentionStep<TEntity>
+        var runId1 = Guid.NewGuid();
+        await SeedRunRowAsync(db.MigratorConnectionString, runId1);
+        var stepObserved = new List<(Guid Id, bool IsDeleted)>();
+        var stepExecutor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<FlagSoftDeleteRecord, RecordingFlagStep>(
+                new RecordingFlagStep(stepObserved)
+            ),
+        ]);
+        var storeWithSteps = CreateStore(context, options, stepExecutor);
+
+        var count1 = await storeWithSteps.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId1,
+            null,
+            _asOf,
+            CreateWorkItem(entity, writer.MarkerPropertyName, assignments)
+        );
+
+        count1.Affected.Should().Be(1);
+        stepObserved.Should().Equal((allowedWithStepsId, false));
+        (await ReadRunRowKeysAsync(db.MigratorConnectionString, runId1, entity.EntityId))
+            .Should()
+            .Equal(allowedWithStepsId.ToString("D"));
+
+        context.ChangeTracker.Clear();
+        (await context.FlagRecords.FindAsync(suppressedWithStepsId))!.IsDeleted.Should().BeFalse();
+        (await context.FlagRecords.FindAsync(suppressedWithStepsId))!.DeletedAt.Should().BeNull();
+        (await context.FlagRecords.FindAsync(allowedWithStepsId))!.IsDeleted.Should().BeTrue();
+        (await context.FlagRecords.FindAsync(allowedWithStepsId))!.DeletedAt.Should().Be(_asOf);
+
+        // 2. Without steps (fast atomic UPDATE path)
+        context.FlagRecords.AddRange(
+            new FlagSoftDeleteRecord
+            {
+                Id = suppressedNoStepsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                Version = 1,
+            },
+            new FlagSoftDeleteRecord
+            {
+                Id = allowedNoStepsId,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                Version = 1,
+            }
+        );
+        await context.SaveChangesAsync();
+
+        var runId2 = Guid.NewGuid();
+        await SeedRunRowAsync(db.MigratorConnectionString, runId2);
+        var storeNoSteps = CreateStore(context, options);
+
+        var count2 = await storeNoSteps.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId2,
+            null,
+            _asOf,
+            CreateWorkItem(entity, writer.MarkerPropertyName, assignments)
+        );
+
+        count2.Affected.Should().Be(1);
+        (await ReadRunRowKeysAsync(db.MigratorConnectionString, runId2, entity.EntityId))
+            .Should()
+            .Equal(allowedNoStepsId.ToString("D"));
+
+        context.ChangeTracker.Clear();
+        (await context.FlagRecords.FindAsync(suppressedNoStepsId))!.IsDeleted.Should().BeFalse();
+        (await context.FlagRecords.FindAsync(allowedNoStepsId))!.IsDeleted.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task BeforeUpdateTriggerReturningNull_OnSecondTptTable_RollsBackPartialMutation_AndExcludesSuppressedRows()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        // 701: allowed on both tables
+        // 702: suppressed on tpt_derived_records (2nd updated table) -> must roll back
+        //      tpt_base_records update via savepoint
+        // 703: suppressed on tpt_base_records (1st updated table / marker table) -> must narrow
+        //      before tpt_derived_records updates
+        context.TptDerivedRecords.AddRange(
+            new TptDerivedRecord
+            {
+                Id = 701,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                BaseNote = "allowed",
+                DerivedDeletedAt = null,
+            },
+            new TptDerivedRecord
+            {
+                Id = 702,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                BaseNote = "suppressed-second-table",
+                DerivedDeletedAt = null,
+            },
+            new TptDerivedRecord
+            {
+                Id = 703,
+                ClosedAt = _cutoff.AddDays(-5),
+                IsDeleted = false,
+                BaseNote = "suppressed-first-table",
+                DerivedDeletedAt = null,
+            }
+        );
+        await context.SaveChangesAsync();
+
+        await ExecuteSqlAsync(
+            db.MigratorConnectionString,
+            """
+            CREATE OR REPLACE FUNCTION public.suppress_tpt_base() RETURNS trigger AS $$
+            BEGIN
+                IF OLD."Id" = 703 THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+
+            CREATE TRIGGER trg_suppress_tpt_base
+            BEFORE UPDATE ON public.tpt_base_records
+            FOR EACH ROW EXECUTE FUNCTION public.suppress_tpt_base();
+
+            CREATE OR REPLACE FUNCTION public.suppress_tpt_derived() RETURNS trigger AS $$
+            BEGIN
+                IF OLD."Id" = 702 THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+
+            CREATE TRIGGER trg_suppress_tpt_derived
+            BEFORE UPDATE ON public.tpt_derived_records
+            FOR EACH ROW EXECUTE FUNCTION public.suppress_tpt_derived();
+            """
+        );
+
+        var options = CreateOptions(batchSize: 50);
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var tptDerivedEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(TptDerivedRecord)
+        );
+        var runId = Guid.NewGuid();
+        await SeedRunRowAsync(db.MigratorConnectionString, runId);
+
+        var stepObserved = new List<(int Id, bool IsDeleted, DateTimeOffset? DerivedDeletedAt)>();
+        var stepExecutor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<TptDerivedRecord, RecordingTptDerivedStep>(
+                new RecordingTptDerivedStep(stepObserved)
+            ),
+        ]);
+        var store = CreateStore(context, options, stepExecutor);
+
+        // Intentionally list DerivedDeletedAt (owning table) before IsDeleted (ancestor marker
+        // table) to also verify that TPT SoftDelete orders the marker-column table group first.
+        var count = await store.ExecuteEntityAsync(
+            registry.CohortSchema,
+            runId,
+            null,
+            _asOf,
+            CreateWorkItem(
+                tptDerivedEntity,
+                nameof(TptDerivedRecord.IsDeleted),
+                [
+                    new ColumnAssignment.Set(nameof(TptDerivedRecord.DerivedDeletedAt), _asOf),
+                    new ColumnAssignment.Set(nameof(TptDerivedRecord.IsDeleted), true),
+                ]
+            )
+        );
+
+        count.Affected.Should().Be(1);
+        stepObserved.Should().Equal((701, false, (DateTimeOffset?)null));
+        (await ReadRunRowKeysAsync(db.MigratorConnectionString, runId, tptDerivedEntity.EntityId))
+            .Should()
+            .Equal("701");
+
+        context.ChangeTracker.Clear();
+        var row701 = await context.TptDerivedRecords.FindAsync(701);
+        row701!.IsDeleted.Should().BeTrue();
+        row701.DerivedDeletedAt.Should().Be(_asOf);
+
+        var row702 = await context.TptDerivedRecords.FindAsync(702);
+        row702!.IsDeleted.Should().BeFalse();
+        row702.DerivedDeletedAt.Should().BeNull();
+
+        var row703 = await context.TptDerivedRecords.FindAsync(703);
+        row703!.IsDeleted.Should().BeFalse();
+        row703.DerivedDeletedAt.Should().BeNull();
+    }
+
     private static async Task WithAccessExclusiveTableLockAsync(
         string connectionString,
         string qualifiedTable,
@@ -1059,7 +1509,8 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         int batchSize = 50,
         TenancyMode tenancyMode = TenancyMode.SingleTenant,
         string? tenantPropertyName = null,
-        TimeSpan? lockTimeout = null
+        TimeSpan? lockTimeout = null,
+        string timeZone = "UTC"
     ) =>
         new(
             tenancyMode: tenancyMode,
@@ -1070,13 +1521,14 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             batchSize: batchSize,
             lockTimeout: lockTimeout ?? TimeSpan.FromSeconds(5),
             schedule: null,
-            timeZone: "UTC"
+            timeZone: timeZone
         );
 
     private static SoftDeleteEntityWorkItem CreateWorkItem(
         RetainedEntityMetadata entity,
         string markerPropertyName,
-        IReadOnlyList<ColumnAssignment> assignments
+        IReadOnlyList<ColumnAssignment> assignments,
+        TimeZoneInfo? timeZone = null
     ) =>
         new(
             entity,
@@ -1084,8 +1536,17 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             _cutoff,
             _cutoffDate,
             markerPropertyName,
-            assignments
+            assignments,
+            timeZone
         );
+
+    private static async Task ExecuteSqlAsync(string connectionString, string sql)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
 
     private static PostgresSoftDeleteBatchStore CreateStore(
         SoftDeleteStoreTestDbContext context,
@@ -1202,7 +1663,8 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
     private sealed class OutboxFlagStep(
         SoftDeleteStoreTestDbContext dbContext,
         string tag,
-        List<bool> observedDeleted
+        List<bool> observedEntityDeleted,
+        List<bool> observedDbDeleted
     ) : IRetentionStep<FlagSoftDeleteRecord>
     {
         public async Task ExecuteAsync(
@@ -1211,7 +1673,13 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             CancellationToken cancellationToken = default
         )
         {
-            observedDeleted.Add(row.IsDeleted);
+            observedEntityDeleted.Add(row.IsDeleted);
+            var dbIsDeleted = await dbContext
+                .FlagRecords.AsNoTracking()
+                .Where(r => r.Id == row.Id)
+                .Select(r => r.IsDeleted)
+                .SingleAsync(cancellationToken);
+            observedDbDeleted.Add(dbIsDeleted);
             dbContext.Outbox.Add(
                 new OutboxEntry
                 {
@@ -1223,6 +1691,35 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
                 }
             );
             await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private sealed class RecordingFlagStep(List<(Guid Id, bool IsDeleted)> observed)
+        : IRetentionStep<FlagSoftDeleteRecord>
+    {
+        public Task ExecuteAsync(
+            FlagSoftDeleteRecord row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((row.Id, row.IsDeleted));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingTptDerivedStep(
+        List<(int Id, bool IsDeleted, DateTimeOffset? DerivedDeletedAt)> observed
+    ) : IRetentionStep<TptDerivedRecord>
+    {
+        public Task ExecuteAsync(
+            TptDerivedRecord row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((row.Id, row.IsDeleted, row.DerivedDeletedAt));
+            return Task.CompletedTask;
         }
     }
 
@@ -1352,6 +1849,58 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
     [RetentionTenantless]
     private sealed class TphAllMarkedChild : TphAllMarkedAbstractBase;
 
+    [Retain("date-flag-records", nameof(ClosedAt))]
+    [RetentionEntityId("11111111-1111-1111-1111-111111111111")]
+    [RetentionTenantless]
+    private sealed class DateOnlySoftDeleteRecord
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset? ClosedAt { get; set; }
+
+        public bool IsDeleted { get; set; }
+
+        public DateOnly? DeletedDate { get; set; }
+    }
+
+    [Retain("date-ts-records", nameof(ClosedAt))]
+    [RetentionEntityId("11111111-1111-1111-1111-111111111112")]
+    [RetentionTenantless]
+    private sealed class DateOnlyTimestampRecord
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset? ClosedAt { get; set; }
+
+        public DateOnly? DeletedDate { get; set; }
+    }
+
+    [Retain("vc-dt-flag-records", nameof(ClosedAt))]
+    [RetentionEntityId("11111111-1111-1111-1111-111111111113")]
+    [RetentionTenantless]
+    private sealed class ConvertedDateTimeSoftDeleteRecord
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset? ClosedAt { get; set; }
+
+        public bool IsDeleted { get; set; }
+
+        public DateTime? DeletedAt { get; set; }
+    }
+
+    [Retain("vc-dt-ts-records", nameof(ClosedAt))]
+    [RetentionEntityId("11111111-1111-1111-1111-111111111114")]
+    [RetentionTenantless]
+    private sealed class ConvertedDateTimeTimestampRecord
+    {
+        public Guid Id { get; set; }
+
+        public DateTimeOffset? ClosedAt { get; set; }
+
+        public DateTime? DeletedAt { get; set; }
+    }
+
     private sealed class OutboxEntry
     {
         public Guid Id { get; set; }
@@ -1380,6 +1929,18 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         public DbSet<TphBaseRecord> TphBaseRecords => Set<TphBaseRecord>();
 
         public DbSet<TphAllMarkedChild> TphAllMarkedChildren => Set<TphAllMarkedChild>();
+
+        public DbSet<DateOnlySoftDeleteRecord> DateOnlyFlagRecords =>
+            Set<DateOnlySoftDeleteRecord>();
+
+        public DbSet<DateOnlyTimestampRecord> DateOnlyTimestampRecords =>
+            Set<DateOnlyTimestampRecord>();
+
+        public DbSet<ConvertedDateTimeSoftDeleteRecord> ConvertedDateTimeFlagRecords =>
+            Set<ConvertedDateTimeSoftDeleteRecord>();
+
+        public DbSet<ConvertedDateTimeTimestampRecord> ConvertedDateTimeTimestampRecords =>
+            Set<ConvertedDateTimeTimestampRecord>();
 
         public DbSet<OutboxEntry> Outbox => Set<OutboxEntry>();
 
@@ -1456,6 +2017,70 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
                 e.HasDiscriminator<string>("kind").HasValue<TphAllMarkedChild>("child");
             });
             modelBuilder.Entity<TphAllMarkedChild>();
+
+            modelBuilder.Entity<DateOnlySoftDeleteRecord>(e =>
+            {
+                e.ToTable("date_flag_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).HasColumnName("id");
+                e.Property(x => x.ClosedAt).HasColumnName("closed_at");
+                e.Property(x => x.IsDeleted).HasColumnName("is_deleted");
+                e.Property(x => x.DeletedDate).HasColumnName("deleted_date").HasColumnType("date");
+            });
+
+            modelBuilder.Entity<DateOnlyTimestampRecord>(e =>
+            {
+                e.ToTable("date_ts_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).HasColumnName("id");
+                e.Property(x => x.ClosedAt).HasColumnName("closed_at");
+                e.Property(x => x.DeletedDate).HasColumnName("deleted_date").HasColumnType("date");
+            });
+
+            modelBuilder.Entity<ConvertedDateTimeSoftDeleteRecord>(e =>
+            {
+                e.ToTable("vc_dt_flag_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).HasColumnName("id");
+                e.Property(x => x.ClosedAt).HasColumnName("closed_at");
+                e.Property(x => x.IsDeleted).HasColumnName("is_deleted");
+                e.Property(x => x.DeletedAt)
+                    .HasColumnName("deleted_at_epoch_ms")
+                    .HasConversion(
+                        v =>
+                            v.HasValue
+                                ? new DateTimeOffset(
+                                    DateTime.SpecifyKind(v.Value, DateTimeKind.Utc)
+                                ).ToUnixTimeMilliseconds()
+                                : (long?)null,
+                        ms =>
+                            ms.HasValue
+                                ? DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).UtcDateTime
+                                : (DateTime?)null
+                    );
+            });
+
+            modelBuilder.Entity<ConvertedDateTimeTimestampRecord>(e =>
+            {
+                e.ToTable("vc_dt_ts_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).HasColumnName("id");
+                e.Property(x => x.ClosedAt).HasColumnName("closed_at");
+                e.Property(x => x.DeletedAt)
+                    .HasColumnName("deleted_at_epoch_ms")
+                    .HasConversion(
+                        v =>
+                            v.HasValue
+                                ? new DateTimeOffset(
+                                    DateTime.SpecifyKind(v.Value, DateTimeKind.Utc)
+                                ).ToUnixTimeMilliseconds()
+                                : (long?)null,
+                        ms =>
+                            ms.HasValue
+                                ? DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).UtcDateTime
+                                : (DateTime?)null
+                    );
+            });
 
             modelBuilder.Entity<OutboxEntry>(e =>
             {

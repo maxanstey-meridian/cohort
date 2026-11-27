@@ -459,7 +459,8 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
 
         var observedSteps =
             new List<(int Id, string? Email, DateTimeOffset? AnonAt, RetentionStrategy Strategy)>();
-        var step = new CapturingTptStep(observedSteps);
+        var observedDbInStep = new List<(int Id, string? Email, DateTimeOffset? AnonAt)>();
+        var step = new CapturingTptStep(context, observedSteps, observedDbInStep);
         var stepExecutor = new RetentionStepBatchExecutor([
             new TypedRetentionStepExecutor<TptAnonBase, CapturingTptStep>(step),
         ]);
@@ -487,8 +488,12 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         baseCount.HeldCount.Should().Be(1);
         baseCount.BlockedCount.Should().Be(0);
 
+        // IRetentionStep<TEntity> receives pre-mutation values while the database already holds
+        // the redacted values inside the same transaction.
         observedSteps.Should().ContainSingle();
-        observedSteps[0].Should().Be((1, null, asOf, RetentionStrategy.Anonymise));
+        observedSteps[0].Should().Be((1, "base1@example.com", null, RetentionStrategy.Anonymise));
+        observedDbInStep.Should().ContainSingle();
+        observedDbInStep[0].Should().Be((1, null, asOf));
 
         // Now sweep the separately-retained TPT child: updates BOTH ancestor (BaseEmail,
         // AnonymisedAt) and owning child table (ChildSecret via PerRowWithOriginalValue factory).
@@ -610,8 +615,8 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         observedTypes
             .Should()
             .BeEquivalentTo([
-                (typeof(TpcAnonAlpha), 10, "tpc:alpha-10"),
-                (typeof(TpcAnonBeta), 10, "tpc:beta-10"),
+                (typeof(TpcAnonAlpha), 10, "alpha-10"),
+                (typeof(TpcAnonBeta), 10, "beta-10"),
             ]);
 
         var alpha10 = await context.TpcAlphas.AsNoTracking().SingleAsync(a => a.Id == 10);
@@ -799,7 +804,14 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
 
         fastPathCount.Affected.Should().Be(1);
         fastPathCount.HeldCount.Should().Be(1);
-        stepOrder.Should().Equal("s1:2:[REDACTED]", "s2:2:[REDACTED]");
+        stepOrder.Should().Equal("s1:2:Retire", "s2:2:Retire");
+
+        var updatedBuiltIn = await context
+            .BuiltInRecords.AsNoTracking()
+            .SingleAsync(r => r.Id == 2);
+        updatedBuiltIn.DisplayName.Should().Be("[REDACTED]");
+        updatedBuiltIn.Email.Should().BeNull();
+        updatedBuiltIn.AnonymisedAt.Should().Be(asOf);
 
         // 2. Static-only factory path (HasAnyFactories == true, PerRowFactoryCount == 0).
         var staticMeta = registry.Entities.Single(e => e.EntityType == typeof(StaticOnlyRecord));
@@ -1394,6 +1406,427 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         tptRow.AnonymisedAt.Should().Be(expectedUtc);
     }
 
+    [Fact]
+    public async Task ExecuteEntityAsync_BeforeUpdateTriggerReturningNull_ExcludesSuppressedRows_AcrossSingleTableFactoryAndMultiTableTpt()
+    {
+        var asOf = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.FromHours(2));
+        var cutoff = asOf.ToUniversalTime().AddDays(-30);
+        var tenantId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+
+        // 1. SingleTable factory path with BEFORE UPDATE trigger returning NULL for Id = 1.
+        context.FactoryRecords.AddRange(
+            new FactoryRecord
+            {
+                Id = 1,
+                TenantId = tenantId,
+                AnchorAt = cutoff.AddDays(-5),
+                BatchToken = "keep-token-1",
+                PerRowAlias = "keep-alias-1",
+                WrappedSecret = new SecretCode("KEEP-1"),
+                OptionalScore = 10,
+                HookTarget = "keep-1",
+                Version = 1,
+            },
+            new FactoryRecord
+            {
+                Id = 2,
+                TenantId = tenantId,
+                AnchorAt = cutoff.AddDays(-5),
+                BatchToken = "orig-token-2",
+                PerRowAlias = "orig-alias-2",
+                WrappedSecret = new SecretCode("RETIRE-2"),
+                OptionalScore = 20,
+                HookTarget = "orig-2",
+                Version = 1,
+            }
+        );
+
+        // 2. Multi-table TPT path (TptAnonExcludedChild updates BOTH anon_tpt_bases and
+        //    anon_tpt_children) with BEFORE UPDATE trigger returning NULL on the SECOND updated
+        //    table (anon_tpt_children) for Id = 10.
+        context.TptExcludedChildren.AddRange(
+            new TptAnonExcludedChild
+            {
+                Id = 10,
+                AnchorAt = cutoff.AddDays(-5),
+                BaseEmail = "suppressed10@example.com",
+                ChildSecret = "suppressed-secret-10",
+            },
+            new TptAnonExcludedChild
+            {
+                Id = 11,
+                AnchorAt = cutoff.AddDays(-5),
+                BaseEmail = "confirmed11@example.com",
+                ChildSecret = "confirmed-secret-11",
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        await context.Database.ExecuteSqlRawAsync(
+            """
+            CREATE OR REPLACE FUNCTION suppress_factory_id_1()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF OLD."Id" = 1 THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+
+            CREATE TRIGGER trg_suppress_factory_id_1
+                BEFORE UPDATE ON "anon_factory_records"
+                FOR EACH ROW
+                EXECUTE FUNCTION suppress_factory_id_1();
+
+            CREATE OR REPLACE FUNCTION suppress_tpt_child_id_10()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF OLD."Id" = 10 THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$;
+
+            CREATE TRIGGER trg_suppress_tpt_child_id_10
+                BEFORE UPDATE ON "anon_tpt_children"
+                FOR EACH ROW
+                EXECUTE FUNCTION suppress_tpt_child_id_10();
+            """
+        );
+
+        var runId = await InsertRunRowAsync(context, asOf.ToUniversalTime());
+        var options = new CohortOptionsBuilder()
+            .MultiTenant(nameof(FactoryRecord.TenantId))
+            .BatchSize(10)
+            .Build();
+        var singleTenantOptions = new CohortOptionsBuilder().SingleTenant().BatchSize(10).Build();
+
+        var services = new ServiceCollection();
+        services.AddSingleton(new RecordingStaticFactory());
+        services.AddSingleton(new RecordingPerRowFactory());
+        services.AddSingleton(new RecordingOriginalValueFactory());
+        services.AddSingleton(new AlwaysNullIntFactory());
+        services.AddSingleton(new PrefixOriginalStringFactory("anon:"));
+        using var provider = services.BuildServiceProvider();
+
+        var observedFactorySteps =
+            new List<(int Id, string Alias, DateTimeOffset? AnonAt, TimeSpan AsOfOffset)>();
+        var observedTptChildSteps =
+            new List<(int Id, string? Email, string Secret, DateTimeOffset? AnonAt)>();
+        var stepExecutor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<FactoryRecord, CapturingFactoryStep>(
+                new CapturingFactoryStep(observedFactorySteps)
+            ),
+            new TypedRetentionStepExecutor<TptAnonExcludedChild, CapturingTptChildStep>(
+                new CapturingTptChildStep(observedTptChildSteps)
+            ),
+        ]);
+
+        // Run SingleTable factory path.
+        var mtRegistry = EfRetentionRegistry.Build(context.Model, options);
+        var factoryMeta = mtRegistry.Entities.Single(e => e.EntityType == typeof(FactoryRecord));
+        var mtStore = CreateStore(context, options, provider, stepExecutor);
+        var factoryCount = await mtStore.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId,
+            asOf,
+            new AnonymiseEntityWorkItem(
+                factoryMeta,
+                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(FactoryRecord.AnonymisedAt),
+                []
+            )
+        );
+
+        factoryCount.Affected.Should().Be(1);
+        (await ReadLoggedRecordKeysAsync(context, runId, _factoryEntityId)).Should().Equal("2");
+        observedFactorySteps.Should().ContainSingle();
+        observedFactorySteps[0].Should().Be((2, "orig-alias-2", null, TimeSpan.FromHours(2)));
+
+        var factoryRows = await context
+            .FactoryRecords.AsNoTracking()
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+        factoryRows[0].PerRowAlias.Should().Be("keep-alias-1");
+        factoryRows[0].AnonymisedAt.Should().BeNull();
+        factoryRows[1].PerRowAlias.Should().StartWith("per-row-");
+        factoryRows[1].AnonymisedAt.Should().Be(asOf.ToUniversalTime());
+
+        // Run multi-table TPT path.
+        var stRegistry = EfRetentionRegistry.Build(context.Model, singleTenantOptions);
+        var tptChildMeta = stRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TptAnonExcludedChild)
+        );
+        var stStore = CreateStore(context, singleTenantOptions, provider, stepExecutor);
+        var tptCount = await stStore.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            asOf,
+            new AnonymiseEntityWorkItem(
+                tptChildMeta,
+                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(TptAnonBase.AnonymisedAt),
+                []
+            )
+        );
+
+        tptCount.Affected.Should().Be(1);
+        (await ReadLoggedRecordKeysAsync(context, runId, tptChildMeta.EntityId))
+            .Should()
+            .Equal("11");
+        observedTptChildSteps.Should().ContainSingle();
+        observedTptChildSteps[0]
+            .Should()
+            .Be((11, "confirmed11@example.com", "confirmed-secret-11", null));
+
+        // Suppressed TPT row (Id = 10) must be untouched on BOTH anon_tpt_bases (marker table)
+        // AND anon_tpt_children (second updated table) — zero partial-table commits.
+        var tptChildren = await context
+            .TptExcludedChildren.AsNoTracking()
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+        tptChildren[0].Id.Should().Be(10);
+        tptChildren[0].BaseEmail.Should().Be("suppressed10@example.com");
+        tptChildren[0].AnonymisedAt.Should().BeNull();
+        tptChildren[0].ChildSecret.Should().Be("suppressed-secret-10");
+
+        tptChildren[1].Id.Should().Be(11);
+        tptChildren[1].BaseEmail.Should().BeNull();
+        tptChildren[1].AnonymisedAt.Should().Be(asOf.ToUniversalTime());
+        tptChildren[1].ChildSecret.Should().Be("anon:confirmed-secret-11");
+    }
+
+    [Fact]
+    public async Task ExecuteEntityAsync_HookOverriddenFactories_AreNeverInvoked_AcrossStaticPerRowAndOriginalValueModes()
+    {
+        var asOf = new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+        var cutoff = asOf.AddDays(-14);
+        var tenantId = Guid.Parse("33333333-3333-3333-3333-333333333333");
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+
+        context.FactoryRecords.AddRange(
+            new FactoryRecord
+            {
+                Id = 1,
+                TenantId = tenantId,
+                AnchorAt = cutoff.AddDays(-5),
+                BatchToken = "orig-1",
+                PerRowAlias = "orig-alias-1",
+                WrappedSecret = new SecretCode("ORIG-1"),
+                OptionalScore = 10,
+                HookTarget = "orig-hook-1",
+                Version = 1,
+            },
+            new FactoryRecord
+            {
+                Id = 2,
+                TenantId = tenantId,
+                AnchorAt = cutoff.AddDays(-3),
+                BatchToken = "orig-2",
+                PerRowAlias = "orig-alias-2",
+                WrappedSecret = new SecretCode("ORIG-2"),
+                OptionalScore = 20,
+                HookTarget = "orig-hook-2",
+                Version = 1,
+            }
+        );
+        context.TptExcludedChildren.Add(
+            new TptAnonExcludedChild
+            {
+                Id = 100,
+                AnchorAt = cutoff.AddDays(-5),
+                BaseEmail = "tpt-hook@example.com",
+                ChildSecret = "orig-tpt-secret",
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var runId = await InsertRunRowAsync(context, asOf);
+        var mtOptions = new CohortOptionsBuilder()
+            .MultiTenant(nameof(FactoryRecord.TenantId))
+            .BatchSize(10)
+            .Build();
+        var stOptions = new CohortOptionsBuilder().SingleTenant().BatchSize(10).Build();
+
+        var staticFactory = new RecordingStaticFactory();
+        var perRowFactory = new RecordingPerRowFactory();
+        var originalValueFactory = new RecordingOriginalValueFactory();
+        var nullScoreFactory = new AlwaysNullIntFactory();
+        var tptChildFactory = new CountingPrefixOriginalStringFactory("anon:");
+
+        var services = new ServiceCollection();
+        services.AddSingleton(staticFactory);
+        services.AddSingleton(perRowFactory);
+        services.AddSingleton(originalValueFactory);
+        services.AddSingleton(nullScoreFactory);
+        services.AddSingleton<PrefixOriginalStringFactory>(tptChildFactory);
+        using var provider = services.BuildServiceProvider();
+
+        // SingleTable: hook overrides Static (BatchToken), PerRow (PerRowAlias), and
+        // PerRowWithOriginalValue (WrappedSecret), leaving OptionalScore non-overridden.
+        var mtRegistry = EfRetentionRegistry.Build(context.Model, mtOptions);
+        var factoryMeta = mtRegistry.Entities.Single(e => e.EntityType == typeof(FactoryRecord));
+        var mtStore = CreateStore(context, mtOptions, provider);
+
+        var count = await mtStore.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId,
+            asOf,
+            new AnonymiseEntityWorkItem(
+                factoryMeta,
+                new RetentionRule(RetentionPeriod.FromDays(14), RetentionStrategy.Anonymise),
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(FactoryRecord.AnonymisedAt),
+                [
+                    new ColumnAssignment.Set(nameof(FactoryRecord.BatchToken), "hook-static"),
+                    new ColumnAssignment.Set(nameof(FactoryRecord.PerRowAlias), "hook-perrow"),
+                    new ColumnAssignment.Set(
+                        nameof(FactoryRecord.WrappedSecret),
+                        new SecretCode("HOOK-ORIG")
+                    ),
+                ]
+            )
+        );
+
+        count.Affected.Should().Be(2);
+        staticFactory.Calls.Should().BeEmpty();
+        perRowFactory.Calls.Should().BeEmpty();
+        originalValueFactory.Calls.Should().BeEmpty();
+        nullScoreFactory.CallCount.Should().Be(2);
+
+        var factoryRows = await context
+            .FactoryRecords.AsNoTracking()
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+        factoryRows
+            .Should()
+            .OnlyContain(r =>
+                r.BatchToken == "hook-static"
+                && r.PerRowAlias == "hook-perrow"
+                && r.WrappedSecret == new SecretCode("HOOK-ORIG")
+                && r.OptionalScore == null
+                && r.AnonymisedAt == asOf
+            );
+
+        // TPT: hook overrides PerRowWithOriginalValue (ChildSecret) -> factory is never invoked.
+        var stRegistry = EfRetentionRegistry.Build(context.Model, stOptions);
+        var tptChildMeta = stRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TptAnonExcludedChild)
+        );
+        var stStore = CreateStore(context, stOptions, provider);
+
+        var tptCount = await stStore.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            asOf,
+            new AnonymiseEntityWorkItem(
+                tptChildMeta,
+                new RetentionRule(RetentionPeriod.FromDays(14), RetentionStrategy.Anonymise),
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(TptAnonBase.AnonymisedAt),
+                [new ColumnAssignment.Set(nameof(TptAnonExcludedChild.ChildSecret), "hook-tpt")]
+            )
+        );
+
+        tptCount.Affected.Should().Be(1);
+        tptChildFactory.CallCount.Should().Be(0);
+
+        var tptRow = await context.TptExcludedChildren.AsNoTracking().SingleAsync(r => r.Id == 100);
+        tptRow.BaseEmail.Should().BeNull();
+        tptRow.ChildSecret.Should().Be("hook-tpt");
+        tptRow.AnonymisedAt.Should().Be(asOf);
+    }
+
+    [Fact]
+    public async Task ExecuteEntityAsync_FactoryReturningNullForArrayAndPrecisionQualifiedColumns_SucceedsEndToEnd()
+    {
+        var asOf = new DateTimeOffset(2026, 12, 10, 8, 0, 0, TimeSpan.Zero);
+        var cutoff = asOf.AddDays(-30);
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+
+        context.NullableTypedColumnsRecords.Add(
+            new NullableTypedColumnsRecord
+            {
+                Id = 1,
+                AnchorAt = cutoff.AddDays(-5),
+                Tags = ["alpha", "beta"],
+                ShortCode = "ABC-123",
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var runId = await InsertRunRowAsync(context, asOf);
+        var options = new CohortOptionsBuilder().SingleTenant().BatchSize(10).Build();
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var entityMeta = registry.Entities.Single(e =>
+            e.EntityType == typeof(NullableTypedColumnsRecord)
+        );
+
+        var nullFactory = new AlwaysNullIntFactory();
+        using var emptyProvider = new ServiceCollection().BuildServiceProvider();
+        var store = CreateStore(context, options, emptyProvider);
+
+        // Also exercises pre-resolved ResolvedFactories on AnonymiseEntityWorkItem.
+        var count = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            asOf,
+            new AnonymiseEntityWorkItem(
+                entityMeta,
+                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(NullableTypedColumnsRecord.AnonymisedAt),
+                [],
+                TimeZone: TimeZoneInfo.Utc,
+                ResolvedFactories: new Dictionary<Type, IAnonymiseValueFactory>
+                {
+                    [typeof(AlwaysNullIntFactory)] = nullFactory,
+                }
+            )
+        );
+
+        count.Affected.Should().Be(1);
+        nullFactory.CallCount.Should().Be(2);
+
+        var updated = await context
+            .NullableTypedColumnsRecords.AsNoTracking()
+            .SingleAsync(r => r.Id == 1);
+        updated.Tags.Should().BeNull();
+        updated.ShortCode.Should().BeNull();
+        updated.AnonymisedAt.Should().Be(asOf);
+    }
+
     private static PostgresAnonymiseBatchStore CreateStore(
         AnonymiseStoreTestDbContext context,
         CohortOptions options,
@@ -1670,25 +2103,73 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         }
     }
 
-    private sealed class PrefixOriginalStringFactory(string prefix) : IAnonymiseValueFactory
+    private class PrefixOriginalStringFactory(string prefix) : IAnonymiseValueFactory
     {
         public AnonymiseFactoryExecutionMode ExecutionMode =>
             AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
 
-        public object? Create(AnonymiseValueContext context) => $"{prefix}{context.OriginalValue}";
+        public virtual object? Create(AnonymiseValueContext context) =>
+            $"{prefix}{context.OriginalValue}";
+    }
+
+    private sealed class CountingPrefixOriginalStringFactory(string prefix)
+        : PrefixOriginalStringFactory(prefix)
+    {
+        public int CallCount { get; private set; }
+
+        public override object? Create(AnonymiseValueContext context)
+        {
+            CallCount++;
+            return base.Create(context);
+        }
     }
 
     private sealed class CapturingTptStep(
-        List<(int Id, string? Email, DateTimeOffset? AnonAt, RetentionStrategy Strategy)> observed
+        AnonymiseStoreTestDbContext dbContext,
+        List<(int Id, string? Email, DateTimeOffset? AnonAt, RetentionStrategy Strategy)> observed,
+        List<(int Id, string? Email, DateTimeOffset? AnonAt)> observedDb
     ) : IRetentionStep<TptAnonBase>
     {
-        public Task ExecuteAsync(
+        public async Task ExecuteAsync(
             TptAnonBase row,
             RetirementStepContext context,
             CancellationToken cancellationToken = default
         )
         {
             observed.Add((row.Id, row.BaseEmail, row.AnonymisedAt, context.Strategy));
+            var dbRow = await dbContext
+                .TptBases.AsNoTracking()
+                .SingleAsync(b => b.Id == row.Id, cancellationToken);
+            observedDb.Add((dbRow.Id, dbRow.BaseEmail, dbRow.AnonymisedAt));
+        }
+    }
+
+    private sealed class CapturingFactoryStep(
+        List<(int Id, string Alias, DateTimeOffset? AnonAt, TimeSpan AsOfOffset)> observed
+    ) : IRetentionStep<FactoryRecord>
+    {
+        public Task ExecuteAsync(
+            FactoryRecord row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((row.Id, row.PerRowAlias, row.AnonymisedAt, context.At.Offset));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class CapturingTptChildStep(
+        List<(int Id, string? Email, string Secret, DateTimeOffset? AnonAt)> observed
+    ) : IRetentionStep<TptAnonExcludedChild>
+    {
+        public Task ExecuteAsync(
+            TptAnonExcludedChild row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((row.Id, row.BaseEmail, row.ChildSecret, row.AnonymisedAt));
             return Task.CompletedTask;
         }
     }
@@ -1883,6 +2364,24 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public DateOnly? AnonymisedOn { get; set; }
     }
 
+    [Retain("anon-nullable-typed", nameof(AnchorAt))]
+    [RetentionEntityId("a4000000-0000-0000-0000-000000000010")]
+    private sealed class NullableTypedColumnsRecord
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset? AnchorAt { get; set; }
+
+        [AnonymiseWith(typeof(AlwaysNullIntFactory))]
+        public string[]? Tags { get; set; }
+
+        [AnonymiseWith(typeof(AlwaysNullIntFactory))]
+        public string? ShortCode { get; set; }
+
+        [RetentionAnonymisedAt]
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
     private sealed class AnonymiseStoreTestDbContext(
         DbContextOptions<AnonymiseStoreTestDbContext> options
     ) : DbContext(options)
@@ -1904,6 +2403,9 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public DbSet<TphAnonRoot> TphRoots => Set<TphAnonRoot>();
 
         public DbSet<TemporalRecord> TemporalRecords => Set<TemporalRecord>();
+
+        public DbSet<NullableTypedColumnsRecord> NullableTypedColumnsRecords =>
+            Set<NullableTypedColumnsRecord>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -1989,6 +2491,16 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
                 e.Property(x => x.Id).ValueGeneratedNever();
                 e.Property(x => x.ConvertedSeenAt).HasConversion(wrappedTimestampConverter);
                 e.Property(x => x.AnonymisedOn).HasColumnName("anonymised_on");
+            });
+
+            modelBuilder.Entity<NullableTypedColumnsRecord>(e =>
+            {
+                e.ToTable("anon_nullable_typed_records");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.Property(x => x.Tags).HasColumnType("varchar(50)[]");
+                e.Property(x => x.ShortCode).HasColumnType("varchar(50)");
+                e.Property(x => x.AnonymisedAt).HasColumnName("anonymised_at");
             });
         }
     }

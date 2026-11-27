@@ -4,7 +4,10 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Domain;
+using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -4401,6 +4404,282 @@ public sealed class PurgeSqlParityTests(
         }
     }
 
+    [Fact]
+    public async Task Purge_before_delete_trigger_returning_null_excludes_suppressed_rows_from_run_rows_steps_and_tpt_partial_deletes_and_preserves_asOf_offset()
+    {
+        var callerOffset = TimeSpan.FromHours(2);
+        var asOf = new DateTimeOffset(2026, 6, 30, 14, 30, 0, callerOffset);
+        var dueAnchor = asOf.ToUniversalTime().AddDays(-20);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+        var cutoffUtc = asOf.ToUniversalTime().AddDays(-10);
+        var cutoffDate = DateOnly.FromDateTime(cutoffUtc.UtcDateTime);
+
+        // 1. SingleTable Purge with BEFORE DELETE trigger returning NULL on row 2, an
+        //    IRetentionStep<TimestampParityRow>, and a non-UTC asOf offset.
+        var singleTableObserved = new List<(int Id, DateTimeOffset AsOf)>();
+        await using (
+            var singleHost = await CreateHostAsync<ParityDbContext>(
+                new StaticRuleProvider(("parity-ts", rule)),
+                options => options.SingleTenant(),
+                clock: new FixedTimeProvider(asOf.ToUniversalTime()),
+                configureServices: services =>
+                {
+                    services.AddSingleton(singleTableObserved);
+                    services.AddRetirementStep<TimestampParityRow, RecordingTimestampPurgeStep>();
+                }
+            )
+        )
+        {
+            singleHost
+                .Context.Set<TimestampParityRow>()
+                .AddRange([
+                    new TimestampParityRow { Id = 1, Anchor = dueAnchor },
+                    new TimestampParityRow { Id = 2, Anchor = dueAnchor },
+                ]);
+            await singleHost.Context.SaveChangesAsync();
+
+            await ExecuteSqlAsync(
+                singleHost.Database.MigratorConnectionString,
+                """
+                CREATE FUNCTION public.suppress_parity_ts_row_2()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF OLD."Id" = 2 THEN
+                        RETURN NULL;
+                    END IF;
+                    RETURN OLD;
+                END;
+                $$;
+                CREATE TRIGGER trg_suppress_parity_ts_row_2
+                BEFORE DELETE ON public.parity_timestamp_rows
+                FOR EACH ROW
+                EXECUTE FUNCTION public.suppress_parity_ts_row_2();
+                """
+            );
+
+            var readiness = singleHost.Services.GetRequiredService<ICohortReadiness>();
+            var ledger = singleHost.Services.GetRequiredService<IRetentionRunLedger>();
+            var purgeStore = singleHost.Services.GetRequiredService<IPurgeBatchStore>();
+
+            var registry = await readiness.EnsureReadyAsync();
+            var entity = registry.Entities.Single(e => e.EntityType == typeof(TimestampParityRow));
+            var runId = await ledger.BeginRunAsync(
+                registry.CohortSchema,
+                tenantId: null,
+                "sweep",
+                asOf.ToUniversalTime()
+            );
+
+            var count = await purgeStore.ExecuteEntityAsync(
+                registry.CohortSchema,
+                runId,
+                tenantId: null,
+                asOf,
+                new PurgeEntityWorkItem(entity, rule, cutoffUtc, cutoffDate, BlockingPaths: [])
+            );
+
+            count.Affected.Should().Be(1);
+
+            (
+                await ReadRemainingIdsAsync(
+                    singleHost.Database.AdminConnectionString,
+                    "public",
+                    "parity_timestamp_rows"
+                )
+            )
+                .Should()
+                .Equal(2);
+
+            (
+                await ReadRunRowKeysAsync(
+                    singleHost.Database.AdminConnectionString,
+                    "public",
+                    runId,
+                    entity.EntityId
+                )
+            )
+                .Should()
+                .Equal("1");
+
+            singleTableObserved.Should().ContainSingle();
+            singleTableObserved[0].Id.Should().Be(1);
+            singleTableObserved[0].AsOf.Should().Be(asOf);
+            singleTableObserved[0].AsOf.Offset.Should().Be(callerOffset);
+        }
+
+        // 2. TPT Purge with BEFORE DELETE triggers returning NULL on both the owning table (row 2)
+        //    and an owned descendant table (row 4), an IRetentionStep<TptParityBase>, and a
+        //    non-UTC asOf offset — proving zero partial TPT descendant deletes and exact
+        //    RETURNING-driven run-rows, step execution, and asOf offset preservation.
+        var tptObserved = new List<(int Id, DateTimeOffset AsOf)>();
+        await using (
+            var tptHost = await CreateHostAsync<TptDualMarkedParityDbContext>(
+                new StaticRuleProvider(("parity-tpt-base", rule)),
+                options => options.SingleTenant(),
+                clock: new FixedTimeProvider(asOf.ToUniversalTime()),
+                configureServices: services =>
+                {
+                    services.AddSingleton(tptObserved);
+                    services.AddRetirementStep<TptParityBase, RecordingTptBasePurgeStep>();
+                }
+            )
+        )
+        {
+            tptHost
+                .Context.Set<TptParityBase>()
+                .AddRange([
+                    new TptParityBase { Id = 1, Anchor = dueAnchor },
+                    new TptParityUnmarkedChild
+                    {
+                        Id = 2,
+                        Anchor = dueAnchor,
+                        Note = "suppressed-on-base",
+                    },
+                    new TptParityUnmarkedChild
+                    {
+                        Id = 3,
+                        Anchor = dueAnchor,
+                        Note = "confirmed-derived",
+                    },
+                    new TptParityUnmarkedChild
+                    {
+                        Id = 4,
+                        Anchor = dueAnchor,
+                        Note = "suppressed-on-descendant",
+                    },
+                ]);
+            await tptHost.Context.SaveChangesAsync();
+
+            await ExecuteSqlAsync(
+                tptHost.Database.MigratorConnectionString,
+                """
+                CREATE FUNCTION public.suppress_tpt_base_row_2()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF OLD."Id" = 2 THEN
+                        RETURN NULL;
+                    END IF;
+                    RETURN OLD;
+                END;
+                $$;
+                CREATE TRIGGER trg_suppress_tpt_base_row_2
+                BEFORE DELETE ON public.parity_tpt_bases
+                FOR EACH ROW
+                EXECUTE FUNCTION public.suppress_tpt_base_row_2();
+
+                CREATE FUNCTION public.suppress_tpt_desc_row_4()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    IF OLD."Id" = 4 THEN
+                        RETURN NULL;
+                    END IF;
+                    RETURN OLD;
+                END;
+                $$;
+                CREATE TRIGGER trg_suppress_tpt_desc_row_4
+                BEFORE DELETE ON public.parity_tpt_unmarked_children
+                FOR EACH ROW
+                EXECUTE FUNCTION public.suppress_tpt_desc_row_4();
+                """
+            );
+
+            var readiness = tptHost.Services.GetRequiredService<ICohortReadiness>();
+            var ledger = tptHost.Services.GetRequiredService<IRetentionRunLedger>();
+            var purgeStore = tptHost.Services.GetRequiredService<IPurgeBatchStore>();
+
+            var registry = await readiness.EnsureReadyAsync();
+            var entity = registry.Entities.Single(e => e.EntityType == typeof(TptParityBase));
+            var runId = await ledger.BeginRunAsync(
+                registry.CohortSchema,
+                tenantId: null,
+                "sweep",
+                asOf.ToUniversalTime()
+            );
+
+            var count = await purgeStore.ExecuteEntityAsync(
+                registry.CohortSchema,
+                runId,
+                tenantId: null,
+                asOf,
+                new PurgeEntityWorkItem(entity, rule, cutoffUtc, cutoffDate, BlockingPaths: [])
+            );
+
+            count.Affected.Should().Be(2);
+
+            (
+                await ReadRemainingIdsAsync(
+                    tptHost.Database.AdminConnectionString,
+                    "public",
+                    "parity_tpt_bases"
+                )
+            )
+                .Should()
+                .Equal(2, 4);
+
+            (
+                await ReadRemainingIdsAsync(
+                    tptHost.Database.AdminConnectionString,
+                    "public",
+                    "parity_tpt_unmarked_children"
+                )
+            )
+                .Should()
+                .Equal(2, 4);
+
+            (
+                await ReadRunRowKeysAsync(
+                    tptHost.Database.AdminConnectionString,
+                    "public",
+                    runId,
+                    entity.EntityId
+                )
+            )
+                .Should()
+                .Equal("1", "3");
+
+            tptObserved.Select(x => x.Id).Should().Equal(1, 3);
+            tptObserved.Should().OnlyContain(x => x.AsOf == asOf && x.AsOf.Offset == callerOffset);
+        }
+    }
+
+    [Fact]
+    public async Task TptSqlPlanBuilder_ResolveTptTableAlias_throws_for_unmatched_table()
+    {
+        await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
+            new StaticRuleProvider(),
+            options => options.SingleTenant()
+        );
+
+        var readiness = host.Services.GetRequiredService<ICohortReadiness>();
+        var registry = await readiness.EnsureReadyAsync();
+        var entity = registry.Entities.Single(e => e.EntityType == typeof(TptParityMarkedChild));
+        var hierarchy = entity.TptHierarchy!;
+
+        TptSqlPlanBuilder
+            .ResolveTptTableAlias(entity, hierarchy, entity.Schema, entity.TableName)
+            .Should()
+            .Be("t");
+        TptSqlPlanBuilder
+            .ResolveTptTableAlias(
+                entity,
+                hierarchy,
+                hierarchy.AncestorTables[0].Schema,
+                hierarchy.AncestorTables[0].TableName
+            )
+            .Should()
+            .Be("a0");
+
+        var act = () =>
+            TptSqlPlanBuilder.ResolveTptTableAlias(entity, hierarchy, "public", "unrelated_table");
+        act.Should().Throw<InvalidOperationException>();
+    }
+
     private static bool IsHoldActive(HoldKind hold) =>
         hold is HoldKind.ActiveIndefinite or HoldKind.ActiveFuture;
 
@@ -4481,7 +4760,8 @@ public sealed class PurgeSqlParityTests(
         IRetentionRuleProvider? ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
         TimeProvider? clock = null,
-        IRetentionExecutionScope? executionScope = null
+        IRetentionExecutionScope? executionScope = null,
+        Action<IServiceCollection>? configureServices = null
     )
         where TContext : DbContext
     {
@@ -4506,6 +4786,7 @@ public sealed class PurgeSqlParityTests(
         }
 
         services.AddCohort<TContext>(configureOptions);
+        configureServices?.Invoke(services);
 
         var provider = services.BuildServiceProvider();
         var scope = provider.CreateAsyncScope();
@@ -4569,6 +4850,37 @@ public sealed class PurgeSqlParityTests(
         await cmd.ExecuteNonQueryAsync();
     }
 
+    private static async Task<List<string>> ReadRunRowKeysAsync(
+        string connectionString,
+        string cohortSchema,
+        Guid runId,
+        Guid entityId
+    )
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            $"""
+            SELECT record_key
+            FROM "{cohortSchema}"."{CohortTableSchema.RetentionRunRowsTable}"
+            WHERE run_id = @runId AND entity_id = @entityId
+            ORDER BY record_key ASC;
+            """,
+            conn
+        );
+        cmd.Parameters.AddWithValue("runId", runId);
+        cmd.Parameters.AddWithValue("entityId", entityId);
+
+        var keys = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            keys.Add(reader.GetString(0));
+        }
+
+        return keys;
+    }
+
     private enum HoldKind
     {
         None,
@@ -4592,6 +4904,8 @@ public sealed class PurgeSqlParityTests(
 
         public TContext Context { get; } = context;
 
+        public IServiceProvider Services => scope.ServiceProvider;
+
         public IRetentionSweep Sweep => scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
 
         public IRetentionHolds Holds => scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
@@ -4601,6 +4915,34 @@ public sealed class PurgeSqlParityTests(
             await scope.DisposeAsync();
             await Provider.DisposeAsync();
             await Database.DisposeAsync();
+        }
+    }
+
+    private sealed class RecordingTimestampPurgeStep(List<(int Id, DateTimeOffset At)> observed)
+        : IRetentionStep<TimestampParityRow>
+    {
+        public Task ExecuteAsync(
+            TimestampParityRow entity,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((entity.Id, context.At));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingTptBasePurgeStep(List<(int Id, DateTimeOffset At)> observed)
+        : IRetentionStep<TptParityBase>
+    {
+        public Task ExecuteAsync(
+            TptParityBase entity,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            observed.Add((entity.Id, context.At));
+            return Task.CompletedTask;
         }
     }
 

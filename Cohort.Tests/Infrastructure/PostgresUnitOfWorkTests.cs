@@ -793,6 +793,113 @@ public sealed class PostgresUnitOfWorkTests(
     }
 
     [Fact]
+    public async Task RawSqlBeginTransaction_EnlistsViaSavepointRestoresLockTimeoutAndPreservesCallerCommitAndRollback()
+    {
+        await using var db = await CreateTestDatabaseAsync();
+        await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
+        await connection.OpenAsync();
+        await using var context = CreateDbContext(connection);
+
+        var idCaller = Guid.NewGuid();
+        var idCommitted = Guid.NewGuid();
+        var idRolledBack = Guid.NewGuid();
+        var idCallerRolledBack = Guid.NewGuid();
+
+        // 1. Caller commits raw SQL BEGIN transaction after UoW commit and UoW rollback.
+        await ExecuteNonQueryAsync(connection, null, "BEGIN;");
+        await ExecuteNonQueryAsync(connection, null, "SET LOCAL lock_timeout = '4300ms';");
+        await InsertItemAsync(connection, null, idCaller, "raw-sql-caller");
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeFalse();
+
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromMilliseconds(160)
+                )
+            )
+            {
+                uow.HasCallerTransaction.Should().BeTrue();
+                uow.Transaction.Should().BeNull();
+                (await ReadLockTimeoutAsync(uow.Connection, uow.Transaction)).Should().Be("160ms");
+                await InsertItemAsync(
+                    uow.Connection,
+                    uow.Transaction,
+                    idCommitted,
+                    "raw-sql-uow-commit"
+                );
+                await uow.CommitAsync();
+            }
+
+            (await ReadLockTimeoutAsync(connection, null)).Should().Be("4300ms");
+
+            // Not visible externally until caller commits.
+            (await ReadItemLabelsAsync(db.MigratorConnectionString)).Should().BeEmpty();
+
+            await using (
+                var uow = await PostgresUnitOfWork.BeginAsync(
+                    context,
+                    lease,
+                    TimeSpan.FromMilliseconds(185)
+                )
+            )
+            {
+                uow.HasCallerTransaction.Should().BeTrue();
+                uow.Transaction.Should().BeNull();
+                (await ReadLockTimeoutAsync(uow.Connection, uow.Transaction)).Should().Be("185ms");
+                await InsertItemAsync(
+                    uow.Connection,
+                    uow.Transaction,
+                    idRolledBack,
+                    "raw-sql-uow-rollback"
+                );
+                await uow.RollbackAsync();
+            }
+
+            (await ReadLockTimeoutAsync(connection, null)).Should().Be("4300ms");
+        }
+
+        // Still uncommitted until caller issues COMMIT.
+        (await ReadItemLabelsAsync(db.MigratorConnectionString)).Should().BeEmpty();
+
+        await ExecuteNonQueryAsync(connection, null, "COMMIT;");
+
+        var labels = await ReadItemLabelsAsync(db.MigratorConnectionString);
+        labels.Should().ContainKey(idCaller).WhoseValue.Should().Be("raw-sql-caller");
+        labels.Should().ContainKey(idCommitted).WhoseValue.Should().Be("raw-sql-uow-commit");
+        labels.Should().NotContainKey(idRolledBack);
+
+        // 2. Caller rolls back raw SQL BEGIN transaction after UoW commit.
+        await ExecuteNonQueryAsync(connection, null, "BEGIN;");
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            await using var uow = await PostgresUnitOfWork.BeginAsync(
+                context,
+                lease,
+                TimeSpan.FromMilliseconds(160)
+            );
+            uow.HasCallerTransaction.Should().BeTrue();
+            await InsertItemAsync(
+                uow.Connection,
+                uow.Transaction,
+                idCallerRolledBack,
+                "raw-sql-caller-rollback"
+            );
+            await uow.CommitAsync();
+        }
+
+        await ExecuteNonQueryAsync(connection, null, "ROLLBACK;");
+
+        connection.State.Should().Be(ConnectionState.Open);
+        var labelsAfterRollback = await ReadItemLabelsAsync(db.MigratorConnectionString);
+        labelsAfterRollback.Should().NotContainKey(idCallerRolledBack);
+    }
+
+    [Fact]
     public void TryCreateErasureSubjectParameter_CoercesCompatibleTypesAndRejectsIncompatibleOnes()
     {
         var subjectGuid = Guid.Parse("11111111-2222-3333-4444-555555555555");

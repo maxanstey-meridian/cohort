@@ -136,6 +136,21 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
                 .ConfigureAwait(false);
         }
 
+        if (
+            !lease.OpenedByCohort
+            && await HasActiveCallerTransactionAsync(dbContext, lease, cancellationToken)
+                .ConfigureAwait(false)
+        )
+        {
+            return await BeginInCallerTransactionAsync(
+                    connection,
+                    transaction: null,
+                    lockTimeout,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+
         NpgsqlTransaction? ownedTransaction;
         try
         {

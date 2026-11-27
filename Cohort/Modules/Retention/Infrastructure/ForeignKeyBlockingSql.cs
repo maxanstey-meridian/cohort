@@ -375,7 +375,7 @@ internal static class ForeignKeyBlockingSql
         return false;
     }
 
-    private static void AppendColumnJoin(
+    internal static void AppendColumnJoin(
         StringBuilder builder,
         string childAlias,
         IReadOnlyList<string> childColumns,
@@ -409,7 +409,7 @@ internal static class ForeignKeyBlockingSql
         string.Equals(schemaA, schemaB, StringComparison.Ordinal)
         && string.Equals(tableA, tableB, StringComparison.Ordinal);
 
-    private static void AppendPartitionSubtreeFilter(
+    internal static void AppendPartitionSubtreeFilter(
         StringBuilder builder,
         string targetAlias,
         string targetSchema,

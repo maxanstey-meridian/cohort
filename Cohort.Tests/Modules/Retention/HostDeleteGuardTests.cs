@@ -65,6 +65,9 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     private static readonly Guid _tpcBaseEntityId = Guid.Parse(
         "6a000000-0000-0000-0000-00000000000f"
     );
+    private static readonly Guid _tptOwnedBaseEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000010"
+    );
 
     [Fact]
     public async Task Jurisdiction_dependent_legal_min_forwards_TenantContext_verbatim_and_protects_UK_while_executing_US()
@@ -1197,6 +1200,230 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             .Be(HostDeleteOutcome.Executed);
     }
 
+    [Fact]
+    public async Task Self_referencing_cascade_locks_concurrently_updated_and_inserted_descendants_across_check_and_delete()
+    {
+        var provider = new StaticRuleProvider(
+            (
+                "hd-self-node",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var updatedOldAnchor = _fixedNow.AddDays(-59);
+        var recentAnchor = _fixedNow.AddDays(-1);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<SelfRefDbContext>(
+            provider,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(10)),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<SelfRefNode>()
+                    .AddRange([
+                        new SelfRefNode
+                        {
+                            Id = 1,
+                            ParentId = null,
+                            Anchor = oldAnchor,
+                        },
+                        new SelfRefNode
+                        {
+                            Id = 2,
+                            ParentId = 1,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        // Actor A updates node 2 (moving its ctid once committed) and inserts node 3 under node 2,
+        // holding its transaction open so Actor B's first recursive findCmd sees only node 2 at its
+        // old ctid and Actor B's lockCmd blocks on node 2.
+        await using var actorAConn = new NpgsqlConnection(
+            scenario.Database.MigratorConnectionString
+        );
+        await actorAConn.OpenAsync();
+        await using var actorATx = await actorAConn.BeginTransactionAsync();
+
+        await using (
+            var updateNode2 = new NpgsqlCommand(
+                """UPDATE public.hd_self_nodes SET "Anchor" = @anchor WHERE "Id" = 2;""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            updateNode2.Parameters.AddWithValue("anchor", updatedOldAnchor);
+            (await updateNode2.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        await using (
+            var insertNode3 = new NpgsqlCommand(
+                """INSERT INTO public.hd_self_nodes ("Id", "ParentId", "Anchor") VALUES (3, 2, @anchor);""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            insertNode3.Parameters.AddWithValue("anchor", oldAnchor);
+            (await insertNode3.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        var enteredDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+
+        // Actor B runs IHostDeleteGuard on node 1. It locks node 1, discovers node 2 at its old
+        // ctid, and blocks in lockCmd waiting for Actor A.
+        var guardTask = scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_selfRefNodeEntityId, null, 1)],
+            async ct =>
+            {
+                enteredDeleteAction.SetResult();
+                await releaseDeleteAction.Task.WaitAsync(ct);
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_self_nodes WHERE "Id" = 1;""",
+                    ct
+                );
+            }
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+
+        // Commit Actor A: node 2's ctid has now moved and node 3 is visible under node 2.
+        // Actor B must re-discover and lock BOTH node 2 (new ctid) and node 3 before Statement 2
+        // and deleteAction.
+        await actorATx.CommitAsync();
+
+        await enteredDeleteAction.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While Actor B is paused inside deleteAction, Actors C and D try to extend node 2 and
+        // node 3 into LegalMin. Both MUST block on Actor B's FOR UPDATE locks.
+        var updateNode2Task = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_self_nodes SET "Anchor" = @anchor WHERE "Id" = 2;""",
+            recentAnchor
+        );
+        var updateNode3Task = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_self_nodes SET "Anchor" = @anchor WHERE "Id" = 3;""",
+            recentAnchor
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 2);
+
+        releaseDeleteAction.SetResult();
+
+        var guardOutcome = await guardTask;
+        var updatedNode2Rows = await updateNode2Task;
+        var updatedNode3Rows = await updateNode3Task;
+
+        guardOutcome.Should().Be(HostDeleteOutcome.Executed);
+        updatedNode2Rows.Should().Be(0);
+        updatedNode3Rows.Should().Be(0);
+        (await scenario.Context.Set<SelfRefNode>().AsNoTracking().CountAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Tpt_target_with_owned_descendant_cascade_locks_owned_descendants_against_concurrent_child_insert()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-tpt-owned-base", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-tpt-owned-child",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-1);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<TptOwnedCascadeDbContext>(
+            provider,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(10)),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<TptOwnedLeaf>()
+                    .Add(
+                        new TptOwnedLeaf
+                        {
+                            Id = 1,
+                            Anchor = oldAnchor,
+                            MidNote = "initial",
+                            LeafNote = "leaf",
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var enteredDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+
+        // Actor 1 guards TptOwnedBase row 1 and pauses inside deleteAction after Statement 1 locks
+        // and Statement 2 checks complete.
+        var guardTask = scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_tptOwnedBaseEntityId, null, 1)],
+            async ct =>
+            {
+                enteredDeleteAction.SetResult();
+                await releaseDeleteAction.Task.WaitAsync(ct);
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_tpt_owned_base WHERE "Id" = 1;""",
+                    ct
+                );
+            }
+        );
+
+        await enteredDeleteAction.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Actor 2 tries to INSERT a LegalMin-protected child referencing hd_tpt_owned_leaf(1);
+        // Actor 3 tries to UPDATE the intermediate owned descendant hd_tpt_owned_mid(1).
+        // Both MUST block on Actor 1's FOR UPDATE locks on hd_tpt_owned_mid and hd_tpt_owned_leaf.
+        var insertChildTask = ExecuteInsertExpectingSqlStateAsync(
+            scenario.Database.MigratorConnectionString,
+            """INSERT INTO public.hd_tpt_owned_children ("Id", "LeafId", "Anchor") VALUES (1, 1, @anchor);""",
+            recentAnchor
+        );
+        var updateMidTask = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_tpt_owned_mid SET "MidNote" = 'concurrent' WHERE "Id" = 1;""",
+            recentAnchor
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 2);
+
+        releaseDeleteAction.SetResult();
+
+        var guardOutcome = await guardTask;
+        var insertSqlState = await insertChildTask;
+        var updatedMidRows = await updateMidTask;
+
+        guardOutcome.Should().Be(HostDeleteOutcome.Executed);
+        insertSqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
+        updatedMidRows.Should().Be(0);
+        (await scenario.Context.Set<TptOwnedChild>().AsNoTracking().CountAsync()).Should().Be(0);
+    }
+
     // --- Shared helpers ---
 
     private Task<OracleScenario<TContext>> CreateFixedClockScenarioAsync<TContext>(
@@ -1260,7 +1487,13 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         return Convert.ToString(result, CultureInfo.InvariantCulture) ?? string.Empty;
     }
 
-    private static async Task WaitForUnGrantedLockAsync(string connectionString)
+    private static Task WaitForUnGrantedLockAsync(string connectionString) =>
+        WaitForUnGrantedLockCountAsync(connectionString, 1);
+
+    private static async Task WaitForUnGrantedLockCountAsync(
+        string connectionString,
+        int expectedCount
+    )
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync();
@@ -1270,17 +1503,19 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         {
             await using var cmd = new NpgsqlCommand(
                 """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks l
-                    JOIN pg_stat_activity a ON a.pid = l.pid
-                    WHERE a.datname = current_database()
-                      AND NOT l.granted
-                );
+                SELECT count(*)
+                FROM pg_locks l
+                JOIN pg_stat_activity a ON a.pid = l.pid
+                WHERE a.datname = current_database()
+                  AND NOT l.granted;
                 """,
                 conn
             );
-            if ((bool)(await cmd.ExecuteScalarAsync())!)
+            var count = Convert.ToInt64(
+                await cmd.ExecuteScalarAsync(),
+                CultureInfo.InvariantCulture
+            );
+            if (count >= expectedCount)
             {
                 return;
             }
@@ -1288,7 +1523,43 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             await Task.Yield();
         }
 
-        throw new TimeoutException("Timed out waiting for concurrent actor to block on row lock.");
+        throw new TimeoutException(
+            $"Timed out waiting for {expectedCount} concurrent actor(s) to block on row lock."
+        );
+    }
+
+    private static async Task<int> ExecuteUpdateAsync(
+        string connectionString,
+        string sql,
+        DateTimeOffset anchor
+    )
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("anchor", anchor);
+        return await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<string?> ExecuteInsertExpectingSqlStateAsync(
+        string connectionString,
+        string sql,
+        DateTimeOffset anchor
+    )
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("anchor", anchor);
+        try
+        {
+            await cmd.ExecuteNonQueryAsync();
+            return null;
+        }
+        catch (PostgresException ex)
+        {
+            return ex.SqlState;
+        }
     }
 
     private sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider
@@ -1661,6 +1932,62 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             modelBuilder.Entity<TpcSubA>(e => e.ToTable("hd_tpc_a"));
             modelBuilder.Entity<TpcSubB>(e => e.ToTable("hd_tpc_b"));
 
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000010")]
+    [Retain("hd-tpt-owned-base", "Anchor")]
+    private abstract class TptOwnedBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private class TptOwnedMid : TptOwnedBase
+    {
+        public string? MidNote { get; set; }
+    }
+
+    private sealed class TptOwnedLeaf : TptOwnedMid
+    {
+        public string? LeafNote { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000011")]
+    [Retain("hd-tpt-owned-child", "Anchor")]
+    private sealed class TptOwnedChild
+    {
+        public int Id { get; set; }
+
+        public int LeafId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TptOwnedCascadeDbContext(
+        DbContextOptions<TptOwnedCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TptOwnedBase>(e =>
+            {
+                e.ToTable("hd_tpt_owned_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<TptOwnedMid>(e => e.ToTable("hd_tpt_owned_mid"));
+            modelBuilder.Entity<TptOwnedLeaf>(e => e.ToTable("hd_tpt_owned_leaf"));
+            modelBuilder.Entity<TptOwnedChild>(e =>
+            {
+                e.ToTable("hd_tpt_owned_children");
+                e.HasKey(r => r.Id);
+                e.HasOne<TptOwnedLeaf>()
+                    .WithMany()
+                    .HasForeignKey(r => r.LeafId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
             modelBuilder.ConfigureCohortTables();
         }
     }

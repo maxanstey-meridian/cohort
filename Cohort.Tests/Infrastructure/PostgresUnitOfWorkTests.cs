@@ -739,6 +739,353 @@ public sealed class PostgresUnitOfWorkTests(
         matched.Should().Be(1);
     }
 
+    [Fact]
+    public async Task HasActiveCallerTransactionAsync_PreservesRawSqlBeginTransactionAndDetectsNoTxAndAbortedTx()
+    {
+        await using var db = await CreateTestDatabaseAsync();
+        await using var connection = new NpgsqlConnection(db.MigratorConnectionString);
+        await connection.OpenAsync();
+        await using var context = CreateDbContext(connection);
+
+        // 1. No active transaction on caller-opened connection returns false.
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeFalse();
+            (await PostgresUnitOfWork.HasActiveCallerTransactionAsync(context, lease))
+                .Should()
+                .BeFalse();
+        }
+
+        // 2. Raw SQL BEGIN transaction is detected as active and left intact for COMMIT.
+        var itemId = Guid.NewGuid();
+        await ExecuteNonQueryAsync(connection, null, "BEGIN;");
+        await InsertItemAsync(connection, null, itemId, "raw-sql-begin");
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeFalse();
+            (await PostgresUnitOfWork.HasActiveCallerTransactionAsync(context, lease))
+                .Should()
+                .BeTrue();
+        }
+
+        await ExecuteNonQueryAsync(connection, null, "COMMIT;");
+
+        var labels = await ReadItemLabelsAsync(db.MigratorConnectionString);
+        labels.Should().ContainKey(itemId).WhoseValue.Should().Be("raw-sql-begin");
+
+        // 3. Aborted transaction (25P02) is detected as active without throwing.
+        await ExecuteNonQueryAsync(connection, null, "BEGIN;");
+        await FluentActions
+            .Awaiting(() => ExecuteNonQueryAsync(connection, null, "SELECT 1 / 0;"))
+            .Should()
+            .ThrowAsync<PostgresException>();
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        {
+            lease.OpenedByCohort.Should().BeFalse();
+            (await PostgresUnitOfWork.HasActiveCallerTransactionAsync(context, lease))
+                .Should()
+                .BeTrue();
+        }
+
+        await ExecuteNonQueryAsync(connection, null, "ROLLBACK;");
+    }
+
+    [Fact]
+    public void TryCreateErasureSubjectParameter_CoercesCompatibleTypesAndRejectsIncompatibleOnes()
+    {
+        var subjectGuid = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var subjectGuidText = subjectGuid.ToString("D");
+
+        var textCol = new ColumnMetadata("subject_text", typeof(string), "text", null);
+        var uuidCol = new ColumnMetadata("subject_uuid", typeof(Guid), "uuid", null);
+        var strongIdConverter = new ValueConverter<StrongTenantId, Guid>(
+            v => v.Value,
+            v => new StrongTenantId(v)
+        );
+        var strongIdCol = new ColumnMetadata(
+            "subject_strong_uuid",
+            typeof(StrongTenantId),
+            "uuid",
+            strongIdConverter
+        );
+        var upperStringConverter = new ValueConverter<string, string>(
+            v => v.ToUpperInvariant(),
+            v => v
+        );
+        var upperStringCol = new ColumnMetadata(
+            "subject_upper",
+            typeof(string),
+            "text",
+            upperStringConverter
+        );
+        var nullReturningConverter = new ValueConverter<string, string>(_ => null!, v => v);
+        var nullReturningCol = new ColumnMetadata(
+            "subject_null_conv",
+            typeof(string),
+            "text",
+            nullReturningConverter
+        );
+
+        // Guid -> string
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(textCol, "p0", subjectGuid, null, out var pGuidToStr)
+            .Should()
+            .BeTrue();
+        pGuidToStr!.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        pGuidToStr.Value.Should().Be(subjectGuidText);
+
+        // UUID string -> Guid
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                uuidCol,
+                "p1",
+                subjectGuidText,
+                null,
+                out var pStrToGuid
+            )
+            .Should()
+            .BeTrue();
+        pStrToGuid!.NpgsqlDbType.Should().Be(NpgsqlDbType.Uuid);
+        pStrToGuid.Value.Should().Be(subjectGuid);
+
+        // UUID string -> ValueConverter<StrongTenantId, Guid>
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                strongIdCol,
+                "p2",
+                subjectGuidText,
+                null,
+                out var pStrToStrongGuid
+            )
+            .Should()
+            .BeTrue();
+        pStrToStrongGuid!.NpgsqlDbType.Should().Be(NpgsqlDbType.Uuid);
+        pStrToStrongGuid.Value.Should().Be(subjectGuid);
+
+        // StrongTenantId (model) and Guid (provider) -> ValueConverter<StrongTenantId, Guid>
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                strongIdCol,
+                "p2a",
+                new StrongTenantId(subjectGuid),
+                null,
+                out var pModelToStrongGuid
+            )
+            .Should()
+            .BeTrue();
+        pModelToStrongGuid!.Value.Should().Be(subjectGuid);
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                strongIdCol,
+                "p2b",
+                subjectGuid,
+                null,
+                out var pProviderToStrongGuid
+            )
+            .Should()
+            .BeTrue();
+        pProviderToStrongGuid!.Value.Should().Be(subjectGuid);
+
+        // Non-UUID string -> Guid / ValueConverter<StrongTenantId, Guid> returns false
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(uuidCol, "p3", "usr_123", null, out var pBadGuid)
+            .Should()
+            .BeFalse();
+        pBadGuid.Should().BeNull();
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                strongIdCol,
+                "p4",
+                "usr_123",
+                null,
+                out var pBadStrongGuid
+            )
+            .Should()
+            .BeFalse();
+        pBadStrongGuid.Should().BeNull();
+
+        // Guid -> ValueConverter<string, string>
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                upperStringCol,
+                "p5",
+                subjectGuid,
+                null,
+                out var pGuidToUpper
+            )
+            .Should()
+            .BeTrue();
+        pGuidToUpper!.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        pGuidToUpper.Value.Should().Be(subjectGuidText.ToUpperInvariant());
+
+        // Null-returning converter returns false instead of throwing
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                nullReturningCol,
+                "p5n",
+                "abc",
+                null,
+                out var pNullConv
+            )
+            .Should()
+            .BeFalse();
+        pNullConv.Should().BeNull();
+
+        // Temporal coercion (direct and through ValueConverter)
+        var dateCol = new ColumnMetadata("d", typeof(DateOnly), "date", null);
+        var dto = new DateTimeOffset(2026, 6, 15, 23, 30, 0, TimeSpan.Zero);
+        var plusTwo = TimeZoneInfo.CreateCustomTimeZone(
+            "UTC+2",
+            TimeSpan.FromHours(2),
+            "UTC+2",
+            "UTC+2"
+        );
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(dateCol, "p6", dto, plusTwo, out var pDate)
+            .Should()
+            .BeTrue();
+        pDate!.NpgsqlDbType.Should().Be(NpgsqlDbType.Date);
+        pDate.Value.Should().Be(new DateOnly(2026, 6, 16));
+
+        var tsNoTzCol = new ColumnMetadata(
+            "ts",
+            typeof(DateTime),
+            "timestamp without time zone",
+            null
+        );
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(tsNoTzCol, "p6a", dto, null, out var pTs)
+            .Should()
+            .BeTrue();
+        pTs!.NpgsqlDbType.Should().Be(NpgsqlDbType.Timestamp);
+        ((DateTime)pTs.Value!).Kind.Should().Be(DateTimeKind.Unspecified);
+
+        var dtToStringConverter = new ValueConverter<DateTime, string>(
+            v => v.ToString("O", CultureInfo.InvariantCulture),
+            v => DateTime.Parse(v, CultureInfo.InvariantCulture)
+        );
+        var dtConvertedCol = new ColumnMetadata(
+            "dts",
+            typeof(DateTime),
+            "text",
+            dtToStringConverter
+        );
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(dtConvertedCol, "p6b", dto, null, out var pDtConv)
+            .Should()
+            .BeTrue();
+        pDtConv!.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        pDtConv.Value.Should().Be(dto.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+
+        // Safe integer widening/narrowing and invariant integer string parsing
+        var shortCol = new ColumnMetadata("s", typeof(short), "smallint", null);
+        var intCol = new ColumnMetadata("i", typeof(int), "integer", null);
+        var longCol = new ColumnMetadata("l", typeof(long), "bigint", null);
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(longCol, "p7a", (short)7, null, out var pShortToLong)
+            .Should()
+            .BeTrue();
+        pShortToLong!.NpgsqlDbType.Should().Be(NpgsqlDbType.Bigint);
+        pShortToLong.Value.Should().Be(7L);
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(shortCol, "p7b", 42L, null, out var pLongToShort)
+            .Should()
+            .BeTrue();
+        pLongToShort!.NpgsqlDbType.Should().Be(NpgsqlDbType.Smallint);
+        pLongToShort.Value.Should().Be((short)42);
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                shortCol,
+                "p7c",
+                (int)short.MaxValue + 1,
+                null,
+                out var pIntOverflowShort
+            )
+            .Should()
+            .BeFalse();
+        pIntOverflowShort.Should().BeNull();
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                intCol,
+                "p7d",
+                (long)int.MaxValue + 1,
+                null,
+                out var pLongOverflowInt
+            )
+            .Should()
+            .BeFalse();
+        pLongOverflowInt.Should().BeNull();
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(intCol, "p7e", "-123", null, out var pStrToInt)
+            .Should()
+            .BeTrue();
+        pStrToInt!.NpgsqlDbType.Should().Be(NpgsqlDbType.Integer);
+        pStrToInt.Value.Should().Be(-123);
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(intCol, "p7f", "not-an-int", null, out var pBadInt)
+            .Should()
+            .BeFalse();
+        pBadInt.Should().BeNull();
+
+        var intToStringConverter = new ValueConverter<int, string>(
+            v => $"id:{v}",
+            v =>
+                int.Parse(
+                    v.Replace("id:", string.Empty, StringComparison.Ordinal),
+                    CultureInfo.InvariantCulture
+                )
+        );
+        var intConvertedCol = new ColumnMetadata("ic", typeof(int), "text", intToStringConverter);
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(intConvertedCol, "p7g", 99L, null, out var pIntConv)
+            .Should()
+            .BeTrue();
+        pIntConv!.Value.Should().Be("id:99");
+
+        // IFormattable -> string (direct and through string ValueConverter)
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(textCol, "p8a", 42, null, out var pIntToStr)
+            .Should()
+            .BeTrue();
+        pIntToStr!.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        pIntToStr.Value.Should().Be("42");
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                upperStringCol,
+                "p8b",
+                12.5m,
+                null,
+                out var pDecToUpper
+            )
+            .Should()
+            .BeTrue();
+        pDecToUpper!.Value.Should().Be("12.5");
+
+        // Incompatible values return false without throwing
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(uuidCol, "p9a", 42, null, out var pIntToGuid)
+            .Should()
+            .BeFalse();
+        pIntToGuid.Should().BeNull();
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(textCol, "p9b", new object(), null, out var pObjToStr)
+            .Should()
+            .BeFalse();
+        pObjToStr.Should().BeNull();
+    }
+
     private async Task<TestPostgresDatabase> CreateTestDatabaseAsync()
     {
         var db = await postgres.CreateDatabaseAsync();

@@ -57,22 +57,34 @@ internal sealed class RetentionErasurePipeline(
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         var entityFailures = new List<string>();
-        RetentionRunOutcome outcome = null!;
+        RetentionRunOutcome? outcome = null;
 
         await executionScope
             .RunAsync(
                 scope.ExecutionContext,
                 async () =>
                 {
+                    var hasActiveCallerTransaction = await callerTransactionCheck
+                        .HasActiveCallerTransactionAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
                     if (
                         request.Transaction == ErasureTransaction.Caller
-                        && !await callerTransactionCheck
-                            .HasActiveCallerTransactionAsync(cancellationToken)
-                            .ConfigureAwait(false)
+                        && !hasActiveCallerTransaction
                     )
                     {
                         throw new InvalidOperationException(
                             "ErasureTransaction.Caller requires an active PostgreSQL transaction on the DbContext or connection."
+                        );
+                    }
+
+                    if (
+                        request.Transaction == ErasureTransaction.Owned
+                        && hasActiveCallerTransaction
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            "ErasureTransaction.Owned cannot execute inside an active caller transaction; pass ErasureTransaction.Caller to enlist in it."
                         );
                     }
 
@@ -117,12 +129,10 @@ internal sealed class RetentionErasurePipeline(
                             hasLegalMinCutoff
                         );
 
-                        var scopedTenantId =
-                            scope.TenantId is not null
-                            && !entity.IsTenantless
-                            && entity.TenantColumn is not null
-                                ? scope.TenantId
-                                : null;
+                        var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(
+                            entity,
+                            scope.TenantId
+                        );
 
                         if (entity.AnonymiseMembers.Count > 0)
                         {
@@ -173,6 +183,7 @@ internal sealed class RetentionErasurePipeline(
                             "erasure",
                             workItems,
                             static item => item.Entity,
+                            static item => item is PurgeWorkItem,
                             static (item, blockingPaths) =>
                                 item is PurgeWorkItem purge
                                     ? new PurgeWorkItem(
@@ -216,6 +227,13 @@ internal sealed class RetentionErasurePipeline(
                 cancellationToken
             )
             .ConfigureAwait(false);
+
+        if (outcome is null)
+        {
+            throw new InvalidOperationException(
+                "Retention erasure execution scope completed without producing a run outcome."
+            );
+        }
 
         return new ErasurePipelineResult(
             outcome.RunId,

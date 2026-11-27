@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -58,7 +59,7 @@ internal sealed class RetentionSweepService(
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         var entityFailures = new List<string>();
-        RetentionRunOutcome outcome = null!;
+        RetentionRunOutcome? outcome = null;
 
         await executionScope
             .RunAsync(
@@ -99,12 +100,10 @@ internal sealed class RetentionSweepService(
                             timeZone
                         );
 
-                        var scopedTenantId =
-                            scope.TenantId is not null
-                            && !entity.IsTenantless
-                            && entity.TenantColumn is not null
-                                ? scope.TenantId
-                                : null;
+                        var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(
+                            entity,
+                            scope.TenantId
+                        );
 
                         switch (rule.Strategy)
                         {
@@ -179,6 +178,7 @@ internal sealed class RetentionSweepService(
                             "sweep",
                             workItems,
                             static item => item.Entity,
+                            static item => item is PurgeWorkItem,
                             static (item, blockingPaths) =>
                                 item is PurgeWorkItem purge
                                     ? new PurgeWorkItem(
@@ -232,6 +232,13 @@ internal sealed class RetentionSweepService(
             )
             .ConfigureAwait(false);
 
+        if (outcome is null)
+        {
+            throw new InvalidOperationException(
+                "Retention sweep execution scope completed without producing a run outcome."
+            );
+        }
+
         return new RetentionSweepResult(
             outcome.RunId,
             outcome.StartedAt,
@@ -250,10 +257,10 @@ internal sealed class RetentionSweepService(
         DateTimeOffset asOf,
         TimeZoneInfo timeZone,
         List<string> entityFailures,
-        out SoftDeleteEntityWorkItem workItem
+        [NotNullWhen(true)] out SoftDeleteEntityWorkItem? workItem
     )
     {
-        workItem = null!;
+        workItem = null;
 
         if (options.SoftDeleteWriter is not { } writer)
         {

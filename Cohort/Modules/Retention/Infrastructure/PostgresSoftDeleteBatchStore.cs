@@ -127,6 +127,12 @@ internal sealed class PostgresSoftDeleteBatchStore(
         );
 
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
+        var (loggedCteSql, loggedCountSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
+            qualifiedRunRowsTable,
+            "updated",
+            "u",
+            recordRowKeys: true
+        );
 
         var statement2Sql = !hasSteps
             ? $"""
@@ -152,18 +158,10 @@ internal sealed class PostgresSoftDeleteBatchStore(
                       AND t.ctid = c.row_ctid
                       AND NOT c.__cohort_is_held
                     RETURNING c.__cohort_record_key
-                ),
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, u.__cohort_record_key
-                    FROM updated u
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
+                ){loggedCteSql}
                 SELECT
                     (SELECT COUNT(*) FROM updated)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                    (SELECT COUNT(*) FROM logged)::bigint;
+                    (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint{loggedCountSelectSql};
                 """
             : string.Empty;
 
@@ -212,17 +210,9 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     WHERE t.tableoid = tg.row_tableoid
                       AND t.ctid = tg.row_ctid
                     RETURNING tg.__cohort_record_key
-                ),
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, u.__cohort_record_key
-                    FROM updated u
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
+                ){loggedCteSql}
                 SELECT
-                    COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]),
-                    (SELECT COUNT(*) FROM logged)::bigint;
+                    COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedCountSelectSql};
                 """
             : string.Empty;
 

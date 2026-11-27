@@ -213,6 +213,57 @@ internal static class TptSqlPlanBuilder
         );
     }
 
+    internal static string ResolveTptSubjectTableAlias(
+        RetainedEntityMetadata entity,
+        TptHierarchyMetadata hierarchy,
+        string? schema,
+        string? tableName,
+        out int? ownedDescendantIndex
+    )
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(hierarchy);
+
+        if (
+            string.Equals(schema, entity.Schema, StringComparison.Ordinal)
+            && string.Equals(tableName, entity.TableName, StringComparison.Ordinal)
+        )
+        {
+            ownedDescendantIndex = null;
+            return "t";
+        }
+
+        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
+        {
+            var ancestor = hierarchy.AncestorTables[i];
+            if (
+                string.Equals(schema, ancestor.Schema, StringComparison.Ordinal)
+                && string.Equals(tableName, ancestor.TableName, StringComparison.Ordinal)
+            )
+            {
+                ownedDescendantIndex = null;
+                return $"a{i.ToString(CultureInfo.InvariantCulture)}";
+            }
+        }
+
+        for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
+        {
+            var descendant = hierarchy.OwnedDescendantTables[j];
+            if (
+                string.Equals(schema, descendant.Schema, StringComparison.Ordinal)
+                && string.Equals(tableName, descendant.TableName, StringComparison.Ordinal)
+            )
+            {
+                ownedDescendantIndex = j;
+                return $"d{j.ToString(CultureInfo.InvariantCulture)}";
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Table '{schema}.{tableName}' is not part of the TPT owning, ancestor, or owned-descendant tables for '{entity.EntityType.Name}'."
+        );
+    }
+
     internal static ColumnMetadata ResolveTargetColumn(
         PhysicalTableTarget target,
         RetainedEntityMetadata entity,

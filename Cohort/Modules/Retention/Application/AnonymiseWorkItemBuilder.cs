@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -19,12 +20,12 @@ internal static class AnonymiseWorkItemBuilder
         CohortOptions options,
         IAnonymiseValueFactoryResolver factoryResolver,
         List<string> entityFailures,
-        out AnonymiseEntityWorkItem workItem,
+        [NotNullWhen(true)] out AnonymiseEntityWorkItem? workItem,
         ErasureFilter? erasureFilter = null,
         bool recordRowKeys = true
     )
     {
-        workItem = null!;
+        workItem = null;
 
         var anonymisedAtPropertyName = entity.AnonymisedAtPropertyName
             ?? options.AnonymisedAtPropertyName;

@@ -5,6 +5,7 @@ using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -88,9 +89,7 @@ internal static class PostgresBatchSweepEngine
         ArgumentNullException.ThrowIfNull(executeSingleTableAsync);
         ArgumentNullException.ThrowIfNull(executeTptAsync);
 
-        var isTenanted =
-            tenantId is not null && !entity.IsTenantless && entity.TenantColumn is not null;
-        var scopedTenantId = isTenanted ? tenantId : null;
+        var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(entity, tenantId);
 
         if (entity.PhysicalTables.Count == 0)
         {
@@ -170,6 +169,50 @@ internal static class PostgresBatchSweepEngine
         TimeZoneInfo? timeZone = null
     )
     {
+        var effectiveErasureFilter = erasureFilter;
+        if (effectiveErasureFilter is not null)
+        {
+            if (effectiveErasureFilter.SubjectColumns.Count == 0)
+            {
+                throw new ArgumentException(
+                    "ErasureFilter.SubjectColumns cannot be empty.",
+                    nameof(erasureFilter)
+                );
+            }
+
+            if (entity.MappingKind == EntityMappingKind.Tpc)
+            {
+                var matchingColumns = new List<ErasureSubjectColumnMetadata>(
+                    effectiveErasureFilter.SubjectColumns.Count
+                );
+                for (var i = 0; i < effectiveErasureFilter.SubjectColumns.Count; i++)
+                {
+                    var col = effectiveErasureFilter.SubjectColumns[i];
+                    if (
+                        SchemaTableComparer.Equals(
+                            col.TableSchema ?? entity.Schema ?? string.Empty,
+                            col.TableName ?? entity.TableName ?? string.Empty,
+                            target.Schema,
+                            target.TableName
+                        )
+                    )
+                    {
+                        matchingColumns.Add(col);
+                    }
+                }
+
+                if (matchingColumns.Count == 0)
+                {
+                    return Task.FromResult(new TableSweepTotals(0, 0, 0, 0, 0, 0, 0));
+                }
+
+                effectiveErasureFilter = effectiveErasureFilter with
+                {
+                    SubjectColumns = matchingColumns,
+                };
+            }
+        }
+
         var anchorColumn = target.AnchorColumn ?? entity.AnchorColumn;
         var tenantColumn = scopedTenantId is not null
             ? target.TenantColumn ?? entity.TenantColumn
@@ -192,8 +235,7 @@ internal static class PostgresBatchSweepEngine
                     effectiveCutoffDate,
                     scopedTenantId,
                     eligibility,
-                    erasureFilter,
-                    entity,
+                    effectiveErasureFilter,
                     timeZone
                 ),
             executeStatement1Async: (unitOfWork, lastPkValues, ct) =>
@@ -211,13 +253,12 @@ internal static class PostgresBatchSweepEngine
                     eligibility,
                     lastPkValues,
                     ct,
-                    erasureFilter,
-                    entity,
+                    effectiveErasureFilter,
                     timeZone
                 ),
             executeStatement2Async,
             cancellationToken,
-            skipNonDue: erasureFilter is { HasLegalMinCutoff: false }
+            skipNonDue: effectiveErasureFilter is { HasLegalMinCutoff: false }
         );
     }
 
@@ -245,6 +286,14 @@ internal static class PostgresBatchSweepEngine
         TimeZoneInfo? timeZone = null
     )
     {
+        if (erasureFilter is { SubjectColumns.Count: 0 })
+        {
+            throw new ArgumentException(
+                "ErasureFilter.SubjectColumns cannot be empty.",
+                nameof(erasureFilter)
+            );
+        }
+
         var batchSize = batchSizeOverride ?? options.BatchSize;
 
         var totals = await ExecuteTableSweepLoopAsync(
@@ -305,7 +354,6 @@ internal static class PostgresBatchSweepEngine
         object[]? lastPkValues,
         CancellationToken cancellationToken,
         ErasureFilter? erasureFilter = null,
-        RetainedEntityMetadata? entity = null,
         TimeZoneInfo? timeZone = null
     )
     {
@@ -341,7 +389,7 @@ internal static class PostgresBatchSweepEngine
 
         string winPrimaryPredicate;
         string lockedPrimaryPredicate;
-        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        IReadOnlyList<NpgsqlParameter>? subjectParameters = null;
         var includeCutoffParameter = true;
 
         if (erasureFilter is null)
@@ -352,13 +400,11 @@ internal static class PostgresBatchSweepEngine
         }
         else
         {
-            ArgumentNullException.ThrowIfNull(entity);
-            var (winSubject, lockedSubject, resolvedCols) = BuildSingleTableSubjectPredicate(
-                entity,
-                target,
-                erasureFilter
+            var (winSubject, lockedSubject, resolvedParams) = BuildSingleTableSubjectPredicate(
+                erasureFilter,
+                timeZone
             );
-            subjectColumns = resolvedCols;
+            subjectParameters = resolvedParams;
             if (erasureFilter.HasLegalMinCutoff)
             {
                 winPrimaryPredicate =
@@ -460,14 +506,12 @@ internal static class PostgresBatchSweepEngine
             );
         }
 
-        if (erasureFilter is not null && subjectColumns is not null)
+        if (subjectParameters is not null)
         {
-            AddErasureSubjectParameters(
-                lockCmd,
-                subjectColumns,
-                erasureFilter.SubjectValue,
-                timeZone
-            );
+            for (var i = 0; i < subjectParameters.Count; i++)
+            {
+                lockCmd.Parameters.Add(subjectParameters[i]);
+            }
         }
 
         lockCmd.Parameters.Add(
@@ -533,7 +577,8 @@ internal static class PostgresBatchSweepEngine
         );
 
         string primaryPredicate;
-        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        var descendantLeftJoinClause = string.Empty;
+        IReadOnlyList<NpgsqlParameter>? subjectParameters = null;
         var includeCutoffParameter = true;
 
         if (erasureFilter is null)
@@ -547,12 +592,15 @@ internal static class PostgresBatchSweepEngine
                 ?? throw new InvalidOperationException(
                     $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
                 );
-            var (subjectPredicate, resolvedCols) = BuildTptSubjectPredicate(
+            var (subjectPredicate, descJoinClause, resolvedParams) = BuildTptSubjectPredicate(
                 entity,
                 hierarchy,
-                erasureFilter
+                plan,
+                erasureFilter,
+                timeZone
             );
-            subjectColumns = resolvedCols;
+            descendantLeftJoinClause = descJoinClause;
+            subjectParameters = resolvedParams;
             if (erasureFilter.HasLegalMinCutoff)
             {
                 primaryPredicate =
@@ -584,6 +632,7 @@ internal static class PostgresBatchSweepEngine
                 SELECT {plan.OwningPkOnTList}
                 FROM {plan.QualifiedOwningTable} t
                 {plan.AncestorJoinClause}
+                {descendantLeftJoinClause}
                 WHERE {primaryPredicate}
                   {eligibilityOnWin}
                   {tenantPredicate}
@@ -599,6 +648,7 @@ internal static class PostgresBatchSweepEngine
                 FROM win w
                 JOIN {plan.QualifiedOwningTable} t ON {plan.PkJoinWithWin}
                 {plan.AncestorJoinClause}
+                {descendantLeftJoinClause}
                 WHERE {primaryPredicate}
                   {eligibilityOnLocked}
                   {tenantPredicate}
@@ -644,14 +694,12 @@ internal static class PostgresBatchSweepEngine
             );
         }
 
-        if (erasureFilter is not null && subjectColumns is not null)
+        if (subjectParameters is not null)
         {
-            AddErasureSubjectParameters(
-                lockCmd,
-                subjectColumns,
-                erasureFilter.SubjectValue,
-                timeZone
-            );
+            for (var i = 0; i < subjectParameters.Count; i++)
+            {
+                lockCmd.Parameters.Add(subjectParameters[i]);
+            }
         }
 
         lockCmd.Parameters.Add(
@@ -1350,6 +1398,32 @@ internal static class PostgresBatchSweepEngine
     internal static string QualifyTable(string schema, string table) =>
         $"{CohortHoldGuardSql.QuoteIdentifier(schema)}.{CohortHoldGuardSql.QuoteIdentifier(table)}";
 
+    internal static (string LoggedCteSql, string LoggedCountSelectSql) BuildLoggedRunRowsCte(
+        string qualifiedRunRowsTable,
+        string sourceCteName,
+        string sourceAlias,
+        bool recordRowKeys
+    )
+    {
+        if (!recordRowKeys)
+        {
+            return (string.Empty, string.Empty);
+        }
+
+        var loggedCteSql = $"""
+            ,
+            logged AS (
+                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                SELECT @runId, @entityId, {sourceAlias}.__cohort_record_key
+                FROM {sourceCteName} {sourceAlias}
+                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                RETURNING 1
+            )
+            """;
+        const string loggedCountSelectSql = ",\n    (SELECT COUNT(*) FROM logged)::bigint";
+        return (loggedCteSql, loggedCountSelectSql);
+    }
+
     private static async Task<EntitySweepCount> ExecuteTpcEntityAsync(
         DbContext dbContext,
         CohortConnectionLease lease,
@@ -1508,7 +1582,6 @@ internal static class PostgresBatchSweepEngine
         Guid? tenantId,
         EligibilityPredicate? eligibility,
         ErasureFilter? erasureFilter = null,
-        RetainedEntityMetadata? entity = null,
         TimeZoneInfo? timeZone = null
     )
     {
@@ -1516,16 +1589,14 @@ internal static class PostgresBatchSweepEngine
         var quotedAnchor = CohortHoldGuardSql.QuoteIdentifier(anchorColumn.ColumnName);
 
         var predicates = new List<string>(4);
-        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        IReadOnlyList<NpgsqlParameter>? subjectParameters = null;
         if (erasureFilter is not null)
         {
-            ArgumentNullException.ThrowIfNull(entity);
-            var (winSubject, _, resolvedCols) = BuildSingleTableSubjectPredicate(
-                entity,
-                target,
-                erasureFilter
+            var (winSubject, _, resolvedParams) = BuildSingleTableSubjectPredicate(
+                erasureFilter,
+                timeZone
             );
-            subjectColumns = resolvedCols;
+            subjectParameters = resolvedParams;
             predicates.Add(winSubject);
         }
 
@@ -1571,9 +1642,12 @@ internal static class PostgresBatchSweepEngine
                 effectiveCutoffDate
             )
         );
-        if (erasureFilter is not null && subjectColumns is not null)
+        if (subjectParameters is not null)
         {
-            AddErasureSubjectParameters(cmd, subjectColumns, erasureFilter.SubjectValue, timeZone);
+            for (var i = 0; i < subjectParameters.Count; i++)
+            {
+                cmd.Parameters.Add(subjectParameters[i]);
+            }
         }
 
         if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
@@ -1603,7 +1677,8 @@ internal static class PostgresBatchSweepEngine
     )
     {
         var predicates = new List<string>(3 + plan.ExcludedPredicates.Count);
-        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        var descendantLeftJoinClause = string.Empty;
+        IReadOnlyList<NpgsqlParameter>? subjectParameters = null;
         if (erasureFilter is not null)
         {
             ArgumentNullException.ThrowIfNull(entity);
@@ -1611,12 +1686,15 @@ internal static class PostgresBatchSweepEngine
                 ?? throw new InvalidOperationException(
                     $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
                 );
-            var (subjectPredicate, resolvedCols) = BuildTptSubjectPredicate(
+            var (subjectPredicate, descJoinClause, resolvedParams) = BuildTptSubjectPredicate(
                 entity,
                 hierarchy,
-                erasureFilter
+                plan,
+                erasureFilter,
+                timeZone
             );
-            subjectColumns = resolvedCols;
+            descendantLeftJoinClause = descJoinClause;
+            subjectParameters = resolvedParams;
             predicates.Add(subjectPredicate);
         }
 
@@ -1646,6 +1724,7 @@ internal static class PostgresBatchSweepEngine
                 COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NOT NULL AND {plan.AnchorExpr} > @cutoff)
             FROM {plan.QualifiedOwningTable} t
             {plan.AncestorJoinClause}
+            {descendantLeftJoinClause}
             {whereClause};
             """,
             unitOfWork.Connection,
@@ -1658,9 +1737,12 @@ internal static class PostgresBatchSweepEngine
                 effectiveCutoffDate
             )
         );
-        if (erasureFilter is not null && subjectColumns is not null)
+        if (subjectParameters is not null)
         {
-            AddErasureSubjectParameters(cmd, subjectColumns, erasureFilter.SubjectValue, timeZone);
+            for (var i = 0; i < subjectParameters.Count; i++)
+            {
+                cmd.Parameters.Add(subjectParameters[i]);
+            }
         }
 
         if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
@@ -1678,88 +1760,147 @@ internal static class PostgresBatchSweepEngine
         return cmd;
     }
 
-    private static (
+    internal static (
         string WinPredicate,
         string LockedPredicate,
-        IReadOnlyList<ColumnMetadata> ResolvedColumns
-    ) BuildSingleTableSubjectPredicate(
-        RetainedEntityMetadata entity,
-        PhysicalTableTarget target,
-        ErasureFilter erasureFilter
-    )
+        IReadOnlyList<NpgsqlParameter> Parameters
+    ) BuildSingleTableSubjectPredicate(ErasureFilter erasureFilter, TimeZoneInfo? timeZone = null)
     {
+        ArgumentNullException.ThrowIfNull(erasureFilter);
         var count = erasureFilter.SubjectColumns.Count;
+        if (count == 0)
+        {
+            throw new ArgumentException(
+                "ErasureFilter.SubjectColumns cannot be empty.",
+                nameof(erasureFilter)
+            );
+        }
+
         var winParts = new string[count];
         var lockedParts = new string[count];
-        var resolvedColumns = new ColumnMetadata[count];
+        var parameters = new List<NpgsqlParameter>(count);
 
         for (var i = 0; i < count; i++)
         {
             var col = erasureFilter.SubjectColumns[i];
-            var resolved = TptSqlPlanBuilder.ResolveTargetColumn(target, entity, col.PropertyName);
-            resolvedColumns[i] = resolved;
-            var quoted = CohortHoldGuardSql.QuoteIdentifier(resolved.ColumnName);
-            var paramName = $"@erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
-            winParts[i] = $"{quoted} = {paramName}";
-            lockedParts[i] = $"t.{quoted} = {paramName}";
+            var paramName = $"erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
+            if (
+                PostgresParameterBinder.TryCreateErasureSubjectParameter(
+                    col.Column,
+                    paramName,
+                    erasureFilter.SubjectValue,
+                    timeZone,
+                    out var param
+                )
+            )
+            {
+                parameters.Add(param);
+                var quoted = CohortHoldGuardSql.QuoteIdentifier(col.Column.ColumnName);
+                winParts[i] = $"{quoted} = @{paramName}";
+                lockedParts[i] = $"t.{quoted} = @{paramName}";
+            }
+            else
+            {
+                winParts[i] = "FALSE";
+                lockedParts[i] = "FALSE";
+            }
         }
 
         return (
             $"({string.Join(" OR ", winParts)})",
             $"({string.Join(" OR ", lockedParts)})",
-            resolvedColumns
+            parameters
         );
     }
 
-    private static (
+    internal static (
         string Predicate,
-        IReadOnlyList<ColumnMetadata> ResolvedColumns
+        string DescendantLeftJoinClause,
+        IReadOnlyList<NpgsqlParameter> Parameters
     ) BuildTptSubjectPredicate(
         RetainedEntityMetadata entity,
         TptHierarchyMetadata hierarchy,
-        ErasureFilter erasureFilter
+        TptSqlPlan plan,
+        ErasureFilter erasureFilter,
+        TimeZoneInfo? timeZone = null
     )
     {
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(hierarchy);
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(erasureFilter);
+
         var count = erasureFilter.SubjectColumns.Count;
+        if (count == 0)
+        {
+            throw new ArgumentException(
+                "ErasureFilter.SubjectColumns cannot be empty.",
+                nameof(erasureFilter)
+            );
+        }
+
         var parts = new string[count];
-        var resolvedColumns = new ColumnMetadata[count];
+        var parameters = new List<NpgsqlParameter>(count);
+        var referencedDescendants = new SortedSet<int>();
 
         for (var i = 0; i < count; i++)
         {
             var col = erasureFilter.SubjectColumns[i];
-            resolvedColumns[i] = col.Column;
-            var alias = TptSqlPlanBuilder.ResolveTptTableAlias(
+            var alias = TptSqlPlanBuilder.ResolveTptSubjectTableAlias(
                 entity,
                 hierarchy,
                 col.TableSchema ?? entity.Schema,
-                col.TableName ?? entity.TableName
+                col.TableName ?? entity.TableName,
+                out var ownedDescendantIndex
             );
-            var quoted = CohortHoldGuardSql.QuoteIdentifier(col.Column.ColumnName);
-            var paramName = $"@erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
-            parts[i] = $"{alias}.{quoted} = {paramName}";
-        }
-
-        return ($"({string.Join(" OR ", parts)})", resolvedColumns);
-    }
-
-    private static void AddErasureSubjectParameters(
-        NpgsqlCommand cmd,
-        IReadOnlyList<ColumnMetadata> resolvedColumns,
-        object subjectValue,
-        TimeZoneInfo? timeZone
-    )
-    {
-        for (var i = 0; i < resolvedColumns.Count; i++)
-        {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTypedParameter(
-                    resolvedColumns[i],
-                    $"erasureSubject{i.ToString(CultureInfo.InvariantCulture)}",
-                    subjectValue,
-                    timeZone
+            var paramName = $"erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
+            if (
+                PostgresParameterBinder.TryCreateErasureSubjectParameter(
+                    col.Column,
+                    paramName,
+                    erasureFilter.SubjectValue,
+                    timeZone,
+                    out var param
                 )
-            );
+            )
+            {
+                parameters.Add(param);
+                if (ownedDescendantIndex is { } descIdx)
+                {
+                    referencedDescendants.Add(descIdx);
+                }
+
+                var quoted = CohortHoldGuardSql.QuoteIdentifier(col.Column.ColumnName);
+                parts[i] = $"{alias}.{quoted} = @{paramName}";
+            }
+            else
+            {
+                parts[i] = "FALSE";
+            }
         }
+
+        var descendantLeftJoinClause = string.Empty;
+        if (referencedDescendants.Count > 0)
+        {
+            var joins = new List<string>(referencedDescendants.Count);
+            foreach (var descIdx in referencedDescendants)
+            {
+                var desc = hierarchy.OwnedDescendantTables[descIdx];
+                var descAlias = $"d{descIdx.ToString(CultureInfo.InvariantCulture)}";
+                var joinCond = TptSqlPlanBuilder.BuildTptPkJoin(
+                    descAlias,
+                    desc.PrimaryKeyColumns,
+                    plan.QuotedPkOnT
+                );
+                joins.Add(
+                    $"LEFT JOIN {QualifyTable(desc.Schema, desc.TableName)} {descAlias} ON {joinCond}"
+                );
+            }
+
+            descendantLeftJoinClause = string.Join("\n", joins);
+        }
+
+        return ($"({string.Join(" OR ", parts)})", descendantLeftJoinClause, parameters);
     }
 
     private static async Task<NonDueCountsOutcome> CountNonDueRowsAsync(

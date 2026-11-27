@@ -3,7 +3,11 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Registry.Infrastructure;
+using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Contracts;
+using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -1286,6 +1290,361 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Be(("erasure", "failed", true));
     }
 
+    [Fact]
+    public async Task Erases_mixed_subject_column_types_sharing_one_kind()
+    {
+        var guidSubject = Guid.Parse("77777777-7777-7777-7777-777777777771");
+        var uuidStringSubject = Guid.Parse("77777777-7777-7777-7777-777777777772");
+        var keptGuid = Guid.Parse("77777777-7777-7777-7777-777777777779");
+
+        await using var host = await CreateHostAsync<MixedSubjectTypesDbContext>(
+            new StaticRuleProvider(
+                (
+                    "mixed-guid",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "mixed-string",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "mixed-vc-guid",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant()
+        );
+
+        host.Context.Set<MixedGuidSubjectRow>()
+            .AddRange([
+                new MixedGuidSubjectRow
+                {
+                    Id = 1,
+                    SubjectId = guidSubject,
+                    Anchor = _asOf,
+                },
+                new MixedGuidSubjectRow
+                {
+                    Id = 2,
+                    SubjectId = uuidStringSubject,
+                    Anchor = _asOf,
+                },
+                new MixedGuidSubjectRow
+                {
+                    Id = 3,
+                    SubjectId = keptGuid,
+                    Anchor = _asOf,
+                },
+            ]);
+
+        host.Context.Set<MixedStringSubjectRow>()
+            .AddRange([
+                new MixedStringSubjectRow
+                {
+                    Id = 10,
+                    SubjectId = guidSubject.ToString("D"),
+                    Anchor = _asOf,
+                },
+                new MixedStringSubjectRow
+                {
+                    Id = 11,
+                    SubjectId = uuidStringSubject.ToString("D"),
+                    Anchor = _asOf,
+                },
+                new MixedStringSubjectRow
+                {
+                    Id = 12,
+                    SubjectId = "usr_123",
+                    Anchor = _asOf,
+                },
+                new MixedStringSubjectRow
+                {
+                    Id = 13,
+                    SubjectId = "usr_keep",
+                    Anchor = _asOf,
+                },
+            ]);
+
+        host.Context.Set<MixedConvertedGuidSubjectRow>()
+            .AddRange([
+                new MixedConvertedGuidSubjectRow
+                {
+                    Id = 20,
+                    SubjectId = new StrongUserId(guidSubject),
+                    Anchor = _asOf,
+                },
+                new MixedConvertedGuidSubjectRow
+                {
+                    Id = 21,
+                    SubjectId = new StrongUserId(uuidStringSubject),
+                    Anchor = _asOf,
+                },
+                new MixedConvertedGuidSubjectRow
+                {
+                    Id = 22,
+                    SubjectId = new StrongUserId(keptGuid),
+                    Anchor = _asOf,
+                },
+            ]);
+
+        await host.Context.SaveChangesAsync();
+
+        // 1. Guid subject across Guid + string + ValueConverter<StrongUserId, Guid> columns.
+        var guidResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("mixed-user", guidSubject),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        guidResult.EntityFailures.Should().BeEmpty();
+        guidResult
+            .Counts.Single(c => c.EntityType == typeof(MixedGuidSubjectRow))
+            .Affected.Should()
+            .Be(1);
+        guidResult
+            .Counts.Single(c => c.EntityType == typeof(MixedStringSubjectRow))
+            .Affected.Should()
+            .Be(1);
+        guidResult
+            .Counts.Single(c => c.EntityType == typeof(MixedConvertedGuidSubjectRow))
+            .Affected.Should()
+            .Be(1);
+
+        // 2. UUID string subject across string + Guid + ValueConverter<StrongUserId, Guid> columns.
+        var uuidStringResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("mixed-user", uuidStringSubject.ToString("D")),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        uuidStringResult.EntityFailures.Should().BeEmpty();
+        uuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedGuidSubjectRow))
+            .Affected.Should()
+            .Be(1);
+        uuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedStringSubjectRow))
+            .Affected.Should()
+            .Be(1);
+        uuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedConvertedGuidSubjectRow))
+            .Affected.Should()
+            .Be(1);
+
+        // 3. Non-UUID string subject across string + Guid + ValueConverter<StrongUserId, Guid>:
+        // erases string row and leaves Guid rows intact with 0 errors.
+        var nonUuidStringResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("mixed-user", "usr_123"),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        nonUuidStringResult.EntityFailures.Should().BeEmpty();
+        nonUuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedStringSubjectRow))
+            .Affected.Should()
+            .Be(1);
+        nonUuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedGuidSubjectRow))
+            .Affected.Should()
+            .Be(0);
+        nonUuidStringResult
+            .Counts.Single(c => c.EntityType == typeof(MixedConvertedGuidSubjectRow))
+            .Affected.Should()
+            .Be(0);
+
+        (
+            await host
+                .Context.Set<MixedGuidSubjectRow>()
+                .AsNoTracking()
+                .Select(x => x.Id)
+                .ToListAsync()
+        )
+            .Should()
+            .Equal([3]);
+        (
+            await host
+                .Context.Set<MixedStringSubjectRow>()
+                .AsNoTracking()
+                .Select(x => x.Id)
+                .ToListAsync()
+        )
+            .Should()
+            .Equal([13]);
+        (
+            await host
+                .Context.Set<MixedConvertedGuidSubjectRow>()
+                .AsNoTracking()
+                .Select(x => x.Id)
+                .ToListAsync()
+        )
+            .Should()
+            .Equal([22]);
+    }
+
+    [Fact]
+    public void BuildSubjectPredicate_throws_ArgumentException_when_SubjectColumns_is_empty()
+    {
+        var emptyFilter = new ErasureFilter([], "x", HasLegalMinCutoff: false);
+
+        var singleTableAct = () =>
+            PostgresBatchSweepEngine.BuildSingleTableSubjectPredicate(emptyFilter);
+        singleTableAct.Should().Throw<ArgumentException>();
+
+        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
+        var anchorCol = new ColumnMetadata(
+            "Anchor",
+            typeof(DateTimeOffset),
+            "timestamp with time zone",
+            null
+        );
+        var hierarchy = new TptHierarchyMetadata(
+            [],
+            [],
+            [],
+            [],
+            AnchorTableIndex: -1,
+            TenantTableIndex: null
+        );
+        var entity = new RetainedEntityMetadata(
+            typeof(CallerPurgeRow),
+            Guid.Parse("e4000000-0000-0000-0000-000000000099"),
+            "empty-subject-guard",
+            "tpt_empty_guard",
+            "public",
+            [pkCol],
+            anchorCol,
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            [new PhysicalTableTarget("public", "tpt_empty_guard", [pkCol], anchorCol, null)],
+            TphFilter: null,
+            hierarchy,
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
+        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, isTenanted: false);
+
+        var tptAct = () =>
+            PostgresBatchSweepEngine.BuildTptSubjectPredicate(entity, hierarchy, plan, emptyFilter);
+        tptAct.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_skips_foreign_key_graph_read_for_empty_and_single_entity_non_purge_runs()
+    {
+        var subjectId = Guid.Parse("88888888-8888-8888-8888-888888888881");
+        var counter = new ForeignKeyGraphReadCounter();
+
+        await using var host = await CreateHostAsync<FkSkipDbContext>(
+            new StaticRuleProvider(
+                (
+                    "fk-skip-anon",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "fk-skip-purge",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
+            extraRegistrations: services =>
+            {
+                services.AddScoped<PostgresForeignKeyGraphReader>();
+                services.AddScoped<IForeignKeyGraphReader>(sp => new CountingForeignKeyGraphReader(
+                    sp.GetRequiredService<PostgresForeignKeyGraphReader>(),
+                    counter
+                ));
+            }
+        );
+
+        host.Context.Set<FkSkipAnonRow>()
+            .Add(
+                new FkSkipAnonRow
+                {
+                    Id = 1,
+                    UserId = subjectId,
+                    Anchor = _asOf,
+                    Email = "anon@example.com",
+                }
+            );
+        host.Context.Set<FkSkipPurgeRow>()
+            .Add(
+                new FkSkipPurgeRow
+                {
+                    Id = 2,
+                    UserId = subjectId,
+                    Anchor = _asOf,
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        // 1. Empty erasure run (0 matching entities) -> 0 FK graph reads.
+        var emptyResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("unknown-kind", subjectId),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        emptyResult.EntityFailures.Should().BeEmpty();
+        emptyResult.Counts.Should().BeEmpty();
+        counter.ReadCount.Should().Be(0);
+
+        // 2. Single-entity anonymise-only erasure run -> 0 FK graph reads.
+        var anonResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("anon-only", subjectId),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        anonResult.EntityFailures.Should().BeEmpty();
+        anonResult
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(FkSkipAnonRow))
+            .Which.Strategy.Should()
+            .Be(RetentionStrategy.Anonymise);
+        anonResult.Counts.Single().Affected.Should().Be(1);
+        counter.ReadCount.Should().Be(0);
+        (await ReadEmailAsync(host.Database.AdminConnectionString, "public.ep_fk_skip_anon", 1))
+            .Should()
+            .Be("[redacted]");
+
+        // 3. Single-entity purge erasure run -> 1 FK graph read.
+        var purgeResult = await host.Pipeline.ExecuteAsync(
+            new ErasurePipelineRequest(
+                ErasureScope.For("purge-only", subjectId),
+                Tenant: null,
+                At: _asOf,
+                Transaction: ErasureTransaction.Owned
+            )
+        );
+        purgeResult.EntityFailures.Should().BeEmpty();
+        purgeResult
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(FkSkipPurgeRow))
+            .Which.Strategy.Should()
+            .Be(RetentionStrategy.Purge);
+        purgeResult.Counts.Single().Affected.Should().Be(1);
+        counter.ReadCount.Should().Be(1);
+        (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_fk_skip_purge"))
+            .Should()
+            .Be(0);
+    }
+
     private async Task<TestHost<TContext>> CreateHostAsync<TContext>(
         IRetentionRuleProvider? ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
@@ -2005,6 +2364,150 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                     .WithMany()
                     .HasForeignKey(x => x.ParentId)
                     .OnDelete(DeleteBehavior.Restrict);
+            });
+        }
+    }
+
+    // --- Mixed subject column types entities ---
+
+    private readonly record struct StrongUserId(Guid Value);
+
+    [Retain("mixed-guid", "Anchor")]
+    [RetentionEntityId("e4000000-0000-0000-0000-000000000030")]
+    private sealed class MixedGuidSubjectRow
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("mixed-user")]
+        public Guid SubjectId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [Retain("mixed-string", "Anchor")]
+    [RetentionEntityId("e4000000-0000-0000-0000-000000000031")]
+    private sealed class MixedStringSubjectRow
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("mixed-user")]
+        public string SubjectId { get; set; } = string.Empty;
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [Retain("mixed-vc-guid", "Anchor")]
+    [RetentionEntityId("e4000000-0000-0000-0000-000000000032")]
+    private sealed class MixedConvertedGuidSubjectRow
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("mixed-user")]
+        public StrongUserId SubjectId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class MixedSubjectTypesDbContext(
+        DbContextOptions<MixedSubjectTypesDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<MixedGuidSubjectRow>(e =>
+            {
+                e.ToTable("ep_mixed_guid", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<MixedStringSubjectRow>(e =>
+            {
+                e.ToTable("ep_mixed_string", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<MixedConvertedGuidSubjectRow>(e =>
+            {
+                e.ToTable("ep_mixed_vc_guid", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.SubjectId)
+                    .HasConversion(
+                        new ValueConverter<StrongUserId, Guid>(
+                            v => v.Value,
+                            v => new StrongUserId(v)
+                        )
+                    );
+            });
+        }
+    }
+
+    // --- FK graph skip entities ---
+
+    private sealed class ForeignKeyGraphReadCounter
+    {
+        public int ReadCount { get; private set; }
+
+        public void Increment() => ReadCount++;
+    }
+
+    private sealed class CountingForeignKeyGraphReader(
+        IForeignKeyGraphReader inner,
+        ForeignKeyGraphReadCounter counter
+    ) : IForeignKeyGraphReader
+    {
+        public Task<ForeignKeyGraph> ReadAsync(
+            IRetentionRegistry registry,
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Increment();
+            return inner.ReadAsync(registry, cancellationToken);
+        }
+    }
+
+    [Retain("fk-skip-anon", "Anchor")]
+    [RetentionEntityId("e4000000-0000-0000-0000-000000000033")]
+    private sealed class FkSkipAnonRow
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("anon-only")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral, "[redacted]")]
+        public string Email { get; set; } = string.Empty;
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    [Retain("fk-skip-purge", "Anchor")]
+    [RetentionEntityId("e4000000-0000-0000-0000-000000000034")]
+    private sealed class FkSkipPurgeRow
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("purge-only")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class FkSkipDbContext(DbContextOptions<FkSkipDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<FkSkipAnonRow>(e =>
+            {
+                e.ToTable("ep_fk_skip_anon", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<FkSkipPurgeRow>(e =>
+            {
+                e.ToTable("ep_fk_skip_purge", "public");
+                e.HasKey(x => x.Id);
             });
         }
     }

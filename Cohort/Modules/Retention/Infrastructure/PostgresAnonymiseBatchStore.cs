@@ -221,21 +221,13 @@ internal sealed class PostgresAnonymiseBatchStore(
                         timeZone
                     );
 
-                    var fastLoggedCteSql = item.RecordRowKeys
-                        ? $"""
-                            ,
-                            logged AS (
-                                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                                SELECT @runId, @entityId, u.__cohort_record_key
-                                FROM updated u
-                                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                                RETURNING 1
-                            )
-                            """
-                        : string.Empty;
-                    var fastLoggedSelectSql = item.RecordRowKeys
-                        ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
-                        : string.Empty;
+                    var (fastLoggedCteSql, fastLoggedSelectSql) =
+                        PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
+                            qualifiedRunRowsTable,
+                            "updated",
+                            "u",
+                            item.RecordRowKeys
+                        );
 
                     var fastUpdateSql = $"""
                         WITH locked AS (
@@ -845,21 +837,12 @@ internal sealed class PostgresAnonymiseBatchStore(
             unheldKeys[i] = unheldRows[i].RecordKey;
         }
 
-        var loggedCteSql = recordRowKeys
-            ? $"""
-                ,
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, u.__cohort_record_key
-                    FROM updated u
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
-                """
-            : string.Empty;
-        var loggedSelectSql = recordRowKeys
-            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
-            : string.Empty;
+        var (loggedCteSql, loggedSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
+            qualifiedRunRowsTable,
+            "updated",
+            "u",
+            recordRowKeys
+        );
 
         var sql = $"""
             WITH rows_to_update AS (
@@ -1053,21 +1036,12 @@ internal sealed class PostgresAnonymiseBatchStore(
             }
         }
 
-        var loggedCteSql = recordRowKeys
-            ? $"""
-                ,
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, u.__cohort_record_key
-                    FROM updated u
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
-                """
-            : string.Empty;
-        var loggedSelectSql = recordRowKeys
-            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
-            : string.Empty;
+        var (loggedCteSql, loggedSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
+            qualifiedRunRowsTable,
+            "updated",
+            "u",
+            recordRowKeys
+        );
 
         updateCmd.CommandText = $"""
             WITH rows_to_update({string.Join(", ", valueAliases)}) AS (

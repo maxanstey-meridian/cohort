@@ -24,27 +24,15 @@ internal sealed class RetentionErasureService(IRetentionErasurePipeline pipeline
             );
         }
 
-        TenantContext? tenant;
-        if (request is RetentionErasureRequest.TenantedRequest tenanted)
+        var tenant = request switch
         {
-            if (tenanted.Tenant.Id == Guid.Empty)
-            {
-                throw new ArgumentException("Tenant.Id cannot be empty.", nameof(request));
-            }
-
-            tenant = tenanted.Tenant;
-        }
-        else if (request is RetentionErasureRequest.UntenantedRequest)
-        {
-            tenant = null;
-        }
-        else
-        {
-            throw new ArgumentException(
+            RetentionErasureRequest.TenantedRequest tenanted => tenanted.Tenant,
+            RetentionErasureRequest.UntenantedRequest => null,
+            _ => throw new ArgumentException(
                 $"Unsupported erasure request type '{request.GetType().FullName}'.",
                 nameof(request)
-            );
-        }
+            ),
+        };
 
         var result = await pipeline
             .ExecuteAsync(

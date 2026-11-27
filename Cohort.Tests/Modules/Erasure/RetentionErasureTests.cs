@@ -71,6 +71,34 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
                     ErasureScope.For("email", "gone@example.com")
                 )
             );
+        await emptyTenantAct.Should().ThrowAsync<InvalidOperationException>();
+
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "public.retention_runs"))
+            .Should()
+            .Be(0, "invalid requests must fail before writing any ledger row");
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_rejects_empty_tenant_id_on_MultiTenant_before_touching_database()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureTenantedContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "erasure-svc-tenanted",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options => options.MultiTenant("TenantId")
+        );
+
+        var emptyTenantAct = () =>
+            scenario.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Tenanted(
+                    new TenantContext(Guid.Empty),
+                    ErasureScope.For("email", "gone@example.com")
+                )
+            );
         await emptyTenantAct.Should().ThrowAsync<ArgumentException>();
 
         (await CountRowsAsync(scenario.Database.AdminConnectionString, "public.retention_runs"))
@@ -736,6 +764,345 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
         );
     }
 
+    [Fact]
+    public async Task ExecuteAsync_erases_unmarked_derived_subtype_with_ErasureSubject_in_TPH()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureUnmarkedTphContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "es-tph-unmarked",
+                    new RetentionRule(RetentionPeriod.FromYears(7), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant(),
+            async context =>
+            {
+                context
+                    .Set<UnmarkedTphBase>()
+                    .AddRange([
+                        new UnmarkedTphBase { Id = 1, Anchor = _anchor },
+                        new UnmarkedTphSubjectChild
+                        {
+                            Id = 2,
+                            Anchor = _anchor,
+                            ContactEmail = "gone@example.com",
+                        },
+                        new UnmarkedTphSubjectChild
+                        {
+                            Id = 3,
+                            Anchor = _anchor,
+                            ContactEmail = "kept@example.com",
+                        },
+                        new UnmarkedTphSiblingChild
+                        {
+                            Id = 4,
+                            Anchor = _anchor,
+                            Tag = "sibling",
+                        },
+                    ]);
+                await context.SaveChangesAsync();
+            }
+        );
+
+        var result = await scenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "gone@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        result.Complete.Should().BeTrue();
+        result.EntityFailures.Should().BeEmpty();
+        result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(UnmarkedTphBase))
+            .Which.Affected.Should()
+            .Be(1);
+
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tph_unmarked",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("ContactEmail", null))
+                ),
+                RowExpectation.Purged(TestSqlHelpers.Row(2)),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(3),
+                    TestSqlHelpers.Columns(("ContactEmail", "kept@example.com"))
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(4),
+                    TestSqlHelpers.Columns(("Tag", "sibling"))
+                ),
+            ]
+        );
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_erases_unmarked_derived_subtype_with_ErasureSubject_in_TPT()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureUnmarkedTptContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "es-tpt-unmarked",
+                    new RetentionRule(RetentionPeriod.FromYears(7), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant(),
+            async context =>
+            {
+                context
+                    .Set<UnmarkedTptBase>()
+                    .AddRange([
+                        new UnmarkedTptSubjectChild
+                        {
+                            Id = 1,
+                            Anchor = _anchor,
+                            ContactEmail = "gone@example.com",
+                        },
+                        new UnmarkedTptSubjectChild
+                        {
+                            Id = 2,
+                            Anchor = _anchor,
+                            ContactEmail = "kept@example.com",
+                        },
+                        new UnmarkedTptSiblingChild
+                        {
+                            Id = 3,
+                            Anchor = _anchor,
+                            Label = "untouched-sibling",
+                        },
+                    ]);
+                await context.SaveChangesAsync();
+            }
+        );
+
+        var result = await scenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "gone@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        result.Complete.Should().BeTrue();
+        result.EntityFailures.Should().BeEmpty();
+        result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(UnmarkedTptBase))
+            .Which.Affected.Should()
+            .Be(1);
+
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tpt_unmarked_base",
+            [
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                RowExpectation.Present(TestSqlHelpers.Row(2), TestSqlHelpers.Columns(("Id", 2))),
+                RowExpectation.Present(TestSqlHelpers.Row(3), TestSqlHelpers.Columns(("Id", 3))),
+            ]
+        );
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tpt_unmarked_subject",
+            [
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("ContactEmail", "kept@example.com"))
+                ),
+            ]
+        );
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tpt_unmarked_sibling",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(3),
+                    TestSqlHelpers.Columns(("Label", "untouched-sibling"))
+                ),
+            ]
+        );
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_erases_unmarked_derived_subtype_with_ErasureSubject_in_TPC()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureUnmarkedTpcContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "es-tpc-unmarked",
+                    new RetentionRule(RetentionPeriod.FromYears(7), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant(),
+            async context =>
+            {
+                context
+                    .Set<UnmarkedTpcWithSubject>()
+                    .AddRange([
+                        new UnmarkedTpcWithSubject
+                        {
+                            Id = 1,
+                            Anchor = _anchor,
+                            ContactEmail = "gone@example.com",
+                        },
+                        new UnmarkedTpcWithSubject
+                        {
+                            Id = 2,
+                            Anchor = _anchor,
+                            ContactEmail = "kept@example.com",
+                        },
+                    ]);
+                context
+                    .Set<UnmarkedTpcWithoutSubject>()
+                    .Add(
+                        new UnmarkedTpcWithoutSubject
+                        {
+                            Id = 3,
+                            Anchor = _anchor,
+                            Note = "no-subject-column",
+                        }
+                    );
+                await context.SaveChangesAsync();
+            }
+        );
+
+        var result = await scenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "gone@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        result.Complete.Should().BeTrue();
+        result.EntityFailures.Should().BeEmpty();
+        result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(UnmarkedTpcBase))
+            .Which.Affected.Should()
+            .Be(1);
+
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tpc_unmarked_with_subject",
+            [
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("ContactEmail", "kept@example.com"))
+                ),
+            ]
+        );
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_tpc_unmarked_without_subject",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(3),
+                    TestSqlHelpers.Columns(("Note", "no-subject-column"))
+                ),
+            ]
+        );
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_with_Owned_transaction_rejects_active_caller_tx_and_leaves_caller_tx_committable()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureBasicContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "erasure-svc-plain",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                ),
+                (
+                    "erasure-svc-anon",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
+            async context =>
+            {
+                context
+                    .Set<PlainCustomer>()
+                    .AddRange([
+                        new PlainCustomer
+                        {
+                            Id = 1,
+                            Anchor = _anchor,
+                            Email = "owned-in-tx@example.com",
+                        },
+                        new PlainCustomer
+                        {
+                            Id = 2,
+                            Anchor = _anchor,
+                            Email = "kept@example.com",
+                        },
+                    ]);
+                await context.SaveChangesAsync();
+            }
+        );
+
+        await using (var callerTx = await scenario.Context.Database.BeginTransactionAsync())
+        {
+            scenario
+                .Context.Set<PlainCustomer>()
+                .Add(
+                    new PlainCustomer
+                    {
+                        Id = 3,
+                        Anchor = _anchor,
+                        Email = "caller-work@example.com",
+                    }
+                );
+            await scenario.Context.SaveChangesAsync();
+
+            var ownedInCallerTxAct = () =>
+                scenario.Erasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("email", "owned-in-tx@example.com"),
+                        at: _erasureAt,
+                        transaction: ErasureTransaction.Owned
+                    )
+                );
+
+            await ownedInCallerTxAct
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("*ErasureTransaction.Owned*");
+
+            // Caller's transaction must remain intact and committable after Owned rejection.
+            await callerTx.CommitAsync();
+        }
+
+        await TestSqlHelpers.AssertTableStateAsync(
+            scenario.Judge,
+            "es_plain_customers",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", "owned-in-tx@example.com"))
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(3),
+                    TestSqlHelpers.Columns(("Email", "caller-work@example.com"))
+                ),
+            ]
+        );
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "public.retention_runs"))
+            .Should()
+            .Be(0);
+    }
+
     private static async Task<long> CountRowsAsync(string connectionString, string qualifiedTable)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -875,6 +1242,113 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
                 .Entity<TenantedCustomer>()
                 .ToTable("es_tenanted_customers")
                 .HasKey(e => e.Id);
+        }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000005")]
+    [Retain("es-tph-unmarked", "Anchor")]
+    private class UnmarkedTphBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class UnmarkedTphSubjectChild : UnmarkedTphBase
+    {
+        [ErasureSubject("email")]
+        public string ContactEmail { get; set; } = string.Empty;
+    }
+
+    private sealed class UnmarkedTphSiblingChild : UnmarkedTphBase
+    {
+        public string Tag { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureUnmarkedTphContext(
+        DbContextOptions<ErasureUnmarkedTphContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<UnmarkedTphBase>().ToTable("es_tph_unmarked").HasKey(e => e.Id);
+            modelBuilder.Entity<UnmarkedTphSubjectChild>();
+            modelBuilder.Entity<UnmarkedTphSiblingChild>();
+        }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000006")]
+    [Retain("es-tpt-unmarked", "Anchor")]
+    private abstract class UnmarkedTptBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class UnmarkedTptSubjectChild : UnmarkedTptBase
+    {
+        [ErasureSubject("email")]
+        public string ContactEmail { get; set; } = string.Empty;
+    }
+
+    private sealed class UnmarkedTptSiblingChild : UnmarkedTptBase
+    {
+        public string Label { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureUnmarkedTptContext(
+        DbContextOptions<ErasureUnmarkedTptContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<UnmarkedTptBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("es_tpt_unmarked_base");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<UnmarkedTptSubjectChild>().ToTable("es_tpt_unmarked_subject");
+            modelBuilder.Entity<UnmarkedTptSiblingChild>().ToTable("es_tpt_unmarked_sibling");
+        }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000007")]
+    [Retain("es-tpc-unmarked", "Anchor")]
+    private abstract class UnmarkedTpcBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class UnmarkedTpcWithSubject : UnmarkedTpcBase
+    {
+        [ErasureSubject("email")]
+        public string ContactEmail { get; set; } = string.Empty;
+    }
+
+    private sealed class UnmarkedTpcWithoutSubject : UnmarkedTpcBase
+    {
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureUnmarkedTpcContext(
+        DbContextOptions<ErasureUnmarkedTpcContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<UnmarkedTpcBase>(e =>
+            {
+                e.UseTpcMappingStrategy();
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<UnmarkedTpcWithSubject>().ToTable("es_tpc_unmarked_with_subject");
+            modelBuilder
+                .Entity<UnmarkedTpcWithoutSubject>()
+                .ToTable("es_tpc_unmarked_without_subject");
         }
     }
 }

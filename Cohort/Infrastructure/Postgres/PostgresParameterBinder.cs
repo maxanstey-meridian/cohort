@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using Cohort.Modules.Registry.Contracts;
 using Npgsql;
 using NpgsqlTypes;
@@ -127,6 +129,231 @@ internal static class PostgresParameterBinder
 
         var providerValue = ConvertColumnValue(column, value, timeZone);
         return CreateProviderParameter(column, parameterName, providerValue);
+    }
+
+    internal static bool TryCreateErasureSubjectParameter(
+        ColumnMetadata column,
+        string parameterName,
+        object subjectValue,
+        TimeZoneInfo? timeZone,
+        [NotNullWhen(true)] out NpgsqlParameter? parameter
+    )
+    {
+        ArgumentNullException.ThrowIfNull(column);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameterName);
+        ArgumentNullException.ThrowIfNull(subjectValue);
+
+        var converter = column.ValueConverter;
+        var providerClrType = converter?.ProviderClrType ?? column.ClrType;
+        var providerType = Nullable.GetUnderlyingType(providerClrType) ?? providerClrType;
+        var underlyingModelType = converter is not null
+            ? Nullable.GetUnderlyingType(converter.ModelClrType) ?? converter.ModelClrType
+            : null;
+
+        if (
+            converter is not null
+            && underlyingModelType is not null
+            && underlyingModelType.IsInstanceOfType(subjectValue)
+        )
+        {
+            var converted = converter.ConvertToProvider(subjectValue);
+            if (converted is null)
+            {
+                parameter = null;
+                return false;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, converted);
+            return true;
+        }
+
+        if (providerType.IsInstanceOfType(subjectValue))
+        {
+            parameter = CreateProviderParameter(column, parameterName, subjectValue);
+            return true;
+        }
+
+        if (providerType == typeof(string) && subjectValue is Guid guidValue)
+        {
+            var formatted = guidValue.ToString("D");
+            if (converter is not null && underlyingModelType == typeof(string))
+            {
+                var converted = converter.ConvertToProvider(formatted);
+                if (converted is null)
+                {
+                    parameter = null;
+                    return false;
+                }
+
+                parameter = CreateProviderParameter(column, parameterName, converted);
+                return true;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, formatted);
+            return true;
+        }
+
+        if (providerType == typeof(Guid) && subjectValue is string strValue)
+        {
+            if (!Guid.TryParse(strValue, out var parsedGuid))
+            {
+                parameter = null;
+                return false;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, parsedGuid);
+            return true;
+        }
+
+        if (
+            converter is not null
+            && underlyingModelType is not null
+            && TryCoerceTemporalValue(
+                subjectValue,
+                underlyingModelType,
+                timeZone,
+                out var coercedModel
+            )
+        )
+        {
+            var adjustedModel = AdjustTemporalKind(coercedModel, column.StoreType);
+            var converted = converter.ConvertToProvider(adjustedModel);
+            if (converted is null)
+            {
+                parameter = null;
+                return false;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, converted);
+            return true;
+        }
+
+        if (TryCoerceTemporalValue(subjectValue, providerType, timeZone, out var coercedProvider))
+        {
+            var adjustedProvider = AdjustTemporalKind(coercedProvider, column.StoreType);
+            parameter = CreateProviderParameter(column, parameterName, adjustedProvider);
+            return true;
+        }
+
+        if (
+            converter is not null
+            && underlyingModelType is not null
+            && TryCoerceIntegerValue(subjectValue, underlyingModelType, out var coercedModelInt)
+        )
+        {
+            var converted = converter.ConvertToProvider(coercedModelInt);
+            if (converted is null)
+            {
+                parameter = null;
+                return false;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, converted);
+            return true;
+        }
+
+        if (TryCoerceIntegerValue(subjectValue, providerType, out var coercedProviderInt))
+        {
+            parameter = CreateProviderParameter(column, parameterName, coercedProviderInt);
+            return true;
+        }
+
+        if (providerType == typeof(string) && subjectValue is IFormattable formattable)
+        {
+            var formatted = formattable.ToString(null, CultureInfo.InvariantCulture);
+            if (converter is not null && underlyingModelType == typeof(string))
+            {
+                var converted = converter.ConvertToProvider(formatted);
+                if (converted is null)
+                {
+                    parameter = null;
+                    return false;
+                }
+
+                parameter = CreateProviderParameter(column, parameterName, converted);
+                return true;
+            }
+
+            parameter = CreateProviderParameter(column, parameterName, formatted);
+            return true;
+        }
+
+        parameter = null;
+        return false;
+    }
+
+    private static bool TryCoerceIntegerValue(
+        object rawValue,
+        Type targetType,
+        [NotNullWhen(true)] out object? coercedValue
+    )
+    {
+        if (targetType == typeof(short))
+        {
+            switch (rawValue)
+            {
+                case int i when i is >= short.MinValue and <= short.MaxValue:
+                    coercedValue = (short)i;
+                    return true;
+                case long l when l is >= short.MinValue and <= short.MaxValue:
+                    coercedValue = (short)l;
+                    return true;
+                case string s
+                    when short.TryParse(
+                        s,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var parsed
+                    ):
+                    coercedValue = parsed;
+                    return true;
+            }
+        }
+        else if (targetType == typeof(int))
+        {
+            switch (rawValue)
+            {
+                case short s:
+                    coercedValue = (int)s;
+                    return true;
+                case long l when l is >= int.MinValue and <= int.MaxValue:
+                    coercedValue = (int)l;
+                    return true;
+                case string s
+                    when int.TryParse(
+                        s,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var parsed
+                    ):
+                    coercedValue = parsed;
+                    return true;
+            }
+        }
+        else if (targetType == typeof(long))
+        {
+            switch (rawValue)
+            {
+                case short s:
+                    coercedValue = (long)s;
+                    return true;
+                case int i:
+                    coercedValue = (long)i;
+                    return true;
+                case string s
+                    when long.TryParse(
+                        s,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var parsed
+                    ):
+                    coercedValue = parsed;
+                    return true;
+            }
+        }
+
+        coercedValue = null;
+        return false;
     }
 
     internal static NpgsqlParameter CreateProviderParameter(

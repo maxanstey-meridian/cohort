@@ -125,21 +125,12 @@ internal sealed class PostgresPurgeBatchStore(
 
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
 
-        var loggedCteSql = item.RecordRowKeys
-            ? $"""
-                ,
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, d.__cohort_record_key
-                    FROM deleted d
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
-                """
-            : string.Empty;
-        var loggedCountSelectSql = item.RecordRowKeys
-            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
-            : string.Empty;
+        var (loggedCteSql, loggedCountSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
+            qualifiedRunRowsTable,
+            "deleted",
+            "d",
+            item.RecordRowKeys
+        );
 
         var statement2Sql = hasBlockingCheck
             ? $"""

@@ -63,19 +63,31 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
 
         try
         {
-            await using var probeTransaction = await lease
-                .Connection.BeginTransactionAsync(
-                    DataIsolationLevel.ReadCommitted,
-                    cancellationToken
+            await using var cmd = new NpgsqlCommand(
+                "SAVEPOINT __cohort_tx_probe; RELEASE SAVEPOINT __cohort_tx_probe;",
+                lease.Connection
+            );
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (PostgresException ex)
+            when (string.Equals(
+                    ex.SqlState,
+                    PostgresErrorCodes.NoActiveSqlTransaction,
+                    StringComparison.Ordinal
                 )
-                .ConfigureAwait(false);
-            await probeTransaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            )
+        {
             return false;
         }
-        catch (InvalidOperationException)
+        catch (PostgresException ex)
+            when (string.Equals(
+                    ex.SqlState,
+                    PostgresErrorCodes.InFailedSqlTransaction,
+                    StringComparison.Ordinal
+                )
+            )
         {
-            // Npgsql throws an in-memory InvalidOperationException when a raw NpgsqlTransaction
-            // is already active on the caller-opened connection.
             return true;
         }
     }

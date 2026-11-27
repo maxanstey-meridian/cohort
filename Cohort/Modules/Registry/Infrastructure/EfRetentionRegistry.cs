@@ -386,7 +386,15 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                 entityType,
                 mappedProperties
             );
-            var erasureSubjectColumns = BuildErasureSubjectColumns(entityType, mappedProperties);
+            var erasureSubjectColumns = BuildErasureSubjectColumns(
+                entityType,
+                mappingKind,
+                tableName,
+                resolvedSchema,
+                defaultSchema,
+                physicalTables,
+                mappedProperties
+            );
 
             entities.Add(
                 new RetainedEntityMetadata(
@@ -935,35 +943,249 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
 
     private static List<ErasureSubjectColumnMetadata> BuildErasureSubjectColumns(
         IEntityType entityType,
+        EntityMappingKind mappingKind,
+        string? tableName,
+        string? resolvedSchema,
+        string defaultSchema,
+        IReadOnlyList<PhysicalTableTarget> physicalTables,
         Dictionary<string, MappedPropertyMetadata> mappedProperties
     )
     {
         var columns = new List<ErasureSubjectColumnMetadata>();
-        var clrType = entityType.ClrType;
-
-        foreach (
-            var property in entityType.GetProperties().OrderBy(p => p.Name, StringComparer.Ordinal)
-        )
+        var targetsByTable = new Dictionary<(string Schema, string TableName), PhysicalTableTarget>(
+            SchemaTableComparer.Instance
+        );
+        foreach (var target in physicalTables)
         {
-            var attr = FindPropertyAttribute<ErasureSubjectAttribute>(property, clrType);
-            if (attr is null)
-            {
-                continue;
-            }
-
-            var mapped = mappedProperties[property.Name];
-            columns.Add(
-                new ErasureSubjectColumnMetadata(
-                    attr.Kind,
-                    property.Name,
-                    mapped.Column,
-                    mapped.TableSchema,
-                    mapped.TableName
-                )
-            );
+            targetsByTable.TryAdd((target.Schema, target.TableName), target);
         }
 
-        return columns;
+        if (mappingKind == EntityMappingKind.Tpc)
+        {
+            var candidates = new List<IEntityType> { entityType };
+            candidates.AddRange(entityType.GetDerivedTypes());
+
+            foreach (var candidate in candidates)
+            {
+                if (candidate.ClrType.IsAbstract)
+                {
+                    continue;
+                }
+
+                var candidateTable = candidate.GetTableName();
+                if (candidateTable is null)
+                {
+                    continue;
+                }
+
+                if (!ReferenceEquals(FindNearestRetainOwner(candidate), entityType))
+                {
+                    continue;
+                }
+
+                var candidateSchema = candidate.GetSchema() ?? defaultSchema;
+                var candidateStoreObject = StoreObjectIdentifier.Create(
+                    candidate,
+                    StoreObjectType.Table
+                );
+                targetsByTable.TryGetValue((candidateSchema, candidateTable), out var target);
+
+                foreach (var property in candidate.GetProperties())
+                {
+                    var attr = FindPropertyAttribute<ErasureSubjectAttribute>(
+                        property,
+                        candidate.ClrType
+                    );
+                    if (attr is null)
+                    {
+                        continue;
+                    }
+
+                    if (candidateStoreObject is { } so && property.GetColumnName(so) is null)
+                    {
+                        continue;
+                    }
+
+                    var column =
+                        target?.MappedProperties is { } targetMap
+                        && targetMap.TryGetValue(property.Name, out var targetColumn)
+                            ? targetColumn
+                            : CreateColumnMetadata(property, candidateStoreObject);
+
+                    columns.Add(
+                        new ErasureSubjectColumnMetadata(
+                            attr.Kind,
+                            property.Name,
+                            column,
+                            candidateSchema,
+                            candidateTable
+                        )
+                    );
+                }
+            }
+        }
+        else
+        {
+            var clrType = entityType.ClrType;
+            foreach (var property in entityType.GetProperties())
+            {
+                var attr = FindPropertyAttribute<ErasureSubjectAttribute>(property, clrType);
+                if (attr is null)
+                {
+                    continue;
+                }
+
+                var mapped = mappedProperties[property.Name];
+                columns.Add(
+                    new ErasureSubjectColumnMetadata(
+                        attr.Kind,
+                        property.Name,
+                        mapped.Column,
+                        mapped.TableSchema,
+                        mapped.TableName
+                    )
+                );
+            }
+
+            var owningStoreObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+
+            foreach (var derived in entityType.GetDerivedTypes())
+            {
+                if (!ReferenceEquals(FindNearestRetainOwner(derived), entityType))
+                {
+                    continue;
+                }
+
+                foreach (var property in derived.GetDeclaredProperties())
+                {
+                    var attr = FindPropertyAttribute<ErasureSubjectAttribute>(
+                        property,
+                        derived.ClrType
+                    );
+                    if (attr is null)
+                    {
+                        continue;
+                    }
+
+                    string? propSchema;
+                    string? propTable;
+                    ColumnMetadata column;
+
+                    if (mappingKind == EntityMappingKind.Tpt)
+                    {
+                        var declaringEntity = property.DeclaringType as IEntityType ?? derived;
+                        var declaringTable = declaringEntity.GetTableName();
+                        if (declaringTable is not null)
+                        {
+                            propTable = declaringTable;
+                            propSchema = declaringEntity.GetSchema() ?? defaultSchema;
+                            var declaringStoreObject = StoreObjectIdentifier.Create(
+                                declaringEntity,
+                                StoreObjectType.Table
+                            );
+                            column = CreateColumnMetadata(property, declaringStoreObject);
+                        }
+                        else if (tableName is not null && resolvedSchema is not null)
+                        {
+                            propTable = tableName;
+                            propSchema = resolvedSchema;
+                            column = CreateColumnMetadata(property, owningStoreObject);
+                        }
+                        else
+                        {
+                            propTable = null;
+                            propSchema = null;
+                            column = CreateColumnMetadata(property, storeObject: null);
+                        }
+                    }
+                    else if (tableName is not null && resolvedSchema is not null)
+                    {
+                        propTable = tableName;
+                        propSchema = resolvedSchema;
+                        var targetStoreObject = owningStoreObject
+                            ?? StoreObjectIdentifier.Create(derived, StoreObjectType.Table);
+                        column = CreateColumnMetadata(property, targetStoreObject);
+                    }
+                    else
+                    {
+                        var derivedTable = derived.GetTableName();
+                        if (derivedTable is not null)
+                        {
+                            propTable = derivedTable;
+                            propSchema = derived.GetSchema() ?? defaultSchema;
+                            var derivedStoreObject = StoreObjectIdentifier.Create(
+                                derived,
+                                StoreObjectType.Table
+                            );
+                            column = CreateColumnMetadata(property, derivedStoreObject);
+                        }
+                        else
+                        {
+                            propTable = null;
+                            propSchema = null;
+                            column = CreateColumnMetadata(property, storeObject: null);
+                        }
+                    }
+
+                    columns.Add(
+                        new ErasureSubjectColumnMetadata(
+                            attr.Kind,
+                            property.Name,
+                            column,
+                            propSchema,
+                            propTable
+                        )
+                    );
+                }
+            }
+        }
+
+        columns.Sort(
+            static (left, right) =>
+            {
+                var cmp = StringComparer.Ordinal.Compare(left.PropertyName, right.PropertyName);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = StringComparer.Ordinal.Compare(left.Kind, right.Kind);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = StringComparer.Ordinal.Compare(left.TableSchema, right.TableSchema);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = StringComparer.Ordinal.Compare(left.TableName, right.TableName);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                return StringComparer.Ordinal.Compare(
+                    left.Column.ColumnName,
+                    right.Column.ColumnName
+                );
+            }
+        );
+
+        var seen =
+            new HashSet<(string Kind, string? TableSchema, string? TableName, string ColumnName)>();
+        var deduplicated = new List<ErasureSubjectColumnMetadata>(columns.Count);
+        foreach (var entry in columns)
+        {
+            if (seen.Add((entry.Kind, entry.TableSchema, entry.TableName, entry.Column.ColumnName)))
+            {
+                deduplicated.Add(entry);
+            }
+        }
+
+        return deduplicated;
     }
 
     private static TAttribute? FindPropertyAttribute<TAttribute>(

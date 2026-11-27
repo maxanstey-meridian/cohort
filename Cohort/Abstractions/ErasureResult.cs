@@ -10,7 +10,8 @@ namespace Cohort.Domain;
 /// Failure messages recorded for entities that could not be processed.
 /// </param>
 /// <param name="Complete">
-/// Whether all matching rows were retired without holds, skips, blocks, or failures.
+/// Whether all matching rows were retired without holds, blocks, skips, deferrals,
+/// legal-minimum retentions, or failures.
 /// </param>
 public sealed record ErasureResult(
     Guid SweepId,

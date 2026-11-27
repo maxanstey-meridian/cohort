@@ -65,12 +65,18 @@ internal static class RetentionRunPipeline
         );
     }
 
+    internal static Guid? ResolveScopedTenantId(RetainedEntityMetadata entity, Guid? tenantId) =>
+        tenantId is not null && !entity.IsTenantless && entity.TenantColumn is not null
+            ? tenantId
+            : null;
+
     internal static async Task<RetentionRunOutcome> ExecuteRunAsync<TWorkItem>(
         IRetentionRegistry registry,
         Guid? tenantId,
         string runKind,
         IReadOnlyList<TWorkItem> workItems,
         Func<TWorkItem, RetainedEntityMetadata> getEntity,
+        Func<TWorkItem, bool> needsBlockingPaths,
         Func<TWorkItem, IReadOnlyList<BlockingForeignKeyPath>, TWorkItem> attachBlockingPaths,
         Func<Guid, TWorkItem, CancellationToken, Task<EntitySweepCount>> executeWorkItemAsync,
         IForeignKeyGraphReader foreignKeyGraphReader,
@@ -79,32 +85,45 @@ internal static class RetentionRunPipeline
         CancellationToken cancellationToken
     )
     {
-        var fkGraph = await foreignKeyGraphReader
-            .ReadAsync(registry, cancellationToken)
-            .ConfigureAwait(false);
-
-        var workItemsByEntityId = new Dictionary<Guid, TWorkItem>(workItems.Count);
-        foreach (var workItem in workItems)
+        IReadOnlyList<TWorkItem> orderedWorkItems;
+        if (workItems.Count > 1 || (workItems.Count == 1 && needsBlockingPaths(workItems[0])))
         {
-            var entity = getEntity(workItem);
-            var blockingPaths = fkGraph.EntityPlans.TryGetValue(entity.EntityId, out var entityPlan)
-                ? entityPlan.BlockingPaths
-                : [];
-            workItemsByEntityId[entity.EntityId] = attachBlockingPaths(workItem, blockingPaths);
-        }
+            var fkGraph = await foreignKeyGraphReader
+                .ReadAsync(registry, cancellationToken)
+                .ConfigureAwait(false);
 
-        var orderedWorkItems = new List<TWorkItem>(workItems.Count);
-        foreach (var entityId in fkGraph.ChildFirstEntityOrder)
-        {
-            if (workItemsByEntityId.Remove(entityId, out var orderedItem))
+            var workItemsByEntityId = new Dictionary<Guid, TWorkItem>(workItems.Count);
+            foreach (var workItem in workItems)
             {
-                orderedWorkItems.Add(orderedItem);
+                var entity = getEntity(workItem);
+                var blockingPaths = fkGraph.EntityPlans.TryGetValue(
+                    entity.EntityId,
+                    out var entityPlan
+                )
+                    ? entityPlan.BlockingPaths
+                    : [];
+                workItemsByEntityId[entity.EntityId] = attachBlockingPaths(workItem, blockingPaths);
             }
-        }
 
-        foreach (var remaining in workItemsByEntityId.Values)
+            var ordered = new List<TWorkItem>(workItems.Count);
+            foreach (var entityId in fkGraph.ChildFirstEntityOrder)
+            {
+                if (workItemsByEntityId.Remove(entityId, out var orderedItem))
+                {
+                    ordered.Add(orderedItem);
+                }
+            }
+
+            foreach (var remaining in workItemsByEntityId.Values)
+            {
+                ordered.Add(remaining);
+            }
+
+            orderedWorkItems = ordered;
+        }
+        else
         {
-            orderedWorkItems.Add(remaining);
+            orderedWorkItems = workItems;
         }
 
         var startedAt = timeProvider.GetUtcNow().ToUniversalTime();

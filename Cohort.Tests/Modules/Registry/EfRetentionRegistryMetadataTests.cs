@@ -660,15 +660,137 @@ public sealed class EfRetentionRegistryMetadataTests
             e.EntityType == typeof(ErasureTpcAbstractBase)
         );
         tpcBase.MappingKind.Should().Be(EntityMappingKind.Tpc);
-        tpcBase.ErasureSubjectColumns.Should().ContainSingle();
-        tpcBase.ErasureSubjectColumns[0].Kind.Should().Be("user");
-        tpcBase.ErasureSubjectColumns[0].PropertyName.Should().Be("SubjectId");
+        tpcBase
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("SubjectId", "user", "public", "erasure_tpc_alpha", "alpha_subject_id"),
+                ("SubjectId", "user", "public", "erasure_tpc_beta", "SubjectId")
+            );
 
         var tpcTableA = tpcBase.PhysicalTables.Single(t => t.TableName == "erasure_tpc_alpha");
         tpcTableA.MappedProperties!["SubjectId"].ColumnName.Should().Be("alpha_subject_id");
 
         var tpcTableB = tpcBase.PhysicalTables.Single(t => t.TableName == "erasure_tpc_beta");
         tpcTableB.MappedProperties!["SubjectId"].ColumnName.Should().Be("SubjectId");
+    }
+
+    [Fact]
+    public void Erasure_subject_columns_discover_unmarked_derived_subtypes_in_tph_and_deduplicate_shared_columns()
+    {
+        using var context = CreateContext<ErasureSubjectTphUnmarkedSubtypeContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var baseMeta = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTphUnmarkedBase)
+        );
+        baseMeta.MappingKind.Should().Be(EntityMappingKind.Tph);
+        baseMeta
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("AlphaSharedUserId", "user", "public", "erasure_tph_unmarked", "shared_user_id"),
+                ("ChildSubjectId", "user", "public", "erasure_tph_unmarked", "child_subject_id")
+            );
+
+        var markedSibling = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTphMarkedSibling)
+        );
+        markedSibling
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("SiblingAdminId", "admin", "public", "erasure_tph_unmarked", "sibling_admin_id")
+            );
+    }
+
+    [Fact]
+    public void Erasure_subject_columns_discover_unmarked_derived_subtypes_in_tpt_and_exclude_marked_siblings()
+    {
+        using var context = CreateContext<ErasureSubjectTptUnmarkedSubtypeContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var baseMeta = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTptUnmarkedBase)
+        );
+        baseMeta.MappingKind.Should().Be(EntityMappingKind.Tpt);
+        baseMeta
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("BaseOrgId", "org", "public", "erasure_tpt_unmarked_base", "base_org_id"),
+                ("ChildUserId", "user", "public", "erasure_tpt_unmarked_child", "child_user_id"),
+                (
+                    "GrandchildAgentId",
+                    "agent",
+                    "public",
+                    "erasure_tpt_unmarked_grandchild",
+                    "grandchild_agent_id"
+                )
+            );
+
+        var markedSibling = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTptMarkedSibling)
+        );
+        markedSibling
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("BaseOrgId", "org", "public", "erasure_tpt_unmarked_base", "base_org_id"),
+                (
+                    "SiblingBillingId",
+                    "billing",
+                    "public",
+                    "erasure_tpt_marked_sibling",
+                    "sibling_billing_id"
+                )
+            );
+    }
+
+    [Fact]
+    public void Erasure_subject_columns_discover_unmarked_derived_subtype_only_in_tpc_and_skip_unannotated_concrete_tables()
+    {
+        using var context = CreateContext<ErasureSubjectTpcSingleSubtypeContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var baseMeta = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTpcSingleSubtypeBase)
+        );
+        baseMeta.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        baseMeta
+            .PhysicalTables.Select(t => t.TableName)
+            .Should()
+            .Equal("erasure_tpc_with_subject", "erasure_tpc_without_subject");
+        baseMeta
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("SubtypeUserId", "user", "public", "erasure_tpc_with_subject", "subtype_user_id")
+            );
+
+        var markedSibling = registry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTpcMarkedSibling)
+        );
+        markedSibling
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("MarkedUserId", "user", "public", "erasure_tpc_marked_sibling", "marked_user_id")
+            );
     }
 
     private static TContext CreateContext<TContext>()
@@ -1419,6 +1541,180 @@ public sealed class EfRetentionRegistryMetadataTests
                 )
             );
             modelBuilder.Entity<ErasureTpcBeta>(e => e.ToTable("erasure_tpc_beta"));
+        }
+    }
+
+    // --- Unmarked derived subtypes with [ErasureSubject] across TPH, TPT, and TPC ---
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002c")]
+    [Retain("erasure-tph-unmarked", nameof(CreatedAt))]
+    private abstract class ErasureTphUnmarkedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ErasureTphUnmarkedAlpha : ErasureTphUnmarkedBase
+    {
+        [ErasureSubject("user")]
+        public string ChildSubjectId { get; set; } = string.Empty;
+
+        [ErasureSubject("user")]
+        public string AlphaSharedUserId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureTphUnmarkedBeta : ErasureTphUnmarkedBase
+    {
+        [ErasureSubject("user")]
+        public string BetaSharedUserId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002d")]
+    [Retain("erasure-tph-marked-sibling", nameof(CreatedAt))]
+    private sealed class ErasureTphMarkedSibling : ErasureTphUnmarkedBase
+    {
+        [ErasureSubject("admin")]
+        public string SiblingAdminId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureSubjectTphUnmarkedSubtypeContext(
+        DbContextOptions<ErasureSubjectTphUnmarkedSubtypeContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTphUnmarkedBase>(e =>
+            {
+                e.ToTable("erasure_tph_unmarked");
+                e.HasDiscriminator<string>("kind")
+                    .HasValue<ErasureTphUnmarkedAlpha>("alpha")
+                    .HasValue<ErasureTphUnmarkedBeta>("beta")
+                    .HasValue<ErasureTphMarkedSibling>("marked");
+            });
+            modelBuilder.Entity<ErasureTphUnmarkedAlpha>(e =>
+            {
+                e.Property(x => x.ChildSubjectId).HasColumnName("child_subject_id");
+                e.Property(x => x.AlphaSharedUserId).HasColumnName("shared_user_id");
+            });
+            modelBuilder.Entity<ErasureTphUnmarkedBeta>(e =>
+                e.Property(x => x.BetaSharedUserId).HasColumnName("shared_user_id")
+            );
+            modelBuilder.Entity<ErasureTphMarkedSibling>(e =>
+                e.Property(x => x.SiblingAdminId).HasColumnName("sibling_admin_id")
+            );
+        }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002e")]
+    [Retain("erasure-tpt-unmarked", nameof(CreatedAt))]
+    private abstract class ErasureTptUnmarkedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [ErasureSubject("org")]
+        public string BaseOrgId { get; set; } = string.Empty;
+    }
+
+    private class ErasureTptUnmarkedChild : ErasureTptUnmarkedBase
+    {
+        [ErasureSubject("user")]
+        public string ChildUserId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureTptUnmarkedGrandchild : ErasureTptUnmarkedChild
+    {
+        [ErasureSubject("agent")]
+        public string GrandchildAgentId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002f")]
+    [Retain("erasure-tpt-marked-sibling", nameof(CreatedAt))]
+    private sealed class ErasureTptMarkedSibling : ErasureTptUnmarkedBase
+    {
+        [ErasureSubject("billing")]
+        public string SiblingBillingId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureSubjectTptUnmarkedSubtypeContext(
+        DbContextOptions<ErasureSubjectTptUnmarkedSubtypeContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTptUnmarkedBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("erasure_tpt_unmarked_base");
+                e.Property(x => x.BaseOrgId).HasColumnName("base_org_id");
+            });
+            modelBuilder.Entity<ErasureTptUnmarkedChild>(e =>
+            {
+                e.ToTable("erasure_tpt_unmarked_child");
+                e.Property(x => x.ChildUserId).HasColumnName("child_user_id");
+            });
+            modelBuilder.Entity<ErasureTptUnmarkedGrandchild>(e =>
+            {
+                e.ToTable("erasure_tpt_unmarked_grandchild");
+                e.Property(x => x.GrandchildAgentId).HasColumnName("grandchild_agent_id");
+            });
+            modelBuilder.Entity<ErasureTptMarkedSibling>(e =>
+            {
+                e.ToTable("erasure_tpt_marked_sibling");
+                e.Property(x => x.SiblingBillingId).HasColumnName("sibling_billing_id");
+            });
+        }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000030")]
+    [Retain("erasure-tpc-single-subtype", nameof(CreatedAt))]
+    private abstract class ErasureTpcSingleSubtypeBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ErasureTpcWithSubject : ErasureTpcSingleSubtypeBase
+    {
+        [ErasureSubject("user")]
+        public string SubtypeUserId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureTpcWithoutSubject : ErasureTpcSingleSubtypeBase
+    {
+        public string Notes { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000031")]
+    [Retain("erasure-tpc-marked-sibling", nameof(CreatedAt))]
+    private sealed class ErasureTpcMarkedSibling : ErasureTpcSingleSubtypeBase
+    {
+        [ErasureSubject("user")]
+        public string MarkedUserId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureSubjectTpcSingleSubtypeContext(
+        DbContextOptions<ErasureSubjectTpcSingleSubtypeContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTpcSingleSubtypeBase>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<ErasureTpcWithSubject>(e =>
+                e.ToTable("erasure_tpc_with_subject", tb =>
+                    tb.Property(x => x.SubtypeUserId).HasColumnName("subtype_user_id")
+                )
+            );
+            modelBuilder.Entity<ErasureTpcWithoutSubject>(e =>
+                e.ToTable("erasure_tpc_without_subject")
+            );
+            modelBuilder.Entity<ErasureTpcMarkedSibling>(e =>
+                e.ToTable("erasure_tpc_marked_sibling", tb =>
+                    tb.Property(x => x.MarkedUserId).HasColumnName("marked_user_id")
+                )
+            );
         }
     }
 }

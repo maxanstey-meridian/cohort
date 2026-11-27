@@ -1264,6 +1264,136 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         updated.AnonymisedOn.Should().Be(new DateOnly(2026, 6, 2));
     }
 
+    [Fact]
+    public void Constructor_WithInvalidTimeZone_DoesNotThrow()
+    {
+        var options = new CohortOptionsBuilder()
+            .SingleTenant()
+            .TimeZone("Not/A_Real_TimeZone")
+            .Build();
+        using var context = CreateDbContext("Host=localhost;Database=unused");
+        using var provider = new ServiceCollection().BuildServiceProvider();
+
+        var act = () => CreateStore(context, options, provider);
+
+        act.Should().NotThrow();
+    }
+
+    [Fact]
+    public async Task ExecuteEntityAsync_WithNonUtcAsOf_SucceedsAcrossFastPathFactoryPathAndTpt()
+    {
+        var nonUtcAsOf = new DateTimeOffset(2026, 5, 1, 14, 0, 0, TimeSpan.FromHours(2));
+        var expectedUtc = nonUtcAsOf.ToUniversalTime();
+        var cutoff = expectedUtc.AddDays(-30);
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+
+        context.BuiltInRecords.Add(
+            new BuiltInRecord
+            {
+                Id = 1,
+                AnchorAt = cutoff.AddDays(-1),
+                Email = "fast@example.com",
+                Phone = "555-0100",
+                DisplayName = "Fast",
+            }
+        );
+        context.StaticOnlyRecords.Add(
+            new StaticOnlyRecord
+            {
+                Id = 1,
+                AnchorAt = cutoff.AddDays(-1),
+                Token = "orig-token",
+            }
+        );
+        context.TptBases.Add(
+            new TptAnonBase
+            {
+                Id = 1,
+                AnchorAt = cutoff.AddDays(-1),
+                BaseEmail = "tpt@example.com",
+            }
+        );
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var runId = await InsertRunRowAsync(context, expectedUtc);
+        var options = new CohortOptionsBuilder().SingleTenant().BatchSize(10).Build();
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+
+        var services = new ServiceCollection();
+        services.AddSingleton(new RecordingStaticFactory());
+        using var provider = services.BuildServiceProvider();
+        var store = CreateStore(context, options, provider);
+
+        var rule = new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise);
+
+        var builtInMeta = registry.Entities.Single(e => e.EntityType == typeof(BuiltInRecord));
+        var builtInCount = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            nonUtcAsOf,
+            new AnonymiseEntityWorkItem(
+                builtInMeta,
+                rule,
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(BuiltInRecord.AnonymisedAt),
+                []
+            )
+        );
+        builtInCount.Affected.Should().Be(1);
+
+        var factoryMeta = registry.Entities.Single(e => e.EntityType == typeof(StaticOnlyRecord));
+        var factoryCount = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            nonUtcAsOf,
+            new AnonymiseEntityWorkItem(
+                factoryMeta,
+                rule,
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(StaticOnlyRecord.AnonymisedAt),
+                []
+            )
+        );
+        factoryCount.Affected.Should().Be(1);
+
+        var tptMeta = registry.Entities.Single(e => e.EntityType == typeof(TptAnonBase));
+        var tptCount = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            nonUtcAsOf,
+            new AnonymiseEntityWorkItem(
+                tptMeta,
+                rule,
+                cutoff,
+                DateOnly.FromDateTime(cutoff.UtcDateTime),
+                nameof(TptAnonBase.AnonymisedAt),
+                []
+            )
+        );
+        tptCount.Affected.Should().Be(1);
+
+        var builtInRow = await context.BuiltInRecords.AsNoTracking().SingleAsync(r => r.Id == 1);
+        builtInRow.Email.Should().BeNull();
+        builtInRow.AnonymisedAt.Should().Be(expectedUtc);
+
+        var factoryRow = await context.StaticOnlyRecords.AsNoTracking().SingleAsync(r => r.Id == 1);
+        factoryRow.Token.Should().Be("static-batch-1");
+        factoryRow.AnonymisedAt.Should().Be(expectedUtc);
+
+        var tptRow = await context.TptBases.AsNoTracking().SingleAsync(r => r.Id == 1);
+        tptRow.BaseEmail.Should().BeNull();
+        tptRow.AnonymisedAt.Should().Be(expectedUtc);
+    }
+
     private static PostgresAnonymiseBatchStore CreateStore(
         AnonymiseStoreTestDbContext context,
         CohortOptions options,

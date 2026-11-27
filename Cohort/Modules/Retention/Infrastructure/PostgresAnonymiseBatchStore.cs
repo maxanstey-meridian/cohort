@@ -23,7 +23,6 @@ internal sealed class PostgresAnonymiseBatchStore(
 ) : IAnonymiseBatchStore
 {
     private const int MaxParametersPerValuesStatement = 30000;
-    private readonly TimeZoneInfo _timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
     public async Task<EntitySweepCount> ExecuteEntityAsync(
         string cohortSchema,
@@ -56,6 +55,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             return ZeroCount(entity, scopedTenantId);
         }
 
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
         var factoryPlan = ResolveFactories(entity);
 
         var dbContext = dbContextAccessor.GetRequiredDbContext();
@@ -72,6 +72,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         cohortSchema,
                         runId,
                         asOf,
+                        timeZone,
                         item,
                         factoryPlan,
                         scopedTenantId,
@@ -86,6 +87,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         cohortSchema,
                         runId,
                         asOf,
+                        timeZone,
                         item,
                         factoryPlan,
                         scopedTenantId,
@@ -103,6 +105,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         cohortSchema,
                         runId,
                         asOf,
+                        timeZone,
                         item,
                         factoryPlan,
                         target,
@@ -160,6 +163,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         EntityFactoryPlan factoryPlan,
         Guid? scopedTenantId,
@@ -181,6 +185,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
+                    timeZone,
                     item,
                     factoryPlan,
                     target,
@@ -218,6 +223,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         EntityFactoryPlan factoryPlan,
         PhysicalTableTarget target,
@@ -269,6 +275,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
+                    timeZone,
                     item,
                     factoryPlan,
                     target,
@@ -401,6 +408,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         EntityFactoryPlan factoryPlan,
         PhysicalTableTarget target,
@@ -611,7 +619,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         target,
                         anonymisedAtColumn,
                         asOf,
-                        _timeZone
+                        timeZone
                     );
                     var builtSet = ColumnAssignmentSql.BuildSetClause(staticAssignments, "ca");
 
@@ -714,7 +722,10 @@ internal sealed class PostgresAnonymiseBatchStore(
                         }
                     );
                     updateCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf }
+                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                        {
+                            Value = asOf.ToUniversalTime(),
+                        }
                     );
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
@@ -823,7 +834,10 @@ internal sealed class PostgresAnonymiseBatchStore(
                             }
                         );
                         classifyCmd.Parameters.Add(
-                            new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf }
+                            new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                            {
+                                Value = asOf.ToUniversalTime(),
+                            }
                         );
 
                         await using var reader = await classifyCmd
@@ -890,7 +904,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                             target,
                             anonymisedAtColumn,
                             asOf,
-                            _timeZone,
+                            timeZone,
                             staticFactoryValues
                         );
                         var deduplicated = DeduplicateUpdates(orderedUpdates);
@@ -1258,6 +1272,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         EntityFactoryPlan factoryPlan,
         Guid? scopedTenantId,
@@ -1322,6 +1337,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
+                    timeZone,
                     item,
                     factoryPlan,
                     hierarchy,
@@ -1445,6 +1461,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
+        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         EntityFactoryPlan factoryPlan,
         TptHierarchyMetadata hierarchy,
@@ -1691,7 +1708,10 @@ internal sealed class PostgresAnonymiseBatchStore(
                         }
                     );
                     classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf }
+                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                        {
+                            Value = asOf.ToUniversalTime(),
+                        }
                     );
 
                     await using var reader = await classifyCmd
@@ -1794,7 +1814,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         hierarchy,
                         factoryPlan,
                         asOf,
-                        _timeZone,
+                        timeZone,
                         staticFactoryValues
                     );
 

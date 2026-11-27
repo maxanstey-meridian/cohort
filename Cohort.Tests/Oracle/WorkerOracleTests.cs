@@ -13,12 +13,11 @@ namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/worker.oracle.yaml (Decision D1). Test method names
 // normalise (lowercase, alphanumeric only) to their row id (Decision D4). All three worker rows
-// are shortfall rows (Decision D3): they assert the locked expect and fail plainly today because
-// AddCohortWorker throws NotImplementedException ("Not implemented: slice 'worker'"). The
-// scheduled run is driven through Microsoft.Extensions.Time.Testing.FakeTimeProvider instead of
-// wall-clock waits, and the sweep is a hand-written port fake that lets the test release each
-// recorded call, so assertions are deterministic however the worker schedules its continuations.
-// No database resources are used, so the shared Postgres container fixture is not joined.
+// are active and assert the locked expect. The scheduled run is driven through
+// Microsoft.Extensions.Time.Testing.FakeTimeProvider instead of wall-clock waits, and the sweep
+// is a hand-written port fake that lets the test release each recorded call, so assertions are
+// deterministic however the worker schedules its continuations. No database resources are used,
+// so the shared Postgres container fixture is not joined.
 public sealed class WorkerOracleTests
 {
     private const string WorkerSchedule = "0 3 * * *";
@@ -36,7 +35,6 @@ public sealed class WorkerOracleTests
     // Row api_ext_service_collection_extensions_add_cohort_worker: AddCohortWorker returns the
     // same collection and registers the background worker on a container a host can compose.
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Ext_Service_Collection_Extensions_Add_Cohort_Worker()
     {
         var (services, _, _, _) = BuildServices([
@@ -69,7 +67,6 @@ public sealed class WorkerOracleTests
     // sweep, and the scheduled worker resolves it from the container, enumerates it once per run,
     // and sweeps each tenant it returns exactly once.
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Tenant_Source_Get_Tenants_Async()
     {
         AssertTenantSourcePortShape();
@@ -109,7 +106,6 @@ public sealed class WorkerOracleTests
     // non-occurrence times and windows stay quiet, and a long stall produces one run on the next
     // occurrence — never a catch-up of missed occurrences (no abandoned-run recovery).
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Worker_Thin()
     {
         var (services, clock, _, sweep) = BuildServices([new TenantContext(_tenantOneId)]);

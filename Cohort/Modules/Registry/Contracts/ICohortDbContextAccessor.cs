@@ -8,4 +8,6 @@ internal interface ICohortDbContextAccessor
     public DbContext GetRequiredDbContext();
 
     public IDbContextOptions? GetDbContextOptions() => null;
+
+    public DbContext? TryGetDbContext() => null;
 }

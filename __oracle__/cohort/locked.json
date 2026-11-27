@@ -1,5 +1,5 @@
 {
-  "lockedAt": "2026-11-27T19:31:45.158Z",
+  "lockedAt": "2026-11-27T22:59:05.353Z",
   "kind": "cli",
   "rows": {
     "api_attr_erasure_subject": "1af29408680e5f8c89310942b35ec4a0f1754167b991706ff784d48cab8303ea",
@@ -163,8 +163,8 @@
     "ruling_soft_delete_config": "1dd63b419e6083cf9bd6a6d92bc447c94cad2c134b655727d1ca74ecf807ed4e",
     "ruling_soft_delete_in_scope": "231d3ba57ef7ad4e1ba8e2133ac418730cef6d2ca3c963fd0134a5bb242c84c3",
     "ruling_soft_delete_timestamp_only": "cb856e232fd6c1b461c7eee018fd12f65957df1fc628d239dc8163d889aa2d98",
-    "api_ext_service_collection_extensions_add_cohort_worker": "195e8bbdf3527866c9a98c9f499fce70b8c6096501eebf2f39a14541d7cca298",
-    "api_port_retention_tenant_source_get_tenants_async": "f321d801eacaad10e69d36bad762560c795251ce24b816f2da70c50175001fb0",
-    "ruling_worker_thin": "3619a9a770235af9c473b7cd15b2335e2d420a73248564f01e7cd31172a44e76"
+    "api_ext_service_collection_extensions_add_cohort_worker": "d0900d01f46c3d66e790880d18aa3af04aa88b548c53a25d9c871872ea9cc774",
+    "api_port_retention_tenant_source_get_tenants_async": "eb13ecaabeec62044a2cb2efa22fff47c23ab439945898d75817bdb25bd63d73",
+    "ruling_worker_thin": "6f82cf2867a7612545c1b549453cd250473dcbceb9dc0c7a06a88ee9de9f467f"
   }
 }

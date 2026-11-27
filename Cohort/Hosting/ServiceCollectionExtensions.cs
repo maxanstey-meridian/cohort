@@ -8,6 +8,7 @@ using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace Cohort.Hosting;
 
@@ -49,8 +50,14 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>Registers the scheduled background retention worker.</summary>
-    public static IServiceCollection AddCohortWorker(this IServiceCollection services) =>
-        throw new NotImplementedException("Not implemented: slice 'worker'");
+    public static IServiceCollection AddCohortWorker(this IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IHostedService, CohortRetentionWorker>()
+        );
+        return services;
+    }
 
     /// <summary>
     /// Registers an in-transaction retirement step for the specified retained entity type.

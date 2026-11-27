@@ -1,0 +1,254 @@
+using System.Reflection;
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Modules.Registry.Contracts;
+using Cronos;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Cohort.Hosting;
+
+internal sealed class CohortRetentionWorker : BackgroundService
+{
+    // Task.Delay caps timers at uint.MaxValue - 1 milliseconds (~49.7 days); 45-day chunks
+    // keep schedules up to 45 days to a single timer while allowing quarterly/yearly crons.
+    private static readonly TimeSpan _maxDelayChunk = TimeSpan.FromDays(45);
+
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<CohortRetentionWorker> _logger;
+    private readonly TenancyMode _tenancyMode;
+    private readonly CronExpression _cron;
+    private readonly TimeZoneInfo _timeZone;
+
+    private bool? _hasRetainedTenantlessEntities;
+
+    public CohortRetentionWorker(
+        IServiceScopeFactory scopeFactory,
+        CohortOptions options,
+        TimeProvider timeProvider,
+        ILogger<CohortRetentionWorker>? logger = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+
+        if (options.TenancyMode is not (TenancyMode.SingleTenant or TenancyMode.MultiTenant))
+        {
+            throw new InvalidOperationException(
+                $"CohortRetentionWorker requires TenancyMode.SingleTenant or TenancyMode.MultiTenant, but TenancyMode was '{options.TenancyMode}'."
+            );
+        }
+
+        if (string.IsNullOrWhiteSpace(options.Schedule))
+        {
+            throw new InvalidOperationException(
+                "CohortRetentionWorker requires a non-empty cron expression in CohortOptions.Schedule."
+            );
+        }
+
+        if (string.IsNullOrWhiteSpace(options.TimeZone))
+        {
+            throw new InvalidOperationException(
+                "CohortRetentionWorker requires a non-empty time zone identifier in CohortOptions.TimeZone."
+            );
+        }
+
+        _scopeFactory = scopeFactory;
+        _timeProvider = timeProvider;
+        _logger = logger ?? NullLogger<CohortRetentionWorker>.Instance;
+        _tenancyMode = options.TenancyMode;
+        _cron = ParseCron(options.Schedule);
+        _timeZone = ResolveTimeZone(options.TimeZone);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var nowUtc = _timeProvider.GetUtcNow();
+            var nextUtc = _cron.GetNextOccurrence(nowUtc, _timeZone, inclusive: false);
+            if (nextUtc is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await WaitUntilAsync(nextUtc.Value, stoppingToken).ConfigureAwait(false);
+                await RunTickAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task WaitUntilAsync(DateTimeOffset targetUtc, CancellationToken stoppingToken)
+    {
+        while (true)
+        {
+            var remaining = targetUtc - _timeProvider.GetUtcNow();
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            var chunk = remaining > _maxDelayChunk ? _maxDelayChunk : remaining;
+            await Task.Delay(chunk, _timeProvider, stoppingToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunTickAsync(CancellationToken stoppingToken)
+    {
+        if (_tenancyMode == TenancyMode.SingleTenant)
+        {
+            await RunSweepInScopeAsync(
+                    RetentionSweepRequest.Untenanted(),
+                    "untenanted",
+                    stoppingToken
+                )
+                .ConfigureAwait(false);
+            return;
+        }
+
+        IReadOnlyList<TenantContext> tenants = [];
+        try
+        {
+            await using var tenantScope = _scopeFactory.CreateAsyncScope();
+            var tenantSource =
+                tenantScope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
+            tenants = await tenantSource.GetTenantsAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to retrieve tenants for scheduled retention sweep.");
+        }
+
+        foreach (var tenant in tenants)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            await RunSweepInScopeAsync(
+                    RetentionSweepRequest.Tenanted(tenant),
+                    $"tenant '{tenant.Id}'",
+                    stoppingToken
+                )
+                .ConfigureAwait(false);
+        }
+
+        stoppingToken.ThrowIfCancellationRequested();
+        if (await HasRetainedTenantlessEntitiesAsync().ConfigureAwait(false))
+        {
+            await RunSweepInScopeAsync(
+                    RetentionSweepRequest.Untenanted(),
+                    "untenanted",
+                    stoppingToken
+                )
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunSweepInScopeAsync(
+        RetentionSweepRequest request,
+        string scopeLabel,
+        CancellationToken stoppingToken
+    )
+    {
+        try
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            _ = await sweep.ExecuteAsync(request, stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Scheduled retention sweep failed for {Scope}.", scopeLabel);
+        }
+    }
+
+    private async ValueTask<bool> HasRetainedTenantlessEntitiesAsync()
+    {
+        if (_hasRetainedTenantlessEntities is { } cached)
+        {
+            return cached;
+        }
+
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var accessor = scope.ServiceProvider.GetService<ICohortDbContextAccessor>();
+        var dbContext = accessor?.TryGetDbContext();
+        if (dbContext is null)
+        {
+            _hasRetainedTenantlessEntities = false;
+            return false;
+        }
+
+        var hasTenantless = false;
+        foreach (var entityType in dbContext.Model.GetEntityTypes())
+        {
+            if (entityType.IsOwned())
+            {
+                continue;
+            }
+
+            var clrType = entityType.ClrType;
+            if (
+                clrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
+                && clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
+                    is not null
+            )
+            {
+                hasTenantless = true;
+                break;
+            }
+        }
+
+        _hasRetainedTenantlessEntities = hasTenantless;
+        return hasTenantless;
+    }
+
+    private static CronExpression ParseCron(string schedule)
+    {
+        var trimmed = schedule.Trim();
+        var fieldCount = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+        var format = fieldCount == 6 ? CronFormat.IncludeSeconds : CronFormat.Standard;
+
+        try
+        {
+            return CronExpression.Parse(trimmed, format);
+        }
+        catch (CronFormatException ex)
+        {
+            throw new InvalidOperationException(
+                $"CohortOptions.Schedule '{schedule}' is not a valid cron expression.",
+                ex
+            );
+        }
+    }
+
+    private static TimeZoneInfo ResolveTimeZone(string timeZoneId)
+    {
+        try
+        {
+            return TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
+        {
+            throw new InvalidOperationException(
+                $"CohortOptions.TimeZone '{timeZoneId}' is not a valid time zone identifier.",
+                ex
+            );
+        }
+    }
+}

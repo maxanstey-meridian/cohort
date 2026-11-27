@@ -14,4 +14,6 @@ internal sealed class CohortDbContextAccessor<TContext>(IServiceProvider service
     public IDbContextOptions? GetDbContextOptions() =>
         serviceProvider.GetService<DbContextOptions<TContext>>()
         ?? (IDbContextOptions?)serviceProvider.GetService<DbContextOptions>();
+
+    public DbContext? TryGetDbContext() => serviceProvider.GetService<TContext>();
 }

@@ -2315,9 +2315,28 @@ internal sealed class PostgresHostDeleteGuardStore(
             return null;
         }
 
-        var modelValue = tenantColumn.ValueConverter is { } converter
-            ? converter.ConvertFromProvider(rawValue)
-            : rawValue;
+        object? modelValue;
+        if (tenantColumn.ValueConverter is { } converter)
+        {
+            var underlyingModelType = Nullable.GetUnderlyingType(converter.ModelClrType)
+                ?? converter.ModelClrType;
+            var underlyingProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
+                ?? converter.ProviderClrType;
+            if (
+                underlyingModelType != typeof(Guid)
+                && underlyingProviderType == typeof(Guid)
+                && rawValue is Guid providerGuid
+            )
+            {
+                return providerGuid;
+            }
+
+            modelValue = converter.ConvertFromProvider(rawValue);
+        }
+        else
+        {
+            modelValue = rawValue;
+        }
 
         return modelValue switch
         {

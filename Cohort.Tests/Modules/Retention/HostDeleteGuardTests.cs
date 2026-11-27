@@ -89,6 +89,9 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     private static readonly Guid _cycTptAEntityId = Guid.Parse(
         "6a000000-0000-0000-0000-00000000001f"
     );
+    private static readonly Guid _mtStrongParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000022"
+    );
 
     [Fact]
     public async Task Jurisdiction_dependent_legal_min_forwards_TenantContext_verbatim_and_protects_UK_while_executing_US()
@@ -1597,6 +1600,141 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         var remainingParents = await scenario
             .Context.Set<MtTenantlessParent>()
+            .AsNoTracking()
+            .OrderBy(p => p.Id)
+            .Select(p => p.Id)
+            .ToListAsync();
+        remainingParents.Should().Equal([1, 2]);
+    }
+
+    [Fact]
+    public async Task MultiTenant_tenantless_parent_cascading_to_tenanted_children_with_strongly_typed_Guid_ValueConverter_enforces_per_tenant_LegalMin()
+    {
+        var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000201");
+        var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000202");
+
+        var provider = new DelegateRuleProvider(ctx =>
+        {
+            if (ctx.Category == "hd-mt-strong-child")
+            {
+                if (ctx.Tenant?.Id == tenantA)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(30)
+                    );
+                }
+
+                if (ctx.Tenant?.Id == tenantB)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(90)
+                    );
+                }
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+        await using var scenario =
+            await CreateFixedClockScenarioAsync<MtStrongTenantCascadeDbContext>(
+                provider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    var oldAnchor = _fixedNow.AddDays(-120);
+                    ctx.Set<MtStrongTenantParent>()
+                        .AddRange([
+                            new MtStrongTenantParent { Id = 1, Anchor = oldAnchor },
+                            new MtStrongTenantParent { Id = 2, Anchor = oldAnchor },
+                            new MtStrongTenantParent { Id = 3, Anchor = oldAnchor },
+                        ]);
+                    ctx.Set<MtStrongTenantChild>()
+                        .AddRange([
+                            new MtStrongTenantChild
+                            {
+                                Id = 1,
+                                ParentId = 1,
+                                TenantId = new StrongTenantId(tenantA),
+                                Anchor = _fixedNow.AddDays(-10),
+                            },
+                            new MtStrongTenantChild
+                            {
+                                Id = 2,
+                                ParentId = 1,
+                                TenantId = new StrongTenantId(tenantB),
+                                Anchor = _fixedNow.AddDays(-100),
+                            },
+                            new MtStrongTenantChild
+                            {
+                                Id = 3,
+                                ParentId = 2,
+                                TenantId = new StrongTenantId(tenantA),
+                                Anchor = _fixedNow.AddDays(-45),
+                            },
+                            new MtStrongTenantChild
+                            {
+                                Id = 4,
+                                ParentId = 2,
+                                TenantId = new StrongTenantId(tenantB),
+                                Anchor = _fixedNow.AddDays(-45),
+                            },
+                            new MtStrongTenantChild
+                            {
+                                Id = 5,
+                                ParentId = 3,
+                                TenantId = new StrongTenantId(tenantA),
+                                Anchor = _fixedNow.AddDays(-45),
+                            },
+                            new MtStrongTenantChild
+                            {
+                                Id = 6,
+                                ParentId = 3,
+                                TenantId = new StrongTenantId(tenantB),
+                                Anchor = _fixedNow.AddDays(-100),
+                            },
+                        ]);
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        var runs1 = 0;
+        var outcome1 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 1)],
+            async _ => runs1++
+        );
+        outcome1.Should().Be(HostDeleteOutcome.Protected);
+        runs1.Should().Be(0);
+
+        var runs2 = 0;
+        var outcome2 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 2)],
+            async _ => runs2++
+        );
+        outcome2.Should().Be(HostDeleteOutcome.Protected);
+        runs2.Should().Be(0);
+
+        var runs3 = 0;
+        var outcome3 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 3)],
+            async ct =>
+            {
+                runs3++;
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_mt_strong_parents WHERE "Id" = 3;""",
+                    ct
+                );
+            }
+        );
+        outcome3.Should().Be(HostDeleteOutcome.Executed);
+        runs3.Should().Be(1);
+
+        var remainingParents = await scenario
+            .Context.Set<MtStrongTenantParent>()
             .AsNoTracking()
             .OrderBy(p => p.Id)
             .Select(p => p.Id)
@@ -3119,6 +3257,56 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                     .HasConversion(g => g.ToString("D"), s => Guid.Parse(s))
                     .HasColumnType("text");
                 e.HasOne<MtTenantlessParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private readonly record struct StrongTenantId(Guid Value);
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000022")]
+    [Retain("hd-mt-strong-parent", "Anchor")]
+    [RetentionTenantless]
+    private sealed class MtStrongTenantParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000023")]
+    [Retain("hd-mt-strong-child", "Anchor")]
+    private sealed class MtStrongTenantChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public StrongTenantId TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class MtStrongTenantCascadeDbContext(
+        DbContextOptions<MtStrongTenantCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<MtStrongTenantParent>(e =>
+            {
+                e.ToTable("hd_mt_strong_parents");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<MtStrongTenantChild>(e =>
+            {
+                e.ToTable("hd_mt_strong_children");
+                e.HasKey(r => r.Id);
+                e.Property(r => r.TenantId).HasConversion(t => t.Value, g => new StrongTenantId(g));
+                e.HasOne<MtStrongTenantParent>()
                     .WithMany()
                     .HasForeignKey(r => r.ParentId)
                     .OnDelete(DeleteBehavior.Cascade);

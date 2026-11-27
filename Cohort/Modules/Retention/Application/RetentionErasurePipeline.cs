@@ -31,10 +31,20 @@ internal sealed class RetentionErasurePipeline(
 
         var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
-        var (executionContext, tenantContext, tenantId, inScopeEntities) = ResolveScope(
-            request,
-            registry
+        var scope = RetentionRunPipeline.ResolveScope(
+            request.Tenant,
+            options.TenancyMode,
+            registry,
+            "erasure",
+            nameof(request)
         );
+        var inScopeEntities = scope
+            .Entities.Where(e =>
+                e.ErasureSubjectColumns.Any(c =>
+                    string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
+                )
+            )
+            .ToList();
 
         if (ruleProvider is null)
         {
@@ -47,14 +57,11 @@ internal sealed class RetentionErasurePipeline(
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         var entityFailures = new List<string>();
-        var counts = new List<EntitySweepCount>(inScopeEntities.Count);
-        Guid runId = default;
-        DateTimeOffset startedAt = default;
-        DateTimeOffset completedAt = default;
+        RetentionRunOutcome outcome = null!;
 
         await executionScope
             .RunAsync(
-                executionContext,
+                scope.ExecutionContext,
                 async () =>
                 {
                     if (
@@ -75,7 +82,7 @@ internal sealed class RetentionErasurePipeline(
                     {
                         var resolutionContext = new RetentionResolutionContext(
                             entity.Category,
-                            tenantContext,
+                            scope.TenantContext,
                             asOf
                         );
                         var rule = await ruleProvider
@@ -111,10 +118,10 @@ internal sealed class RetentionErasurePipeline(
                         );
 
                         var scopedTenantId =
-                            tenantId is not null
+                            scope.TenantId is not null
                             && !entity.IsTenantless
                             && entity.TenantColumn is not null
-                                ? tenantId
+                                ? scope.TenantId
                                 : null;
 
                         if (entity.AnonymiseMembers.Count > 0)
@@ -159,187 +166,64 @@ internal sealed class RetentionErasurePipeline(
                         }
                     }
 
-                    var fkGraph = await foreignKeyGraphReader
-                        .ReadAsync(registry, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    var workItemsByEntityId = new Dictionary<Guid, ErasureWorkItem>(
-                        workItems.Count
-                    );
-                    foreach (var workItem in workItems)
-                    {
-                        if (workItem is PurgeWorkItem purgeItem)
-                        {
-                            var blockingPaths = fkGraph.EntityPlans.TryGetValue(
-                                purgeItem.Entity.EntityId,
-                                out var entityPlan
-                            )
-                                ? entityPlan.BlockingPaths
-                                : [];
-                            workItemsByEntityId[purgeItem.Entity.EntityId] = new PurgeWorkItem(
-                                purgeItem.WorkItem with
-                                {
-                                    BlockingPaths = blockingPaths,
-                                }
-                            );
-                        }
-                        else
-                        {
-                            workItemsByEntityId[workItem.Entity.EntityId] = workItem;
-                        }
-                    }
-
-                    var orderedWorkItems = new List<ErasureWorkItem>(workItems.Count);
-                    foreach (var entityId in fkGraph.ChildFirstEntityOrder)
-                    {
-                        if (workItemsByEntityId.Remove(entityId, out var orderedItem))
-                        {
-                            orderedWorkItems.Add(orderedItem);
-                        }
-                    }
-
-                    foreach (var remaining in workItemsByEntityId.Values)
-                    {
-                        orderedWorkItems.Add(remaining);
-                    }
-
-                    startedAt = timeProvider.GetUtcNow().ToUniversalTime();
-                    runId = await ledger
-                        .BeginRunAsync(
-                            registry.CohortSchema,
-                            tenantId,
+                    outcome = await RetentionRunPipeline
+                        .ExecuteRunAsync(
+                            registry,
+                            scope.TenantId,
                             "erasure",
-                            startedAt,
+                            workItems,
+                            static item => item.Entity,
+                            static (item, blockingPaths) =>
+                                item is PurgeWorkItem purge
+                                    ? new PurgeWorkItem(
+                                        purge.WorkItem with
+                                        {
+                                            BlockingPaths = blockingPaths,
+                                        }
+                                    )
+                                    : item,
+                            (runId, item, ct) =>
+                                item switch
+                                {
+                                    PurgeWorkItem purge => purgeBatchStore.ExecuteEntityAsync(
+                                        registry.CohortSchema,
+                                        runId,
+                                        scope.TenantId,
+                                        asOf,
+                                        purge.WorkItem,
+                                        ct
+                                    ),
+                                    AnonymiseWorkItem anonymise =>
+                                        anonymiseBatchStore.ExecuteEntityAsync(
+                                            registry.CohortSchema,
+                                            runId,
+                                            scope.TenantId,
+                                            asOf,
+                                            anonymise.WorkItem,
+                                            ct
+                                        ),
+                                    _ => throw new InvalidOperationException(
+                                        $"Unsupported erasure work item '{item.GetType().FullName}'."
+                                    ),
+                                },
+                            foreignKeyGraphReader,
+                            ledger,
+                            timeProvider,
                             cancellationToken
                         )
                         .ConfigureAwait(false);
-
-                    try
-                    {
-                        foreach (var item in orderedWorkItems)
-                        {
-                            var count = item switch
-                            {
-                                PurgeWorkItem purge => await purgeBatchStore
-                                    .ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        tenantId,
-                                        asOf,
-                                        purge.WorkItem,
-                                        cancellationToken
-                                    )
-                                    .ConfigureAwait(false),
-                                AnonymiseWorkItem anonymise => await anonymiseBatchStore
-                                    .ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        tenantId,
-                                        asOf,
-                                        anonymise.WorkItem,
-                                        cancellationToken
-                                    )
-                                    .ConfigureAwait(false),
-                                _ => throw new InvalidOperationException(
-                                    $"Unsupported erasure work item '{item.GetType().FullName}'."
-                                ),
-                            };
-                            counts.Add(count);
-
-                            await ledger
-                                .RecordEntitySummaryAsync(
-                                    registry.CohortSchema,
-                                    runId,
-                                    item.Entity,
-                                    count,
-                                    cancellationToken
-                                )
-                                .ConfigureAwait(false);
-                        }
-
-                        completedAt = timeProvider.GetUtcNow().ToUniversalTime();
-                        await ledger
-                            .CompleteRunAsync(
-                                registry.CohortSchema,
-                                runId,
-                                completedAt,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        await ledger
-                            .FailRunAsync(
-                                registry.CohortSchema,
-                                runId,
-                                timeProvider.GetUtcNow().ToUniversalTime(),
-                                CancellationToken.None
-                            )
-                            .ConfigureAwait(false);
-                        throw;
-                    }
                 },
                 cancellationToken
             )
             .ConfigureAwait(false);
 
-        return new ErasurePipelineResult(runId, startedAt, completedAt, counts, entityFailures);
-    }
-
-    private (
-        RetentionExecutionContext ExecutionContext,
-        TenantContext? TenantContext,
-        Guid? TenantId,
-        IReadOnlyList<RetainedEntityMetadata> Entities
-    ) ResolveScope(ErasurePipelineRequest request, IRetentionRegistry registry)
-    {
-        IEnumerable<RetainedEntityMetadata> tenancyEntities;
-        RetentionExecutionContext executionContext;
-        TenantContext? tenantContext;
-        Guid? tenantId;
-
-        if (request.Tenant is { } tenant)
-        {
-            if (options.TenancyMode == TenancyMode.SingleTenant)
-            {
-                throw new InvalidOperationException(
-                    "Tenanted erasure requests are not allowed when Cohort is configured for SingleTenant mode."
-                );
-            }
-
-            if (tenant.Id == Guid.Empty)
-            {
-                throw new ArgumentException("Tenant.Id cannot be empty.", nameof(request));
-            }
-
-            executionContext = new RetentionExecutionContext.Tenant(tenant.Id);
-            tenantContext = tenant;
-            tenantId = tenant.Id;
-            tenancyEntities = registry.Entities.Where(e => !e.IsTenantless);
-        }
-        else
-        {
-            executionContext = new RetentionExecutionContext.System(
-                RetentionSystemWork.TenantlessPass
-            );
-            tenantContext = null;
-            tenantId = null;
-            tenancyEntities =
-                options.TenancyMode == TenancyMode.SingleTenant
-                    ? registry.Entities
-                    : registry.Entities.Where(e => e.IsTenantless);
-        }
-
-        var matchingEntities = tenancyEntities
-            .Where(e =>
-                e.ErasureSubjectColumns.Any(c =>
-                    string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
-                )
-            )
-            .ToList();
-
-        return (executionContext, tenantContext, tenantId, matchingEntities);
+        return new ErasurePipelineResult(
+            outcome.RunId,
+            outcome.StartedAt,
+            outcome.CompletedAt,
+            outcome.Counts,
+            entityFailures
+        );
     }
 
     private abstract record ErasureWorkItem(RetainedEntityMetadata Entity);

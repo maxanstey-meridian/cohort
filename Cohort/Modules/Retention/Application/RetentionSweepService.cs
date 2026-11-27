@@ -30,9 +30,21 @@ internal sealed class RetentionSweepService(
 
         var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
 
-        var (executionContext, tenantContext, tenantId, inScopeEntities) = ResolveScope(
-            request,
-            registry
+        var tenant = request switch
+        {
+            RetentionSweepRequest.TenantedRequest tenanted => tenanted.Tenant,
+            RetentionSweepRequest.UntenantedRequest => null,
+            _ => throw new ArgumentException(
+                $"Unsupported sweep request type '{request.GetType().FullName}'.",
+                nameof(request)
+            ),
+        };
+        var scope = RetentionRunPipeline.ResolveScope(
+            tenant,
+            options.TenancyMode,
+            registry,
+            "sweep",
+            nameof(request)
         );
 
         if (ruleProvider is null)
@@ -46,23 +58,20 @@ internal sealed class RetentionSweepService(
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         var entityFailures = new List<string>();
-        var counts = new List<EntitySweepCount>(inScopeEntities.Count);
-        Guid runId = default;
-        DateTimeOffset startedAt = default;
-        DateTimeOffset completedAt = default;
+        RetentionRunOutcome outcome = null!;
 
         await executionScope
             .RunAsync(
-                executionContext,
+                scope.ExecutionContext,
                 async () =>
                 {
-                    var workItems = new List<SweepWorkItem>(inScopeEntities.Count);
+                    var workItems = new List<SweepWorkItem>(scope.Entities.Count);
 
-                    foreach (var entity in inScopeEntities)
+                    foreach (var entity in scope.Entities)
                     {
                         var resolutionContext = new RetentionResolutionContext(
                             entity.Category,
-                            tenantContext,
+                            scope.TenantContext,
                             asOf
                         );
                         var rule = await ruleProvider
@@ -91,10 +100,10 @@ internal sealed class RetentionSweepService(
                         );
 
                         var scopedTenantId =
-                            tenantId is not null
+                            scope.TenantId is not null
                             && !entity.IsTenantless
                             && entity.TenantColumn is not null
-                                ? tenantId
+                                ? scope.TenantId
                                 : null;
 
                         switch (rule.Strategy)
@@ -163,140 +172,73 @@ internal sealed class RetentionSweepService(
                         }
                     }
 
-                    var fkGraph = await foreignKeyGraphReader
-                        .ReadAsync(registry, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    var workItemsByEntityId = new Dictionary<Guid, SweepWorkItem>(workItems.Count);
-                    foreach (var workItem in workItems)
-                    {
-                        if (workItem is PurgeWorkItem purgeItem)
-                        {
-                            var blockingPaths = fkGraph.EntityPlans.TryGetValue(
-                                purgeItem.Entity.EntityId,
-                                out var entityPlan
-                            )
-                                ? entityPlan.BlockingPaths
-                                : [];
-                            workItemsByEntityId[purgeItem.Entity.EntityId] = new PurgeWorkItem(
-                                purgeItem.WorkItem with
-                                {
-                                    BlockingPaths = blockingPaths,
-                                }
-                            );
-                        }
-                        else
-                        {
-                            workItemsByEntityId[workItem.Entity.EntityId] = workItem;
-                        }
-                    }
-
-                    var orderedWorkItems = new List<SweepWorkItem>(workItems.Count);
-                    foreach (var entityId in fkGraph.ChildFirstEntityOrder)
-                    {
-                        if (workItemsByEntityId.Remove(entityId, out var orderedItem))
-                        {
-                            orderedWorkItems.Add(orderedItem);
-                        }
-                    }
-
-                    foreach (var remaining in workItemsByEntityId.Values)
-                    {
-                        orderedWorkItems.Add(remaining);
-                    }
-
-                    startedAt = timeProvider.GetUtcNow().ToUniversalTime();
-                    runId = await ledger
-                        .BeginRunAsync(
-                            registry.CohortSchema,
-                            tenantId,
+                    outcome = await RetentionRunPipeline
+                        .ExecuteRunAsync(
+                            registry,
+                            scope.TenantId,
                             "sweep",
-                            startedAt,
+                            workItems,
+                            static item => item.Entity,
+                            static (item, blockingPaths) =>
+                                item is PurgeWorkItem purge
+                                    ? new PurgeWorkItem(
+                                        purge.WorkItem with
+                                        {
+                                            BlockingPaths = blockingPaths,
+                                        }
+                                    )
+                                    : item,
+                            (runId, item, ct) =>
+                                item switch
+                                {
+                                    PurgeWorkItem purge => purgeBatchStore.ExecuteEntityAsync(
+                                        registry.CohortSchema,
+                                        runId,
+                                        scope.TenantId,
+                                        asOf,
+                                        purge.WorkItem,
+                                        ct
+                                    ),
+                                    SoftDeleteWorkItem softDelete =>
+                                        softDeleteBatchStore.ExecuteEntityAsync(
+                                            registry.CohortSchema,
+                                            runId,
+                                            scope.TenantId,
+                                            asOf,
+                                            softDelete.WorkItem,
+                                            ct
+                                        ),
+                                    AnonymiseWorkItem anonymise =>
+                                        anonymiseBatchStore.ExecuteEntityAsync(
+                                            registry.CohortSchema,
+                                            runId,
+                                            scope.TenantId,
+                                            asOf,
+                                            anonymise.WorkItem,
+                                            ct
+                                        ),
+                                    _ => throw new InvalidOperationException(
+                                        $"Unsupported sweep work item '{item.GetType().FullName}'."
+                                    ),
+                                },
+                            foreignKeyGraphReader,
+                            ledger,
+                            timeProvider,
                             cancellationToken
                         )
                         .ConfigureAwait(false);
-
-                    try
-                    {
-                        foreach (var item in orderedWorkItems)
-                        {
-                            var count = item switch
-                            {
-                                PurgeWorkItem purge => await purgeBatchStore
-                                    .ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        tenantId,
-                                        asOf,
-                                        purge.WorkItem,
-                                        cancellationToken
-                                    )
-                                    .ConfigureAwait(false),
-                                SoftDeleteWorkItem softDelete => await softDeleteBatchStore
-                                    .ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        tenantId,
-                                        asOf,
-                                        softDelete.WorkItem,
-                                        cancellationToken
-                                    )
-                                    .ConfigureAwait(false),
-                                AnonymiseWorkItem anonymise => await anonymiseBatchStore
-                                    .ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        tenantId,
-                                        asOf,
-                                        anonymise.WorkItem,
-                                        cancellationToken
-                                    )
-                                    .ConfigureAwait(false),
-                                _ => throw new InvalidOperationException(
-                                    $"Unsupported sweep work item '{item.GetType().FullName}'."
-                                ),
-                            };
-                            counts.Add(count);
-
-                            await ledger
-                                .RecordEntitySummaryAsync(
-                                    registry.CohortSchema,
-                                    runId,
-                                    item.Entity,
-                                    count,
-                                    cancellationToken
-                                )
-                                .ConfigureAwait(false);
-                        }
-
-                        completedAt = timeProvider.GetUtcNow().ToUniversalTime();
-                        await ledger
-                            .CompleteRunAsync(
-                                registry.CohortSchema,
-                                runId,
-                                completedAt,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        await ledger
-                            .FailRunAsync(
-                                registry.CohortSchema,
-                                runId,
-                                timeProvider.GetUtcNow().ToUniversalTime(),
-                                CancellationToken.None
-                            )
-                            .ConfigureAwait(false);
-                        throw;
-                    }
                 },
                 cancellationToken
             )
             .ConfigureAwait(false);
 
-        return new RetentionSweepResult(runId, startedAt, completedAt, counts, entityFailures);
+        return new RetentionSweepResult(
+            outcome.RunId,
+            outcome.StartedAt,
+            outcome.CompletedAt,
+            outcome.Counts,
+            entityFailures
+        );
     }
 
     private bool TryBuildSoftDeleteWorkItem(
@@ -404,54 +346,4 @@ internal sealed class RetentionSweepService(
 
     private sealed record AnonymiseWorkItem(AnonymiseEntityWorkItem WorkItem)
         : SweepWorkItem(WorkItem.Entity);
-
-    private (
-        RetentionExecutionContext ExecutionContext,
-        TenantContext? TenantContext,
-        Guid? TenantId,
-        IReadOnlyList<RetainedEntityMetadata> Entities
-    ) ResolveScope(RetentionSweepRequest request, IRetentionRegistry registry)
-    {
-        switch (request)
-        {
-            case RetentionSweepRequest.TenantedRequest tenanted:
-                if (options.TenancyMode == TenancyMode.SingleTenant)
-                {
-                    throw new InvalidOperationException(
-                        "Tenanted sweep requests are not allowed when Cohort is configured for SingleTenant mode."
-                    );
-                }
-
-                if (tenanted.Tenant.Id == Guid.Empty)
-                {
-                    throw new ArgumentException("Tenant.Id cannot be empty.", nameof(request));
-                }
-
-                return (
-                    new RetentionExecutionContext.Tenant(tenanted.Tenant.Id),
-                    tenanted.Tenant,
-                    tenanted.Tenant.Id,
-                    registry.Entities.Where(e => !e.IsTenantless).ToList()
-                );
-
-            case RetentionSweepRequest.UntenantedRequest:
-                var entities =
-                    options.TenancyMode == TenancyMode.SingleTenant
-                        ? registry.Entities
-                        : registry.Entities.Where(e => e.IsTenantless).ToList();
-
-                return (
-                    new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass),
-                    null,
-                    null,
-                    entities
-                );
-
-            default:
-                throw new ArgumentException(
-                    $"Unsupported sweep request type '{request.GetType().FullName}'.",
-                    nameof(request)
-                );
-        }
-    }
 }

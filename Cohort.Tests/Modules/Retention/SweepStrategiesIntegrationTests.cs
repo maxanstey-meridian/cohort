@@ -1,0 +1,1112 @@
+using System.Globalization;
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Migrations;
+using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Retention;
+
+[Collection(PostgresCollection.Name)]
+public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fixture)
+{
+    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset _dueAnchor = _sweepAt.AddDays(-30);
+    private static readonly DateTimeOffset _oldStamp = new(2021, 3, 1, 8, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Anonymise_executes_as_single_UPDATE_against_reject_history_rewrite_trigger_and_skips_already_anonymised_on_rerun()
+    {
+        await using var host = await CreateHostAsync<ImmutableHistoryDbContext>(
+            new StaticRuleProvider(
+                (
+                    "immutable-history",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                )
+            ),
+            options =>
+                options
+                    .SingleTenant()
+                    .Anonymise("IgnoredFallback", _ =>
+                        [
+                            new ColumnAssignment.Set("UpdatedBy", "cohort"),
+                            new ColumnAssignment.Increment("Version"),
+                        ]
+                    )
+        );
+
+        await ExecuteSqlAsync(
+            host.Database.MigratorConnectionString,
+            """
+            CREATE OR REPLACE FUNCTION public.reject_history_rewrite()
+            RETURNS trigger AS $$
+            BEGIN
+                IF OLD."RedactedOn" IS NOT NULL THEN
+                    RAISE EXCEPTION 'reject_history_rewrite: already anonymised row cannot be updated again';
+                END IF;
+                IF NEW."RedactedOn" IS NULL
+                   OR NEW."DisplayName" IS DISTINCT FROM '[redacted]'
+                   OR NEW."Phone" IS NOT DISTINCT FROM OLD."Phone"
+                   OR NEW."Email" IS NOT DISTINCT FROM OLD."Email"
+                   OR NEW."UpdatedBy" IS DISTINCT FROM 'cohort'
+                   OR NEW."Version" IS DISTINCT FROM OLD."Version" + 1 THEN
+                    RAISE EXCEPTION 'reject_history_rewrite: partial anonymisation update rejected';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+
+            CREATE TRIGGER trg_reject_history_rewrite
+            BEFORE UPDATE ON public.it_immutable_history
+            FOR EACH ROW
+            EXECUTE FUNCTION public.reject_history_rewrite();
+            """
+        );
+
+        host.Context.Set<ImmutableHistoryRow>()
+            .AddRange([
+                new ImmutableHistoryRow
+                {
+                    Id = 1,
+                    Anchor = _dueAnchor,
+                    DisplayName = "Alice",
+                    Phone = "07111111111",
+                    Email = "alice@example.com",
+                    Version = 1,
+                },
+                new ImmutableHistoryRow
+                {
+                    Id = 2,
+                    Anchor = _dueAnchor,
+                    DisplayName = "Bob",
+                    Phone = "07222222222",
+                    Email = "bob@example.com",
+                    Version = 4,
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var first = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        first.EntityFailures.Should().BeEmpty();
+        var firstCount = first
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(ImmutableHistoryRow))
+            .Subject;
+        firstCount.Strategy.Should().Be(RetentionStrategy.Anonymise);
+        firstCount.Affected.Should().Be(2);
+
+        var rowsAfterFirst = await host
+            .Context.Set<ImmutableHistoryRow>()
+            .AsNoTracking()
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+        rowsAfterFirst.Should().HaveCount(2);
+        rowsAfterFirst[0].DisplayName.Should().Be("[redacted]");
+        rowsAfterFirst[0].Phone.Should().StartWith("anon-phone-");
+        rowsAfterFirst[0].Email.Should().Be("redacted:alice@example.com");
+        rowsAfterFirst[0].UpdatedBy.Should().Be("cohort");
+        rowsAfterFirst[0].Version.Should().Be(2);
+        rowsAfterFirst[0].RedactedOn.Should().Be(_sweepAt);
+
+        rowsAfterFirst[1].DisplayName.Should().Be("[redacted]");
+        rowsAfterFirst[1].Phone.Should().StartWith("anon-phone-");
+        rowsAfterFirst[1].Phone.Should().NotBe(rowsAfterFirst[0].Phone);
+        rowsAfterFirst[1].Email.Should().Be("redacted:bob@example.com");
+        rowsAfterFirst[1].UpdatedBy.Should().Be("cohort");
+        rowsAfterFirst[1].Version.Should().Be(5);
+        rowsAfterFirst[1].RedactedOn.Should().Be(_sweepAt);
+
+        // Rerun must skip already-anonymised rows without tripping reject_history_rewrite.
+        var second = await host.Sweep.ExecuteAsync(
+            RetentionSweepRequest.Untenanted(_sweepAt.AddDays(1))
+        );
+        second.EntityFailures.Should().BeEmpty();
+        var secondCount = second
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(ImmutableHistoryRow))
+            .Subject;
+        secondCount.Affected.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(RetentionStrategy.Purge)]
+    [InlineData(RetentionStrategy.SoftDelete)]
+    [InlineData(RetentionStrategy.Anonymise)]
+    public async Task Retirement_step_failure_rolls_back_retiring_rows_run_rows_and_outbox_writes_across_all_strategies(
+        RetentionStrategy strategy
+    )
+    {
+        await using var host = await CreateHostAsync<StepRollbackDbContext>(
+            new StaticRuleProvider(
+                ("step-rollback", new RetentionRule(RetentionPeriod.Zero, strategy))
+            ),
+            options =>
+                options
+                    .SingleTenant()
+                    .SoftDelete(SoftDeleteWriters.FlagAndTimestamp("IsDeleted", "DeletedAt"))
+                    .Anonymise("AnonymisedAt"),
+            extraRegistrations: services =>
+            {
+                services.AddRetirementStep<StepRollbackEntity, RollbackOutboxStep>();
+                services.AddRetirementStep<StepRollbackEntity, FailingStep>();
+            }
+        );
+
+        host.Context.Set<StepRollbackEntity>()
+            .Add(
+                new StepRollbackEntity
+                {
+                    Id = 1,
+                    Anchor = _dueAnchor,
+                    Email = "original@example.com",
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("step-failure-boom");
+
+        // Verify retiring row is completely untouched on a fresh connection.
+        await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
+        await conn.OpenAsync();
+
+        await using (
+            var rowCmd = new NpgsqlCommand(
+                """
+                SELECT "Email", "IsDeleted", "DeletedAt", "AnonymisedAt"
+                FROM public.it_step_rollback_rows
+                WHERE "Id" = 1;
+                """,
+                conn
+            )
+        )
+        {
+            await using var reader = await rowCmd.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue("the retiring row must be rolled back");
+            reader.GetString(0).Should().Be("original@example.com");
+            reader.GetBoolean(1).Should().BeFalse();
+            reader.IsDBNull(2).Should().BeTrue();
+            reader.IsDBNull(3).Should().BeTrue();
+        }
+
+        // First step's outbox row must have rolled back with the batch transaction.
+        (await ExecuteScalarInt64Async(conn, "SELECT COUNT(*) FROM public.it_step_outbox;"))
+            .Should()
+            .Be(0);
+
+        // retention_run_rows must have rolled back with the batch transaction.
+        (await ExecuteScalarInt64Async(conn, "SELECT COUNT(*) FROM public.retention_run_rows;"))
+            .Should()
+            .Be(0);
+
+        // retention_runs must be marked failed.
+        await using (
+            var runCmd = new NpgsqlCommand(
+                "SELECT status, completed_at IS NOT NULL FROM public.retention_runs;",
+                conn
+            )
+        )
+        {
+            await using var reader = await runCmd.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue();
+            reader.GetString(0).Should().Be("failed");
+            reader.GetBoolean(1).Should().BeTrue();
+        }
+    }
+
+    [Theory]
+    [InlineData(RetentionStrategy.SoftDelete)]
+    [InlineData(RetentionStrategy.Anonymise)]
+    public async Task Multiple_retirement_steps_run_in_registration_order_inside_batch_transaction_for_SoftDelete_and_Anonymise(
+        RetentionStrategy strategy
+    )
+    {
+        var observations = new StepObservationStore();
+        await using var host = await CreateHostAsync<StepRollbackDbContext>(
+            new StaticRuleProvider(
+                ("step-rollback", new RetentionRule(RetentionPeriod.Zero, strategy))
+            ),
+            options =>
+                options
+                    .SingleTenant()
+                    .SoftDelete(SoftDeleteWriters.FlagAndTimestamp("IsDeleted", "DeletedAt"))
+                    .Anonymise("AnonymisedAt"),
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(observations);
+                services.AddRetirementStep<StepRollbackEntity, OrderedFirstStep>();
+                services.AddRetirementStep<StepRollbackEntity, OrderedSecondStep>();
+            }
+        );
+
+        observations.ExternalConnectionString = host.Database.AdminConnectionString;
+
+        host.Context.Set<StepRollbackEntity>()
+            .Add(
+                new StepRollbackEntity
+                {
+                    Id = 7,
+                    Anchor = _dueAnchor,
+                    Email = "before@example.com",
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        result.EntityFailures.Should().BeEmpty();
+
+        observations.ExecutionOrder.Should().Equal("first:7", "second:7");
+        observations.Contexts.Should().HaveCount(2);
+        observations
+            .Contexts.Should()
+            .OnlyContain(c =>
+                c.SweepId == result.SweepId
+                && c.Category == "step-rollback"
+                && c.Strategy == strategy
+                && c.TenantId == null
+                && c.At == _sweepAt
+            );
+
+        if (strategy == RetentionStrategy.SoftDelete)
+        {
+            observations.Step1SawMutatedEntity.Should().BeTrue();
+            observations.ExternalConnSawUncommittedMutation.Should().BeFalse();
+        }
+        else
+        {
+            observations.Step1SawMutatedEntity.Should().BeTrue();
+            observations.ExternalConnSawUncommittedMutation.Should().BeFalse();
+        }
+
+        observations.ExternalConnSawStep1OutboxMidSweep.Should().BeFalse();
+
+        // After commit, both outbox rows are durably present.
+        var outboxNotes = await host
+            .Context.Set<StepOutboxRow>()
+            .AsNoTracking()
+            .OrderBy(o => o.Id)
+            .Select(o => o.Note)
+            .ToListAsync();
+        outboxNotes.Should().Equal("first:7", "second:7");
+    }
+
+    [Fact]
+    public async Task Already_soft_deleted_rows_are_skipped_by_SoftDelete_and_retired_by_Purge_and_Anonymise()
+    {
+        // 1. Bool flag + timestamp: SoftDelete skips already-deleted row without re-stamping,
+        //    then Anonymise retires both rows.
+        var strategy = RetentionStrategy.SoftDelete;
+        await using (
+            var flagHost = await CreateHostAsync<SoftDeleteLifecycleDbContext>(
+                new DelegateRuleProvider(_ => new RetentionRule(RetentionPeriod.Zero, strategy)),
+                options =>
+                    options
+                        .SingleTenant()
+                        .SoftDelete(SoftDeleteWriters.FlagAndTimestamp("IsDeleted", "DeletedAt"))
+                        .Anonymise("AnonymisedAt")
+            )
+        )
+        {
+            flagHost
+                .Context.Set<SoftDeleteLifecycleRow>()
+                .AddRange([
+                    new SoftDeleteLifecycleRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Email = "already-sd@example.com",
+                        IsDeleted = true,
+                        DeletedAt = _oldStamp,
+                    },
+                    new SoftDeleteLifecycleRow
+                    {
+                        Id = 2,
+                        Anchor = _dueAnchor,
+                        Email = "active@example.com",
+                        IsDeleted = false,
+                        DeletedAt = null,
+                    },
+                ]);
+            await flagHost.Context.SaveChangesAsync();
+
+            var sdResult = await flagHost.Sweep.ExecuteAsync(
+                RetentionSweepRequest.Untenanted(_sweepAt)
+            );
+            sdResult.EntityFailures.Should().BeEmpty();
+            sdResult.Counts.Should().ContainSingle().Which.Affected.Should().Be(1);
+
+            var afterSd = await flagHost
+                .Context.Set<SoftDeleteLifecycleRow>()
+                .AsNoTracking()
+                .OrderBy(r => r.Id)
+                .ToListAsync();
+            afterSd[0].DeletedAt.Should().Be(_oldStamp);
+            afterSd[1].IsDeleted.Should().BeTrue();
+            afterSd[1].DeletedAt.Should().Be(_sweepAt);
+
+            strategy = RetentionStrategy.Anonymise;
+            var anonResult = await flagHost.Sweep.ExecuteAsync(
+                RetentionSweepRequest.Untenanted(_sweepAt.AddDays(1))
+            );
+            anonResult.EntityFailures.Should().BeEmpty();
+            anonResult.Counts.Should().ContainSingle().Which.Affected.Should().Be(2);
+
+            var afterAnon = await flagHost
+                .Context.Set<SoftDeleteLifecycleRow>()
+                .AsNoTracking()
+                .OrderBy(r => r.Id)
+                .ToListAsync();
+            afterAnon.Should().OnlyContain(r => r.Email == null && r.AnonymisedAt != null);
+        }
+
+        // 2. Timestamp-only marker: SoftDelete skips already-deleted row without re-stamping,
+        //    then Purge deletes both rows.
+        strategy = RetentionStrategy.SoftDelete;
+        await using (
+            var tsHost = await CreateHostAsync<SoftDeleteLifecycleDbContext>(
+                new DelegateRuleProvider(_ => new RetentionRule(RetentionPeriod.Zero, strategy)),
+                options =>
+                    options.SingleTenant().SoftDelete(SoftDeleteWriters.TimestampOnly("DeletedAt"))
+            )
+        )
+        {
+            tsHost
+                .Context.Set<SoftDeleteLifecycleRow>()
+                .AddRange([
+                    new SoftDeleteLifecycleRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Email = "already-sd@example.com",
+                        DeletedAt = _oldStamp,
+                    },
+                    new SoftDeleteLifecycleRow
+                    {
+                        Id = 2,
+                        Anchor = _dueAnchor,
+                        Email = "active@example.com",
+                        DeletedAt = null,
+                    },
+                ]);
+            await tsHost.Context.SaveChangesAsync();
+
+            var sdResult = await tsHost.Sweep.ExecuteAsync(
+                RetentionSweepRequest.Untenanted(_sweepAt)
+            );
+            sdResult.EntityFailures.Should().BeEmpty();
+            sdResult.Counts.Should().ContainSingle().Which.Affected.Should().Be(1);
+
+            var afterSd = await tsHost
+                .Context.Set<SoftDeleteLifecycleRow>()
+                .AsNoTracking()
+                .OrderBy(r => r.Id)
+                .ToListAsync();
+            afterSd[0].DeletedAt.Should().Be(_oldStamp);
+            afterSd[1].DeletedAt.Should().Be(_sweepAt);
+
+            strategy = RetentionStrategy.Purge;
+            var purgeResult = await tsHost.Sweep.ExecuteAsync(
+                RetentionSweepRequest.Untenanted(_sweepAt.AddDays(1))
+            );
+            purgeResult.EntityFailures.Should().BeEmpty();
+            purgeResult.Counts.Should().ContainSingle().Which.Affected.Should().Be(2);
+
+            (await tsHost.Context.Set<SoftDeleteLifecycleRow>().CountAsync()).Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task Misconfigured_SoftDelete_and_Anonymise_record_loud_EntityFailures_without_touching_rows_and_continue_valid_entities()
+    {
+        // A: Unconfigured SoftDeleteWriter + missing AnonymisedAt marker + valid Purge entity.
+        await using (
+            var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-sd",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                    ),
+                    (
+                        "misc-anon",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                    ),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant()
+            )
+        )
+        {
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(new MiscSoftDeleteRow { Id = 1, Anchor = _dueAnchor });
+            host.Context.Set<MiscAnonymiseRow>()
+                .Add(
+                    new MiscAnonymiseRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Email = "keep@example.com",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result.EntityFailures.Should().HaveCount(2);
+            result.EntityFailures.Should().Contain(f => f.Contains(nameof(MiscSoftDeleteRow)));
+            result.EntityFailures.Should().Contain(f => f.Contains(nameof(MiscAnonymiseRow)));
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            (await host.Context.Set<MiscSoftDeleteRow>().CountAsync()).Should().Be(1);
+            (await host.Context.Set<MiscAnonymiseRow>().AsNoTracking().SingleAsync())
+                .Email.Should()
+                .Be("keep@example.com");
+            (await host.Context.Set<MiscValidPurgeRow>().CountAsync()).Should().Be(0);
+        }
+
+        // B: Missing SoftDelete marker column and missing Anonymise hook column.
+        await using (
+            var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-sd",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                    ),
+                    (
+                        "misc-anon",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                    ),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options =>
+                    options
+                        .SingleTenant()
+                        .SoftDelete(
+                            SoftDeleteWriters.FlagAndTimestamp("MissingFlagCol", "DeletedAt")
+                        )
+                        .Anonymise("AnonymisedAt", _ =>
+                            [new ColumnAssignment.Set("MissingHookCol", "cohort")]
+                        )
+            )
+        )
+        {
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(new MiscSoftDeleteRow { Id = 1, Anchor = _dueAnchor });
+            host.Context.Set<MiscAnonymiseRow>()
+                .Add(
+                    new MiscAnonymiseRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Email = "keep@example.com",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result.EntityFailures.Should().HaveCount(2);
+            result
+                .EntityFailures.Should()
+                .Contain(f =>
+                    f.Contains(nameof(MiscSoftDeleteRow)) && f.Contains("MissingFlagCol")
+                );
+            result
+                .EntityFailures.Should()
+                .Contain(f => f.Contains(nameof(MiscAnonymiseRow)) && f.Contains("MissingHookCol"));
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            (await host.Context.Set<MiscAnonymiseRow>().AsNoTracking().SingleAsync())
+                .Email.Should()
+                .Be("keep@example.com");
+        }
+
+        // C: Missing SoftDelete assignment column (marker exists, assignment target does not).
+        await using (
+            var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-sd",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                    ),
+                    ("misc-anon", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options =>
+                    options
+                        .SingleTenant()
+                        .SoftDelete(
+                            SoftDeleteWriters.TimestampOnly("DeletedAt", _ =>
+                                [new ColumnAssignment.Set("MissingAssignCol", "x")]
+                            )
+                        )
+            )
+        )
+        {
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(new MiscSoftDeleteRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result
+                .EntityFailures.Should()
+                .ContainSingle(f =>
+                    f.Contains(nameof(MiscSoftDeleteRow)) && f.Contains("MissingAssignCol")
+                );
+            (await host.Context.Set<MiscSoftDeleteRow>().AsNoTracking().SingleAsync())
+                .DeletedAt.Should()
+                .BeNull();
+        }
+    }
+
+    [Fact]
+    public async Task Tpt_purge_executes_retirement_steps_in_transaction_and_rolls_back_on_failure()
+    {
+        // Happy path: step receives TPT entity before DELETE and writes outbox in-transaction.
+        var observations = new TptStepObservationStore();
+        await using (
+            var host = await CreateHostAsync<TptStepDbContext>(
+                new StaticRuleProvider(
+                    ("tpt-step", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant(),
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton(observations);
+                    services.AddRetirementStep<TptStepBase, TptStepOutboxRecorder>();
+                }
+            )
+        )
+        {
+            observations.ExternalConnectionString = host.Database.AdminConnectionString;
+
+            host.Context.Set<TptStepBase>()
+                .Add(
+                    new TptStepDerived
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Label = "derived-payload",
+                    }
+                );
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+            result.EntityFailures.Should().BeEmpty();
+            result.Counts.Should().ContainSingle().Which.Affected.Should().Be(1);
+
+            observations.CapturedIds.Should().Equal(1);
+            observations.ExternalConnSawOutboxMidSweep.Should().BeFalse();
+
+            (await host.Context.Set<TptStepBase>().CountAsync()).Should().Be(0);
+            (await host.Context.Set<StepOutboxRow>().CountAsync()).Should().Be(1);
+        }
+
+        // Rollback path: second step throws -> TPT rows and outbox roll back atomically.
+        await using (
+            var failHost = await CreateHostAsync<TptStepDbContext>(
+                new StaticRuleProvider(
+                    ("tpt-step", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant(),
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton(new TptStepObservationStore());
+                    services.AddRetirementStep<TptStepBase, TptStepOutboxRecorder>();
+                    services.AddRetirementStep<TptStepBase, TptFailingStep>();
+                }
+            )
+        )
+        {
+            failHost
+                .Context.Set<TptStepBase>()
+                .Add(
+                    new TptStepDerived
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Label = "derived-payload",
+                    }
+                );
+            await failHost.Context.SaveChangesAsync();
+
+            var act = () => failHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+            await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("tpt-step-boom");
+
+            (await failHost.Context.Set<TptStepBase>().AsNoTracking().CountAsync()).Should().Be(1);
+            (await failHost.Context.Set<StepOutboxRow>().AsNoTracking().CountAsync())
+                .Should()
+                .Be(0);
+        }
+    }
+
+    private async Task<IntegrationHost<TContext>> CreateHostAsync<TContext>(
+        IRetentionRuleProvider ruleProvider,
+        Action<CohortOptionsBuilder> configureOptions,
+        Action<IServiceCollection>? extraRegistrations = null
+    )
+        where TContext : DbContext
+    {
+        var database = await fixture.CreateDatabaseAsync();
+
+        var services = new ServiceCollection();
+        services.AddDbContext<TContext>(builder =>
+            builder.UseNpgsql(database.MigratorConnectionString)
+        );
+        services.AddCohort<TContext>(configureOptions);
+        services.AddSingleton(ruleProvider);
+        services.AddSingleton<TimeProvider>(new FixedTimeProvider(_sweepAt));
+        extraRegistrations?.Invoke(services);
+
+        var provider = services.BuildServiceProvider();
+        var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<TContext>();
+        await context.Database.EnsureCreatedAsync();
+
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        return new IntegrationHost<TContext>(database, provider, scope, context, sweep);
+    }
+
+    private static async Task ExecuteSqlAsync(string connectionString, string sql)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> ExecuteScalarInt64Async(NpgsqlConnection conn, string sql)
+    {
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        var result = await cmd.ExecuteScalarAsync();
+        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    private sealed class IntegrationHost<TContext>(
+        TestPostgresDatabase database,
+        ServiceProvider provider,
+        AsyncServiceScope scope,
+        TContext context,
+        IRetentionSweep sweep
+    ) : IAsyncDisposable
+        where TContext : DbContext
+    {
+        public TestPostgresDatabase Database => database;
+        public TContext Context => context;
+        public IRetentionSweep Sweep => sweep;
+
+        public async ValueTask DisposeAsync()
+        {
+            await scope.DisposeAsync();
+            await provider.DisposeAsync();
+            await database.DisposeAsync();
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+
+    private sealed class StaticRuleProvider(params (string Category, RetentionRule? Rule)[] entries)
+        : IRetentionRuleProvider
+    {
+        private readonly Dictionary<string, RetentionRule?> _map = entries.ToDictionary(
+            e => e.Category,
+            e => e.Rule,
+            StringComparer.Ordinal
+        );
+
+        public Task<RetentionRule?> ResolveAsync(
+            RetentionResolutionContext context,
+            CancellationToken cancellationToken = default
+        ) => Task.FromResult(_map.TryGetValue(context.Category, out var rule) ? rule : null);
+    }
+
+    private sealed class DelegateRuleProvider(
+        Func<RetentionResolutionContext, RetentionRule?> resolve
+    ) : IRetentionRuleProvider
+    {
+        public Task<RetentionRule?> ResolveAsync(
+            RetentionResolutionContext context,
+            CancellationToken cancellationToken = default
+        ) => Task.FromResult(resolve(context));
+    }
+
+    private sealed class PerRowPhoneFactory : IAnonymiseValueFactory
+    {
+        private int _counter;
+
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
+
+        public object? Create(AnonymiseValueContext context) =>
+            $"anon-phone-{Interlocked.Increment(ref _counter).ToString(CultureInfo.InvariantCulture)}";
+    }
+
+    private sealed class WithOriginalEmailFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode =>
+            AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
+
+        public object? Create(AnonymiseValueContext context) => $"redacted:{context.OriginalValue}";
+    }
+
+    [Retain("immutable-history", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000001")]
+    private sealed class ImmutableHistoryRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral, "[redacted]")]
+        public string DisplayName { get; set; } = string.Empty;
+
+        [AnonymiseWith(typeof(PerRowPhoneFactory))]
+        public string Phone { get; set; } = string.Empty;
+
+        [AnonymiseWith(typeof(WithOriginalEmailFactory))]
+        public string Email { get; set; } = string.Empty;
+
+        [RetentionAnonymisedAt]
+        public DateTimeOffset? RedactedOn { get; set; }
+
+        public string? UpdatedBy { get; set; }
+        public int Version { get; set; }
+    }
+
+    private sealed class ImmutableHistoryDbContext(
+        DbContextOptions<ImmutableHistoryDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ImmutableHistoryRow>(e =>
+            {
+                e.ToTable("it_immutable_history", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    [Retain("step-rollback", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000002")]
+    private sealed class StepRollbackEntity
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral, "[redacted]")]
+        public string Email { get; set; } = string.Empty;
+
+        public bool IsDeleted { get; set; }
+        public DateTimeOffset? DeletedAt { get; set; }
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class StepOutboxRow
+    {
+        public int Id { get; set; }
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class StepRollbackDbContext(DbContextOptions<StepRollbackDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<StepRollbackEntity>(e =>
+            {
+                e.ToTable("it_step_rollback_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<StepOutboxRow>(e =>
+            {
+                e.ToTable("it_step_outbox", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    private sealed class RollbackOutboxStep(StepRollbackDbContext dbContext)
+        : IRetentionStep<StepRollbackEntity>
+    {
+        public async Task ExecuteAsync(
+            StepRollbackEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            dbContext.Set<StepOutboxRow>().Add(new StepOutboxRow { Note = $"step1:{row.Id}" });
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private sealed class FailingStep : IRetentionStep<StepRollbackEntity>
+    {
+        public Task ExecuteAsync(
+            StepRollbackEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        ) => throw new InvalidOperationException("step-failure-boom");
+    }
+
+    private sealed class StepObservationStore
+    {
+        public string ExternalConnectionString { get; set; } = string.Empty;
+        public List<string> ExecutionOrder { get; } = [];
+        public List<RetirementStepContext> Contexts { get; } = [];
+        public bool Step1SawMutatedEntity { get; set; }
+        public bool ExternalConnSawUncommittedMutation { get; set; }
+        public bool ExternalConnSawStep1OutboxMidSweep { get; set; }
+    }
+
+    private sealed class OrderedFirstStep(
+        StepRollbackDbContext dbContext,
+        StepObservationStore store
+    ) : IRetentionStep<StepRollbackEntity>
+    {
+        public async Task ExecuteAsync(
+            StepRollbackEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.ExecutionOrder.Add($"first:{row.Id}");
+            store.Contexts.Add(context);
+            store.Step1SawMutatedEntity =
+                context.Strategy == RetentionStrategy.SoftDelete
+                    ? row.IsDeleted && row.DeletedAt is not null
+                    : row.Email == "[redacted]" && row.AnonymisedAt is not null;
+
+            await using var conn = new NpgsqlConnection(store.ExternalConnectionString);
+            await conn.OpenAsync(cancellationToken);
+            await using var checkCmd = new NpgsqlCommand(
+                """
+                SELECT "IsDeleted", "AnonymisedAt" IS NOT NULL
+                FROM public.it_step_rollback_rows
+                WHERE "Id" = @id;
+                """,
+                conn
+            );
+            checkCmd.Parameters.AddWithValue("id", row.Id);
+            await using var reader = await checkCmd.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                store.ExternalConnSawUncommittedMutation =
+                    context.Strategy == RetentionStrategy.SoftDelete
+                        ? reader.GetBoolean(0)
+                        : reader.GetBoolean(1);
+            }
+
+            dbContext.Set<StepOutboxRow>().Add(new StepOutboxRow { Note = $"first:{row.Id}" });
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private sealed class OrderedSecondStep(
+        StepRollbackDbContext dbContext,
+        StepObservationStore store
+    ) : IRetentionStep<StepRollbackEntity>
+    {
+        public async Task ExecuteAsync(
+            StepRollbackEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.ExecutionOrder.Add($"second:{row.Id}");
+            store.Contexts.Add(context);
+
+            await using var conn = new NpgsqlConnection(store.ExternalConnectionString);
+            await conn.OpenAsync(cancellationToken);
+            var visibleOutbox = await ExecuteScalarInt64Async(
+                conn,
+                "SELECT COUNT(*) FROM public.it_step_outbox;"
+            );
+            store.ExternalConnSawStep1OutboxMidSweep = visibleOutbox > 0;
+
+            dbContext.Set<StepOutboxRow>().Add(new StepOutboxRow { Note = $"second:{row.Id}" });
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    [Retain("sd-lifecycle", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000003")]
+    private sealed class SoftDeleteLifecycleRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.Null)]
+        public string? Email { get; set; }
+
+        public bool IsDeleted { get; set; }
+        public DateTimeOffset? DeletedAt { get; set; }
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class SoftDeleteLifecycleDbContext(
+        DbContextOptions<SoftDeleteLifecycleDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<SoftDeleteLifecycleRow>(e =>
+            {
+                e.ToTable("it_sd_lifecycle_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    [Retain("misc-sd", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000004")]
+    private sealed class MiscSoftDeleteRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? DeletedAt { get; set; }
+    }
+
+    [Retain("misc-anon", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000005")]
+    private sealed class MiscAnonymiseRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.Null)]
+        public string? Email { get; set; }
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    [Retain("misc-valid", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000006")]
+    private sealed class MiscValidPurgeRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class MisconfiguredEntitiesDbContext(
+        DbContextOptions<MisconfiguredEntitiesDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<MiscSoftDeleteRow>(e =>
+            {
+                e.ToTable("it_misc_sd_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<MiscAnonymiseRow>(e =>
+            {
+                e.ToTable("it_misc_anon_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<MiscValidPurgeRow>(e =>
+            {
+                e.ToTable("it_misc_valid_rows", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    [Retain("tpt-step", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000007")]
+    private class TptStepBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TptStepDerived : TptStepBase
+    {
+        public string Label { get; set; } = string.Empty;
+    }
+
+    private sealed class TptStepDbContext(DbContextOptions<TptStepDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TptStepBase>(e =>
+            {
+                e.ToTable("it_tpt_step_bases", "public");
+                e.HasKey(x => x.Id);
+            });
+            modelBuilder.Entity<TptStepDerived>(e =>
+            {
+                e.ToTable("it_tpt_step_derived", "public");
+            });
+            modelBuilder.Entity<StepOutboxRow>(e =>
+            {
+                e.ToTable("it_tpt_step_outbox", "public");
+                e.HasKey(x => x.Id);
+            });
+        }
+    }
+
+    private sealed class TptStepObservationStore
+    {
+        public string ExternalConnectionString { get; set; } = string.Empty;
+        public List<int> CapturedIds { get; } = [];
+        public bool ExternalConnSawOutboxMidSweep { get; set; }
+    }
+
+    private sealed class TptStepOutboxRecorder(
+        TptStepDbContext dbContext,
+        TptStepObservationStore store
+    ) : IRetentionStep<TptStepBase>
+    {
+        public async Task ExecuteAsync(
+            TptStepBase row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            store.CapturedIds.Add(row.Id);
+            dbContext.Set<StepOutboxRow>().Add(new StepOutboxRow { Note = $"tpt:{row.Id}" });
+            await dbContext.SaveChangesAsync(cancellationToken);
+
+            if (!string.IsNullOrEmpty(store.ExternalConnectionString))
+            {
+                await using var conn = new NpgsqlConnection(store.ExternalConnectionString);
+                await conn.OpenAsync(cancellationToken);
+                var count = await ExecuteScalarInt64Async(
+                    conn,
+                    "SELECT COUNT(*) FROM public.it_tpt_step_outbox;"
+                );
+                store.ExternalConnSawOutboxMidSweep = count > 0;
+            }
+        }
+    }
+
+    private sealed class TptFailingStep : IRetentionStep<TptStepBase>
+    {
+        public Task ExecuteAsync(
+            TptStepBase row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        ) => throw new InvalidOperationException("tpt-step-boom");
+    }
+}

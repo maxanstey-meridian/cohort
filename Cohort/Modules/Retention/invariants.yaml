@@ -68,3 +68,23 @@ invariants:
     related:
       - REG-004
       - HOLD-001
+  - id: RET-004
+    title: SoftDelete and Anonymise validate configuration up front, update atomically while skipping already-retired rows, and run retirement steps in-transaction
+    rule: RetentionSweepService validates SoftDelete and Anonymise configuration (ISoftDeleteWriter, marker and assignment columns, anonymised-at marker, and IAnonymiseUpdateHook columns) up front and records misconfigured entities into EntityFailures without touching rows while continuing remaining entities; PostgresSoftDeleteBatchStore and PostgresAnonymiseBatchStore preserve two-statement lock-then-check READ COMMITTED hold safety, skip already-retired rows without re-stamping them, deduplicate column assignments via ColumnAssignmentSql.BuildSetClause, and write all Anonymise redactions, anonymised-at stamps, and hook assignments in one atomic SQL UPDATE per batch; RetentionStepBatchExecutor runs registered IRetentionStep<TEntity> steps in registration order inside each retiring batch's PostgreSQL transaction across Purge, SoftDelete, and Anonymise.
+    why: Up-front configuration validation avoids partial writes or unhandled SQL errors on misconfigured entities, single-UPDATE atomicity satisfies immutable-history triggers such as reject_history_rewrite, skipping already-retired rows preserves original timestamps and idempotency, and in-transaction step execution keeps host side effects such as outbox writes atomic with batch retirement.
+    owner:
+      - RetentionSweepService.ExecuteAsync
+      - PostgresSoftDeleteBatchStore.ExecuteEntityAsync
+      - PostgresAnonymiseBatchStore.ExecuteEntityAsync
+      - ColumnAssignmentSql.BuildSetClause
+      - RetentionStepBatchExecutor.ExecuteStepsAsync
+    proof:
+      - ColumnAssignmentSqlTests
+      - RetentionStepBatchExecutorTests
+      - PostgresSoftDeleteBatchStoreTests
+      - PostgresAnonymiseBatchStoreTests
+      - SweepStrategiesIntegrationTests
+      - SweepStrategiesOracleTests
+    related:
+      - REG-001
+      - HOLD-001

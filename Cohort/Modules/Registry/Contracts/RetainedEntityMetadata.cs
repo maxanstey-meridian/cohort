@@ -1,3 +1,4 @@
+using Cohort.Domain;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace Cohort.Modules.Registry.Contracts;
@@ -11,6 +12,12 @@ internal enum EntityMappingKind
     TableSplitting = 4,
 }
 
+internal enum AnonymiseMemberKind
+{
+    BuiltIn = 0,
+    Factory = 1,
+}
+
 internal sealed record ColumnMetadata(
     string ColumnName,
     Type ClrType,
@@ -18,12 +25,32 @@ internal sealed record ColumnMetadata(
     ValueConverter? ValueConverter
 );
 
+internal sealed record MappedPropertyMetadata(
+    string PropertyName,
+    ColumnMetadata Column,
+    string? TableSchema,
+    string? TableName
+);
+
+internal sealed record AnonymiseMemberMetadata(
+    string PropertyName,
+    ColumnMetadata Column,
+    string? TableSchema,
+    string? TableName,
+    AnonymiseMemberKind Kind,
+    AnonymiseMethod? Method,
+    string? Literal,
+    Type? FactoryType
+);
+
 internal sealed record PhysicalTableTarget(
     string Schema,
     string TableName,
     IReadOnlyList<ColumnMetadata> PrimaryKeyColumns,
     ColumnMetadata? AnchorColumn,
-    ColumnMetadata? TenantColumn
+    ColumnMetadata? TenantColumn,
+    IReadOnlyDictionary<string, ColumnMetadata>? MappedProperties = null,
+    Type? ConcreteClrType = null
 );
 
 internal sealed record TphFilterMetadata(
@@ -65,5 +92,8 @@ internal sealed record RetainedEntityMetadata(
     EntityMappingKind MappingKind,
     IReadOnlyList<PhysicalTableTarget> PhysicalTables,
     TphFilterMetadata? TphFilter,
-    TptHierarchyMetadata? TptHierarchy
+    TptHierarchyMetadata? TptHierarchy,
+    IReadOnlyDictionary<string, MappedPropertyMetadata> MappedProperties,
+    IReadOnlyList<AnonymiseMemberMetadata> AnonymiseMembers,
+    string? AnonymisedAtPropertyName
 );

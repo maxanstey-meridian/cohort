@@ -103,11 +103,11 @@ rows:
     question: null
   - id: ruling_erasure_subject_kind
     where: docs/rulings.json#ruling-erasure-subject-kind
-    status: shortfall
+    status: active
     when: "A retained entity declares an [ErasureSubject] attribute, including declarations whose kind is null, empty, or whitespace-only, and a Cohort port (such as IRetentionSweep.ExecuteAsync) triggers asynchronous readiness validation inside IRetentionExecutionScope."
     expect: "[ErasureSubject(string kind)] stores the supplied kind verbatim without throwing in its constructor, and asynchronous readiness validation refuses any entity whose [ErasureSubject] kind is null, empty, or whitespace by reporting it in CohortReadinessException."
     source: ruling
     sourceRef: docs/rulings.json#ruling-erasure-subject-kind
-    shortfall: "Today no readiness validation exists, so invoking a Cohort port runs StubRetentionSweep (throwing NotImplementedException) instead of refusing a null, empty, or whitespace [ErasureSubject] kind with CohortReadinessException."
+    shortfall: null
     reason: null
     question: null

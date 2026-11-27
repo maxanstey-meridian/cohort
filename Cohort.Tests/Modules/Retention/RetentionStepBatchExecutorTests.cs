@@ -1,0 +1,447 @@
+using System.Globalization;
+using Cohort.Application;
+using Cohort.Domain;
+using Cohort.Hosting;
+using Cohort.Infrastructure.Postgres;
+using Cohort.Modules.Retention.Infrastructure;
+using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Xunit;
+
+namespace Cohort.Tests.Modules.Retention;
+
+[Collection(PostgresCollection.Name)]
+public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture postgres)
+{
+    [Fact]
+    public void ServiceProviderAnonymiseValueFactoryResolver_ResolvesRegisteredAndUnregisteredFactories()
+    {
+        var registeredInstance = new RegisteredFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton(registeredInstance);
+        services.AddSingleton(new FactoryDependency("dep-prefix"));
+
+        using var provider = services.BuildServiceProvider();
+        var resolver = new ServiceProviderAnonymiseValueFactoryResolver(provider);
+
+        var resolvedRegistered = resolver.Resolve(typeof(RegisteredFactory));
+        resolvedRegistered.Should().BeSameAs(registeredInstance);
+
+        var resolvedUnregistered = resolver.Resolve(typeof(UnregisteredFactory));
+        resolvedUnregistered.Should().BeOfType<UnregisteredFactory>();
+        var context = new AnonymiseValueContext(
+            typeof(SinglePkItem),
+            nameof(SinglePkItem.Label),
+            "orig",
+            DateTimeOffset.UtcNow,
+            null
+        );
+        resolvedUnregistered.Create(context).Should().Be("dep-prefix:orig");
+
+        var invalidAct = () => resolver.Resolve(typeof(string));
+        invalidAct.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task LoadEntitiesAsync_HandlesSinglePkCompositePkValueConvertersIgnoredFiltersAndTpcIsolation()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await context.Database.EnsureCreatedAsync();
+
+        var key1 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000001"));
+        var key2 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000002"));
+        var key3 = new TypedItemId(Guid.Parse("00000000-0000-0000-0000-000000000003"));
+
+        context.SinglePkItems.AddRange(
+            new SinglePkItem
+            {
+                Id = key3,
+                Label = "third",
+                IsHidden = true,
+            },
+            new SinglePkItem
+            {
+                Id = key1,
+                Label = "first",
+                IsHidden = false,
+            },
+            new SinglePkItem
+            {
+                Id = key2,
+                Label = "second",
+                IsHidden = true,
+            }
+        );
+
+        context.CompositePkItems.AddRange(
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("B"),
+                Sequence = 2,
+                Note = "B-2",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("A"),
+                Sequence = 1,
+                Note = "A-1",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("A"),
+                Sequence = 2,
+                Note = "A-2-not-selected",
+            },
+            new CompositePkItem
+            {
+                Partition = new PartitionCode("B"),
+                Sequence = 1,
+                Note = "B-1-not-selected",
+            }
+        );
+
+        context.TpcAlphas.Add(new TpcAlpha { Id = 42, AlphaPayload = "alpha-42" });
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        context.TpcBetas.Add(new TpcBeta { Id = 42, BetaPayload = "beta-42" });
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var executor = new RetentionStepBatchExecutor([]);
+        executor.HasSteps(typeof(SinglePkItem)).Should().BeFalse();
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        // Empty PK list fast-returns empty without querying.
+        var empty = await executor.LoadEntitiesAsync(context, uow, typeof(SinglePkItem), []);
+        empty.Should().BeEmpty();
+        context.Database.CurrentTransaction.Should().BeNull();
+
+        // Single PK with ValueConverter, custom column name, IgnoreQueryFilters, and AsNoTracking.
+        var loadedSingle = await executor.LoadEntitiesAsync(
+            context,
+            uow,
+            typeof(SinglePkItem),
+            [
+                [key3.Value],
+                [key1.Value],
+            ]
+        );
+        context.Database.CurrentTransaction.Should().BeNull();
+        context.ChangeTracker.Entries().Should().BeEmpty();
+
+        loadedSingle.Should().HaveCount(2);
+        loadedSingle
+            .Cast<SinglePkItem>()
+            .Select(x => (x.Id, x.Label, x.IsHidden))
+            .Should()
+            .Equal((key1, "first", false), (key3, "third", true));
+
+        // Composite PK with ValueConverter and custom column names: must not match cross-product.
+        var loadedComposite = await executor.LoadEntitiesAsync(
+            context,
+            uow,
+            typeof(CompositePkItem),
+            [
+                ["B", 2],
+                ["A", 1],
+            ]
+        );
+        context.Database.CurrentTransaction.Should().BeNull();
+
+        loadedComposite.Should().HaveCount(2);
+        loadedComposite
+            .Cast<CompositePkItem>()
+            .Select(x => (x.Partition.Value, x.Sequence, x.Note))
+            .Should()
+            .Equal(("A", 1, "A-1"), ("B", 2, "B-2"));
+
+        // TPC concrete-table isolation: PK 42 exists in both TpcAlpha and TpcBeta.
+        var loadedAlpha = await executor.LoadEntitiesAsync(
+            context,
+            uow,
+            typeof(TpcAlpha),
+            [
+                [42],
+            ]
+        );
+        loadedAlpha.Should().ContainSingle();
+        loadedAlpha[0].Should().BeOfType<TpcAlpha>().Which.AlphaPayload.Should().Be("alpha-42");
+
+        await uow.CommitAsync();
+    }
+
+    [Fact]
+    public async Task ExecuteStepsAsync_EnlistsOwnedTransactionCleanly_AndRunsStepsInRegistrationOrder()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await context.Database.EnsureCreatedAsync();
+
+        var trace = new List<string>();
+        var step1 = new RecordingOutboxStep(context, "step-1", trace);
+        var step2 = new RecordingOutboxStep(context, "step-2", trace);
+
+        var executor = new RetentionStepBatchExecutor([
+            new TypedRetentionStepExecutor<SinglePkItem, RecordingOutboxStep>(step1),
+            new TypedRetentionStepExecutor<SinglePkItem, RecordingOutboxStep>(step2),
+        ]);
+
+        executor.HasSteps(typeof(SinglePkItem)).Should().BeTrue();
+        executor.HasSteps(typeof(CompositePkItem)).Should().BeFalse();
+
+        var item1 = new SinglePkItem
+        {
+            Id = new TypedItemId(Guid.NewGuid()),
+            Label = "one",
+            IsHidden = false,
+        };
+        var item2 = new SinglePkItem
+        {
+            Id = new TypedItemId(Guid.NewGuid()),
+            Label = "two",
+            IsHidden = false,
+        };
+        var stepContext = new RetirementStepContext(
+            Guid.NewGuid(),
+            "items",
+            RetentionStrategy.SoftDelete,
+            null,
+            new DateTimeOffset(2026, 4, 15, 12, 0, 0, TimeSpan.Zero)
+        );
+
+        // Commit path: outbox rows are invisible to a second connection until CommitAsync.
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        await using (
+            var uow = await PostgresUnitOfWork.BeginAsync(context, lease, TimeSpan.FromSeconds(5))
+        )
+        {
+            await executor.ExecuteStepsAsync(
+                context,
+                uow,
+                typeof(SinglePkItem),
+                [item1, item2],
+                stepContext
+            );
+
+            // Transaction must be detached from DbContext after ExecuteStepsAsync returns.
+            context.Database.CurrentTransaction.Should().BeNull();
+
+            // Uncommitted writes must not be visible to an independent connection.
+            (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(0);
+
+            await uow.CommitAsync();
+        }
+
+        trace.Should().Equal("step-1:one", "step-2:one", "step-1:two", "step-2:two");
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(4);
+
+        // Rollback path: outbox writes made inside steps roll back with the unit of work.
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        await using (
+            var uow = await PostgresUnitOfWork.BeginAsync(context, lease, TimeSpan.FromSeconds(5))
+        )
+        {
+            await executor.ExecuteStepsAsync(
+                context,
+                uow,
+                typeof(SinglePkItem),
+                [item1],
+                stepContext
+            );
+            context.Database.CurrentTransaction.Should().BeNull();
+            await uow.RollbackAsync();
+        }
+
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(4);
+
+        // Caller-owned EF transaction path: CurrentTransaction is preserved and not detached.
+        await using var callerTx = await context.Database.BeginTransactionAsync();
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
+        await using (
+            var uow = await PostgresUnitOfWork.BeginAsync(context, lease, TimeSpan.FromSeconds(5))
+        )
+        {
+            await executor.ExecuteStepsAsync(
+                context,
+                uow,
+                typeof(SinglePkItem),
+                [item1],
+                stepContext
+            );
+            context.Database.CurrentTransaction.Should().BeSameAs(callerTx);
+            await uow.CommitAsync();
+        }
+
+        await callerTx.RollbackAsync();
+        (await CountOutboxRowsAsync(db.MigratorConnectionString)).Should().Be(4);
+    }
+
+    private static StepExecutorTestDbContext CreateDbContext(string connectionString)
+    {
+        var options = new DbContextOptionsBuilder<StepExecutorTestDbContext>()
+            .UseNpgsql(connectionString)
+            .Options;
+        return new StepExecutorTestDbContext(options);
+    }
+
+    private static async Task<int> CountOutboxRowsAsync(string connectionString)
+    {
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand("SELECT COUNT(*) FROM step_outbox;", conn);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
+    }
+
+    private sealed record FactoryDependency(string Prefix);
+
+    private sealed class RegisteredFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
+
+        public object? Create(AnonymiseValueContext context) => "registered";
+    }
+
+    private sealed class UnregisteredFactory(FactoryDependency dependency) : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode =>
+            AnonymiseFactoryExecutionMode.PerRowWithOriginalValue;
+
+        public object? Create(AnonymiseValueContext context) =>
+            $"{dependency.Prefix}:{context.OriginalValue}";
+    }
+
+    private sealed class RecordingOutboxStep(
+        StepExecutorTestDbContext dbContext,
+        string stepName,
+        List<string> trace
+    ) : IRetentionStep<SinglePkItem>
+    {
+        public async Task ExecuteAsync(
+            SinglePkItem row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            trace.Add($"{stepName}:{row.Label}");
+            dbContext.Outbox.Add(
+                new StepOutboxRow { Id = Guid.NewGuid(), Message = $"{stepName}:{row.Label}" }
+            );
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    private readonly record struct TypedItemId(Guid Value);
+
+    private readonly record struct PartitionCode(string Value);
+
+    private sealed class SinglePkItem
+    {
+        public TypedItemId Id { get; set; }
+
+        public string Label { get; set; } = string.Empty;
+
+        public bool IsHidden { get; set; }
+    }
+
+    private sealed class CompositePkItem
+    {
+        public PartitionCode Partition { get; set; }
+
+        public int Sequence { get; set; }
+
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private abstract class TpcBase
+    {
+        public int Id { get; set; }
+    }
+
+    private sealed class TpcAlpha : TpcBase
+    {
+        public string AlphaPayload { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcBeta : TpcBase
+    {
+        public string BetaPayload { get; set; } = string.Empty;
+    }
+
+    private sealed class StepOutboxRow
+    {
+        public Guid Id { get; set; }
+
+        public string Message { get; set; } = string.Empty;
+    }
+
+    private sealed class StepExecutorTestDbContext(
+        DbContextOptions<StepExecutorTestDbContext> options
+    ) : DbContext(options)
+    {
+        public DbSet<SinglePkItem> SinglePkItems => Set<SinglePkItem>();
+
+        public DbSet<CompositePkItem> CompositePkItems => Set<CompositePkItem>();
+
+        public DbSet<TpcAlpha> TpcAlphas => Set<TpcAlpha>();
+
+        public DbSet<TpcBeta> TpcBetas => Set<TpcBeta>();
+
+        public DbSet<StepOutboxRow> Outbox => Set<StepOutboxRow>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<SinglePkItem>(b =>
+            {
+                b.ToTable("single_pk_items");
+                b.HasKey(x => x.Id);
+                b.Property(x => x.Id)
+                    .HasColumnName("custom_item_id")
+                    .HasConversion(v => v.Value, v => new TypedItemId(v));
+                b.Property(x => x.Label).HasColumnName("item_label");
+                b.Property(x => x.IsHidden).HasColumnName("is_hidden");
+                b.HasQueryFilter(x => !x.IsHidden);
+            });
+
+            modelBuilder.Entity<CompositePkItem>(b =>
+            {
+                b.ToTable("composite_pk_items");
+                b.HasKey(x => new { x.Partition, x.Sequence });
+                b.Property(x => x.Partition)
+                    .HasColumnName("part_code")
+                    .HasConversion(v => v.Value, v => new PartitionCode(v));
+                b.Property(x => x.Sequence).HasColumnName("seq_num");
+                b.Property(x => x.Note).HasColumnName("note_text");
+            });
+
+            modelBuilder.Entity<TpcBase>().UseTpcMappingStrategy();
+            modelBuilder.Entity<TpcAlpha>(b =>
+            {
+                b.ToTable("tpc_alpha_items");
+                b.Property(x => x.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<TpcBeta>(b =>
+            {
+                b.ToTable("tpc_beta_items");
+                b.Property(x => x.Id).ValueGeneratedNever();
+            });
+
+            modelBuilder.Entity<StepOutboxRow>(b =>
+            {
+                b.ToTable("step_outbox");
+                b.HasKey(x => x.Id);
+                b.Property(x => x.Message).HasColumnName("message");
+            });
+        }
+    }
+}

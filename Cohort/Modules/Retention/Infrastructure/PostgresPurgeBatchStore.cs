@@ -16,7 +16,8 @@ namespace Cohort.Modules.Retention.Infrastructure;
 internal sealed class PostgresPurgeBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,
-    IHoldSqlContract holdSqlContract
+    IHoldSqlContract holdSqlContract,
+    RetentionStepBatchExecutor stepExecutor
 ) : IPurgeBatchStore
 {
     private const int MaxParametersPerDeleteStatement = 30000;
@@ -657,51 +658,298 @@ internal sealed class PostgresPurgeBatchStore(
                 // Statement 2 runs in its own statement after Statement 1's FOR UPDATE locks (and
                 // any multi-hop intermediate locks) are held so READ COMMITTED takes a fresh
                 // snapshot and sees any PlaceHold or child write committed before locking.
-                await using var deleteCmd = new NpgsqlCommand(
-                    statement2Sql,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("lockedTableOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    {
-                        Value = lockedTableOids,
-                    }
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("lockedCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    {
-                        Value = lockedCtids,
-                    }
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("lockedKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    {
-                        Value = lockedKeys,
-                    }
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entity.EntityId }
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                );
-                deleteCmd.Parameters.Add(
-                    new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                );
-                for (var i = 0; i < blockingClause.Parameters.Count; i++)
+                if (!stepExecutor.HasSteps(entity.EntityType))
                 {
-                    deleteCmd.Parameters.Add(blockingClause.Parameters[i]);
-                }
+                    await using var deleteCmd = new NpgsqlCommand(
+                        statement2Sql,
+                        unitOfWork.Connection,
+                        unitOfWork.Transaction
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter(
+                            "lockedTableOids",
+                            NpgsqlDbType.Array | NpgsqlDbType.Text
+                        )
+                        {
+                            Value = lockedTableOids,
+                        }
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter("lockedCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                        {
+                            Value = lockedCtids,
+                        }
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter("lockedKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                        {
+                            Value = lockedKeys,
+                        }
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
+                        {
+                            Value = entity.EntityId,
+                        }
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
+                    );
+                    deleteCmd.Parameters.Add(
+                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                    );
+                    for (var i = 0; i < blockingClause.Parameters.Count; i++)
+                    {
+                        deleteCmd.Parameters.Add(blockingClause.Parameters[i]);
+                    }
 
-                await using var reader = await deleteCmd
-                    .ExecuteReaderAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    await using var reader = await deleteCmd
+                        .ExecuteReaderAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        affected = reader.GetInt64(0);
+                        held = reader.GetInt64(1);
+                        blocked = reader.GetInt64(2);
+                    }
+                }
+                else
                 {
-                    affected = reader.GetInt64(0);
-                    held = reader.GetInt64(1);
-                    blocked = reader.GetInt64(2);
+                    var pkColsOnP = new string[pkCount];
+                    for (var i = 0; i < pkCount; i++)
+                    {
+                        pkColsOnP[i] = $"p.{quotedPkCols[i]}";
+                    }
+
+                    var blockedExpr = hasBlockingCheck
+                        ? $"CASE WHEN c.__cohort_is_held THEN FALSE ELSE ({blockingClause.PredicateSql}) END"
+                        : "FALSE";
+
+                    var classifySql = $"""
+                        WITH locked AS (
+                            SELECT u.row_tableoid::oid AS row_tableoid,
+                                   u.row_ctid::tid AS row_ctid,
+                                   u.__cohort_record_key
+                            FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
+                                AS u(row_tableoid, row_ctid, __cohort_record_key)
+                        ),
+                        classified AS (
+                            SELECT locked.row_tableoid,
+                                   locked.row_ctid,
+                                   locked.__cohort_record_key,
+                                   {activeHoldExists} AS __cohort_is_held
+                            FROM locked
+                        )
+                        SELECT
+                            c.__cohort_is_held,
+                            {blockedExpr} AS __cohort_is_blocked,
+                            c.row_tableoid::text,
+                            c.row_ctid::text,
+                            c.__cohort_record_key,
+                            {string.Join(", ", pkColsOnP)}
+                        FROM classified c
+                        JOIN {qualifiedTable} p
+                          ON p.tableoid = c.row_tableoid
+                         AND p.ctid = c.row_ctid;
+                        """;
+
+                    var retiringTableOids = new List<string>(lockedCtids.Length);
+                    var retiringCtids = new List<string>(lockedCtids.Length);
+                    var retiringKeys = new List<string>(lockedCtids.Length);
+                    var retiringPkRows = new List<object[]>(lockedCtids.Length);
+
+                    await using (
+                        var classifyCmd = new NpgsqlCommand(
+                            classifySql,
+                            unitOfWork.Connection,
+                            unitOfWork.Transaction
+                        )
+                    )
+                    {
+                        classifyCmd.Parameters.Add(
+                            new NpgsqlParameter(
+                                "lockedTableOids",
+                                NpgsqlDbType.Array | NpgsqlDbType.Text
+                            )
+                            {
+                                Value = lockedTableOids,
+                            }
+                        );
+                        classifyCmd.Parameters.Add(
+                            new NpgsqlParameter(
+                                "lockedCtids",
+                                NpgsqlDbType.Array | NpgsqlDbType.Text
+                            )
+                            {
+                                Value = lockedCtids,
+                            }
+                        );
+                        classifyCmd.Parameters.Add(
+                            new NpgsqlParameter(
+                                "lockedKeys",
+                                NpgsqlDbType.Array | NpgsqlDbType.Text
+                            )
+                            {
+                                Value = lockedKeys,
+                            }
+                        );
+                        classifyCmd.Parameters.Add(
+                            new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
+                            {
+                                Value = entity.EntityId,
+                            }
+                        );
+                        classifyCmd.Parameters.Add(
+                            new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz)
+                            {
+                                Value = asOfUtc,
+                            }
+                        );
+                        for (var i = 0; i < blockingClause.Parameters.Count; i++)
+                        {
+                            classifyCmd.Parameters.Add(blockingClause.Parameters[i]);
+                        }
+
+                        await using var reader = await classifyCmd
+                            .ExecuteReaderAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                            if (reader.GetBoolean(0))
+                            {
+                                held++;
+                                continue;
+                            }
+
+                            if (reader.GetBoolean(1))
+                            {
+                                blocked++;
+                                continue;
+                            }
+
+                            retiringTableOids.Add(reader.GetString(2));
+                            retiringCtids.Add(reader.GetString(3));
+                            retiringKeys.Add(reader.GetString(4));
+                            var rowPkValues = new object[pkCount];
+                            for (var i = 0; i < pkCount; i++)
+                            {
+                                rowPkValues[i] = reader.GetValue(5 + i);
+                            }
+
+                            retiringPkRows.Add(rowPkValues);
+                        }
+                    }
+
+                    if (retiringTableOids.Count > 0)
+                    {
+                        var loadedEntities = await stepExecutor
+                            .LoadEntitiesAsync(
+                                dbContext,
+                                unitOfWork,
+                                target.ConcreteClrType ?? entity.EntityType,
+                                retiringPkRows,
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+
+                        var stepDeleteSql = $"""
+                            WITH targets AS (
+                                SELECT u.row_tableoid::oid AS row_tableoid,
+                                       u.row_ctid::tid AS row_ctid,
+                                       u.__cohort_record_key
+                                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
+                                    AS u(row_tableoid, row_ctid, __cohort_record_key)
+                            ),
+                            deleted AS (
+                                DELETE FROM {qualifiedTable} t
+                                USING targets tg
+                                WHERE t.tableoid = tg.row_tableoid
+                                  AND t.ctid = tg.row_ctid
+                                RETURNING tg.__cohort_record_key
+                            ),
+                            logged AS (
+                                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                                SELECT @runId, @entityId, d.__cohort_record_key
+                                FROM deleted d
+                                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                                RETURNING 1
+                            )
+                            SELECT
+                                (SELECT COUNT(*) FROM deleted)::bigint,
+                                (SELECT COUNT(*) FROM logged)::bigint;
+                            """;
+
+                        await using (
+                            var deleteCmd = new NpgsqlCommand(
+                                stepDeleteSql,
+                                unitOfWork.Connection,
+                                unitOfWork.Transaction
+                            )
+                        )
+                        {
+                            deleteCmd.Parameters.Add(
+                                new NpgsqlParameter(
+                                    "retiringTableOids",
+                                    NpgsqlDbType.Array | NpgsqlDbType.Text
+                                )
+                                {
+                                    Value = retiringTableOids.ToArray(),
+                                }
+                            );
+                            deleteCmd.Parameters.Add(
+                                new NpgsqlParameter(
+                                    "retiringCtids",
+                                    NpgsqlDbType.Array | NpgsqlDbType.Text
+                                )
+                                {
+                                    Value = retiringCtids.ToArray(),
+                                }
+                            );
+                            deleteCmd.Parameters.Add(
+                                new NpgsqlParameter(
+                                    "retiringKeys",
+                                    NpgsqlDbType.Array | NpgsqlDbType.Text
+                                )
+                                {
+                                    Value = retiringKeys.ToArray(),
+                                }
+                            );
+                            deleteCmd.Parameters.Add(
+                                new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                            );
+                            deleteCmd.Parameters.Add(
+                                new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
+                                {
+                                    Value = entity.EntityId,
+                                }
+                            );
+
+                            await using var reader = await deleteCmd
+                                .ExecuteReaderAsync(cancellationToken)
+                                .ConfigureAwait(false);
+                            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                            {
+                                affected = reader.GetInt64(0);
+                            }
+                        }
+
+                        await stepExecutor
+                            .ExecuteStepsAsync(
+                                dbContext,
+                                unitOfWork,
+                                entity.EntityType,
+                                loadedEntities,
+                                new RetirementStepContext(
+                                    runId,
+                                    entity.Category,
+                                    RetentionStrategy.Purge,
+                                    tenantId,
+                                    asOfUtc
+                                ),
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                    }
                 }
             }
 
@@ -1401,6 +1649,27 @@ internal sealed class PostgresPurgeBatchStore(
 
                 if (unheldRows.Count > 0)
                 {
+                    var hasSteps = stepExecutor.HasSteps(entity.EntityType);
+                    IReadOnlyList<object> loadedEntities = [];
+                    if (hasSteps)
+                    {
+                        var retiringPkRows = new List<object[]>(unheldRows.Count);
+                        for (var i = 0; i < unheldRows.Count; i++)
+                        {
+                            retiringPkRows.Add(unheldRows[i].PkValues);
+                        }
+
+                        loadedEntities = await stepExecutor
+                            .LoadEntitiesAsync(
+                                dbContext,
+                                unitOfWork,
+                                entity.EntityType,
+                                retiringPkRows,
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                    }
+
                     // Delete sequentially in strict leaf-to-root order so CASCADE, NO ACTION, and
                     // RESTRICT TPT foreign keys all succeed atomically in this unit of work.
                     foreach (var descendant in hierarchy.OwnedDescendantTables)
@@ -1475,6 +1744,26 @@ internal sealed class PostgresPurgeBatchStore(
                         }
                     );
                     await logCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+                    if (hasSteps && loadedEntities.Count > 0)
+                    {
+                        await stepExecutor
+                            .ExecuteStepsAsync(
+                                dbContext,
+                                unitOfWork,
+                                entity.EntityType,
+                                loadedEntities,
+                                new RetirementStepContext(
+                                    runId,
+                                    entity.Category,
+                                    RetentionStrategy.Purge,
+                                    tenantId,
+                                    asOfUtc
+                                ),
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                    }
                 }
             }
 

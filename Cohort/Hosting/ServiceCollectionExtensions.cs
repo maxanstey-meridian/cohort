@@ -4,6 +4,7 @@ using Cohort.Modules.Holds;
 using Cohort.Modules.Registry;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention;
+using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -35,6 +36,10 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(RetentionExecutionScope.Unisolated);
         services.AddScoped<ICohortDbContextAccessor, CohortDbContextAccessor<TContext>>();
+        services.AddScoped<
+            IAnonymiseValueFactoryResolver,
+            ServiceProviderAnonymiseValueFactoryResolver
+        >();
         services.AddRegistryModule();
         services.AddHoldsModule();
         services.AddRetentionModule();
@@ -55,6 +60,9 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddRetirementStep<TEntity, TStep>(
         this IServiceCollection services
     )
-        where TStep : class, IRetentionStep<TEntity> =>
-        throw new NotImplementedException("Not implemented: slice 'sweep-strategies'");
+        where TStep : class, IRetentionStep<TEntity>
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        return services.AddRetentionStep<TEntity, TStep>();
+    }
 }

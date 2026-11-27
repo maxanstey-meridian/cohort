@@ -12,6 +12,8 @@ internal sealed class RetentionSweepService(
     IForeignKeyGraphReader foreignKeyGraphReader,
     IRetentionRunLedger ledger,
     IPurgeBatchStore purgeBatchStore,
+    ISoftDeleteBatchStore softDeleteBatchStore,
+    IAnonymiseBatchStore anonymiseBatchStore,
     IRetentionExecutionScope executionScope,
     CohortOptions options,
     TimeProvider timeProvider,
@@ -54,7 +56,7 @@ internal sealed class RetentionSweepService(
                 executionContext,
                 async () =>
                 {
-                    var workItems = new List<PurgeEntityWorkItem>(inScopeEntities.Count);
+                    var workItems = new List<SweepWorkItem>(inScopeEntities.Count);
 
                     foreach (var entity in inScopeEntities)
                     {
@@ -75,13 +77,6 @@ internal sealed class RetentionSweepService(
                             continue;
                         }
 
-                        if (rule.Strategy != RetentionStrategy.Purge)
-                        {
-                            throw new NotImplementedException(
-                                "Not implemented: slice 'sweep-strategies'"
-                            );
-                        }
-
                         var effectiveCutoffUtc = CalendarCutoff.ComputeEffectiveCutoff(
                             asOf,
                             rule.Period,
@@ -95,39 +90,104 @@ internal sealed class RetentionSweepService(
                             timeZone
                         );
 
-                        workItems.Add(
-                            new PurgeEntityWorkItem(
-                                entity,
-                                rule,
-                                effectiveCutoffUtc,
-                                effectiveCutoffDate,
-                                BlockingPaths: []
-                            )
-                        );
+                        var scopedTenantId =
+                            tenantId is not null
+                            && !entity.IsTenantless
+                            && entity.TenantColumn is not null
+                                ? tenantId
+                                : null;
+
+                        switch (rule.Strategy)
+                        {
+                            case RetentionStrategy.Purge:
+                                workItems.Add(
+                                    new PurgeWorkItem(
+                                        new PurgeEntityWorkItem(
+                                            entity,
+                                            rule,
+                                            effectiveCutoffUtc,
+                                            effectiveCutoffDate,
+                                            BlockingPaths: []
+                                        )
+                                    )
+                                );
+                                break;
+
+                            case RetentionStrategy.SoftDelete:
+                                if (
+                                    TryBuildSoftDeleteWorkItem(
+                                        entity,
+                                        rule,
+                                        effectiveCutoffUtc,
+                                        effectiveCutoffDate,
+                                        scopedTenantId,
+                                        asOf,
+                                        entityFailures,
+                                        out var softDeleteWorkItem
+                                    )
+                                )
+                                {
+                                    workItems.Add(new SoftDeleteWorkItem(softDeleteWorkItem));
+                                }
+
+                                break;
+
+                            case RetentionStrategy.Anonymise:
+                                if (
+                                    TryBuildAnonymiseWorkItem(
+                                        entity,
+                                        rule,
+                                        effectiveCutoffUtc,
+                                        effectiveCutoffDate,
+                                        scopedTenantId,
+                                        asOf,
+                                        entityFailures,
+                                        out var anonymiseWorkItem
+                                    )
+                                )
+                                {
+                                    workItems.Add(new AnonymiseWorkItem(anonymiseWorkItem));
+                                }
+
+                                break;
+
+                            default:
+                                entityFailures.Add(
+                                    $"Unsupported retention strategy '{rule.Strategy}' for entity '{entity.EntityType.Name}'."
+                                );
+                                break;
+                        }
                     }
 
                     var fkGraph = await foreignKeyGraphReader
                         .ReadAsync(registry, cancellationToken)
                         .ConfigureAwait(false);
 
-                    var workItemsByEntityId = new Dictionary<Guid, PurgeEntityWorkItem>(
-                        workItems.Count
-                    );
+                    var workItemsByEntityId = new Dictionary<Guid, SweepWorkItem>(workItems.Count);
                     foreach (var workItem in workItems)
                     {
-                        var blockingPaths = fkGraph.EntityPlans.TryGetValue(
-                            workItem.Entity.EntityId,
-                            out var entityPlan
-                        )
-                            ? entityPlan.BlockingPaths
-                            : [];
-                        workItemsByEntityId[workItem.Entity.EntityId] = workItem with
+                        if (workItem is PurgeWorkItem purgeItem)
                         {
-                            BlockingPaths = blockingPaths,
-                        };
+                            var blockingPaths = fkGraph.EntityPlans.TryGetValue(
+                                purgeItem.Entity.EntityId,
+                                out var entityPlan
+                            )
+                                ? entityPlan.BlockingPaths
+                                : [];
+                            workItemsByEntityId[purgeItem.Entity.EntityId] = new PurgeWorkItem(
+                                purgeItem.WorkItem with
+                                {
+                                    BlockingPaths = blockingPaths,
+                                }
+                            );
+                        }
+                        else
+                        {
+                            workItemsByEntityId[workItem.Entity.EntityId] = workItem;
+                        }
                     }
 
-                    var orderedWorkItems = new List<PurgeEntityWorkItem>(workItems.Count);
+                    var orderedWorkItems = new List<SweepWorkItem>(workItems.Count);
                     foreach (var entityId in fkGraph.ChildFirstEntityOrder)
                     {
                         if (workItemsByEntityId.Remove(entityId, out var orderedItem))
@@ -156,16 +216,42 @@ internal sealed class RetentionSweepService(
                     {
                         foreach (var item in orderedWorkItems)
                         {
-                            var count = await purgeBatchStore
-                                .ExecuteEntityAsync(
-                                    registry.CohortSchema,
-                                    runId,
-                                    tenantId,
-                                    asOfUtc,
-                                    item,
-                                    cancellationToken
-                                )
-                                .ConfigureAwait(false);
+                            var count = item switch
+                            {
+                                PurgeWorkItem purge => await purgeBatchStore
+                                    .ExecuteEntityAsync(
+                                        registry.CohortSchema,
+                                        runId,
+                                        tenantId,
+                                        asOfUtc,
+                                        purge.WorkItem,
+                                        cancellationToken
+                                    )
+                                    .ConfigureAwait(false),
+                                SoftDeleteWorkItem softDelete => await softDeleteBatchStore
+                                    .ExecuteEntityAsync(
+                                        registry.CohortSchema,
+                                        runId,
+                                        tenantId,
+                                        asOfUtc,
+                                        softDelete.WorkItem,
+                                        cancellationToken
+                                    )
+                                    .ConfigureAwait(false),
+                                AnonymiseWorkItem anonymise => await anonymiseBatchStore
+                                    .ExecuteEntityAsync(
+                                        registry.CohortSchema,
+                                        runId,
+                                        tenantId,
+                                        asOfUtc,
+                                        anonymise.WorkItem,
+                                        cancellationToken
+                                    )
+                                    .ConfigureAwait(false),
+                                _ => throw new InvalidOperationException(
+                                    $"Unsupported sweep work item '{item.GetType().FullName}'."
+                                ),
+                            };
                             counts.Add(count);
 
                             await ledger
@@ -208,6 +294,196 @@ internal sealed class RetentionSweepService(
 
         return new RetentionSweepResult(runId, startedAt, completedAt, counts, entityFailures);
     }
+
+    private bool TryBuildSoftDeleteWorkItem(
+        RetainedEntityMetadata entity,
+        RetentionRule rule,
+        DateTimeOffset effectiveCutoffUtc,
+        DateOnly effectiveCutoffDate,
+        Guid? scopedTenantId,
+        DateTimeOffset asOf,
+        List<string> entityFailures,
+        out SoftDeleteEntityWorkItem workItem
+    )
+    {
+        workItem = null!;
+
+        if (options.SoftDeleteWriter is not { } writer)
+        {
+            entityFailures.Add(
+                $"SoftDelete strategy for entity '{entity.EntityType.Name}' requires a configured ISoftDeleteWriter."
+            );
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(writer.MarkerPropertyName))
+        {
+            entityFailures.Add(
+                $"SoftDelete writer for entity '{entity.EntityType.Name}' has an empty MarkerPropertyName."
+            );
+            return false;
+        }
+
+        if (!HasMappedProperty(entity, writer.MarkerPropertyName))
+        {
+            entityFailures.Add(
+                $"SoftDelete marker property '{writer.MarkerPropertyName}' is not mapped on entity '{entity.EntityType.Name}'."
+            );
+            return false;
+        }
+
+        var assignments = writer.GetAssignments(
+            new ColumnAssignmentContext(entity.EntityType, entity.Category, scopedTenantId, asOf)
+        );
+        if (assignments is null || assignments.Count == 0)
+        {
+            entityFailures.Add(
+                $"SoftDelete writer returned no column assignments for entity '{entity.EntityType.Name}'."
+            );
+            return false;
+        }
+
+        for (var i = 0; i < assignments.Count; i++)
+        {
+            var assignment = assignments[i];
+            if (assignment is null || string.IsNullOrWhiteSpace(assignment.PropertyName))
+            {
+                entityFailures.Add(
+                    $"SoftDelete writer returned a column assignment with an empty property name for entity '{entity.EntityType.Name}'."
+                );
+                return false;
+            }
+
+            if (!HasMappedProperty(entity, assignment.PropertyName))
+            {
+                entityFailures.Add(
+                    $"SoftDelete assignment property '{assignment.PropertyName}' is not mapped on entity '{entity.EntityType.Name}'."
+                );
+                return false;
+            }
+        }
+
+        workItem = new SoftDeleteEntityWorkItem(
+            entity,
+            rule,
+            effectiveCutoffUtc,
+            effectiveCutoffDate,
+            writer.MarkerPropertyName,
+            assignments
+        );
+        return true;
+    }
+
+    private bool TryBuildAnonymiseWorkItem(
+        RetainedEntityMetadata entity,
+        RetentionRule rule,
+        DateTimeOffset effectiveCutoffUtc,
+        DateOnly effectiveCutoffDate,
+        Guid? scopedTenantId,
+        DateTimeOffset asOf,
+        List<string> entityFailures,
+        out AnonymiseEntityWorkItem workItem
+    )
+    {
+        workItem = null!;
+
+        var anonymisedAtPropertyName = entity.AnonymisedAtPropertyName
+            ?? options.AnonymisedAtPropertyName;
+        if (string.IsNullOrWhiteSpace(anonymisedAtPropertyName))
+        {
+            entityFailures.Add(
+                $"Anonymise strategy for entity '{entity.EntityType.Name}' requires a [RetentionAnonymisedAt] property or configured AnonymisedAtPropertyName."
+            );
+            return false;
+        }
+
+        if (!HasMappedProperty(entity, anonymisedAtPropertyName))
+        {
+            entityFailures.Add(
+                $"Anonymise marker property '{anonymisedAtPropertyName}' is not mapped on entity '{entity.EntityType.Name}'."
+            );
+            return false;
+        }
+
+        IReadOnlyList<ColumnAssignment> hookAssignments = [];
+        if (options.AnonymiseUpdateHook is { } hook)
+        {
+            hookAssignments = hook.GetAssignments(
+                new ColumnAssignmentContext(
+                    entity.EntityType,
+                    entity.Category,
+                    scopedTenantId,
+                    asOf
+                )
+            ) ?? [];
+
+            for (var i = 0; i < hookAssignments.Count; i++)
+            {
+                var assignment = hookAssignments[i];
+                if (assignment is null || string.IsNullOrWhiteSpace(assignment.PropertyName))
+                {
+                    entityFailures.Add(
+                        $"Anonymise update hook returned a column assignment with an empty property name for entity '{entity.EntityType.Name}'."
+                    );
+                    return false;
+                }
+
+                if (!HasMappedProperty(entity, assignment.PropertyName))
+                {
+                    entityFailures.Add(
+                        $"Anonymise update hook property '{assignment.PropertyName}' is not mapped on entity '{entity.EntityType.Name}'."
+                    );
+                    return false;
+                }
+            }
+        }
+
+        workItem = new AnonymiseEntityWorkItem(
+            entity,
+            rule,
+            effectiveCutoffUtc,
+            effectiveCutoffDate,
+            anonymisedAtPropertyName,
+            hookAssignments
+        );
+        return true;
+    }
+
+    private static bool HasMappedProperty(RetainedEntityMetadata entity, string propertyName)
+    {
+        if (!entity.MappedProperties.ContainsKey(propertyName))
+        {
+            return false;
+        }
+
+        if (entity.MappingKind == EntityMappingKind.Tpc)
+        {
+            for (var i = 0; i < entity.PhysicalTables.Count; i++)
+            {
+                var target = entity.PhysicalTables[i];
+                if (
+                    target.MappedProperties is null
+                    || !target.MappedProperties.ContainsKey(propertyName)
+                )
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private abstract record SweepWorkItem(RetainedEntityMetadata Entity);
+
+    private sealed record PurgeWorkItem(PurgeEntityWorkItem WorkItem)
+        : SweepWorkItem(WorkItem.Entity);
+
+    private sealed record SoftDeleteWorkItem(SoftDeleteEntityWorkItem WorkItem)
+        : SweepWorkItem(WorkItem.Entity);
+
+    private sealed record AnonymiseWorkItem(AnonymiseEntityWorkItem WorkItem)
+        : SweepWorkItem(WorkItem.Entity);
 
     private (
         RetentionExecutionContext ExecutionContext,

@@ -1,3 +1,4 @@
+using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
@@ -5,6 +6,7 @@ using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Xunit;
 
 namespace Cohort.Tests.Modules.Registry;
@@ -368,6 +370,195 @@ public sealed class EfRetentionRegistryMetadataTests
         meta.PhysicalTables[0].PrimaryKeyColumns.Select(c => c.ColumnName).Should().Equal("Id");
         meta.PhysicalTables[0].AnchorColumn!.ColumnName.Should().Be("OrderedAt");
         meta.PhysicalTables[0].TenantColumn.Should().BeNull();
+        meta.PhysicalTables[0].ConcreteClrType.Should().Be<SplitOrder>();
+        meta.PhysicalTables[0].MappedProperties.Should().ContainKey("OrderedAt");
+    }
+
+    [Fact]
+    public void Mapped_properties_collect_custom_column_names_value_converters_and_shadow_properties()
+    {
+        using var context = CreateContext<MappedAndAnonymisedContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(AnonymisedCustomer));
+        meta.MappingKind.Should().Be(EntityMappingKind.Plain);
+        meta.PhysicalTables.Should().ContainSingle();
+        meta.PhysicalTables[0].ConcreteClrType.Should().Be<AnonymisedCustomer>();
+        meta.PhysicalTables[0].MappedProperties.Should().NotBeNull();
+        meta.PhysicalTables[0].MappedProperties!["Email"].ColumnName.Should().Be("email_address");
+        meta.PhysicalTables[0].MappedProperties!["IsDeleted"].ValueConverter.Should().NotBeNull();
+        meta.PhysicalTables[0]
+            .MappedProperties!["IsDeleted"]
+            .ValueConverter!.ProviderClrType.Should()
+            .Be<int>();
+
+        meta.MappedProperties.Should().ContainKey("Email");
+        var email = meta.MappedProperties["Email"];
+        email.PropertyName.Should().Be("Email");
+        email.TableSchema.Should().Be("public");
+        email.TableName.Should().Be("anonymised_customers");
+        email.Column.ColumnName.Should().Be("email_address");
+        email.Column.ClrType.Should().Be<string>();
+
+        var isDeleted = meta.MappedProperties["IsDeleted"];
+        isDeleted.Column.ColumnName.Should().Be("is_deleted_flag");
+        isDeleted.Column.ClrType.Should().Be<bool>();
+        isDeleted.Column.ValueConverter.Should().NotBeNull();
+        isDeleted.Column.ValueConverter!.ProviderClrType.Should().Be<int>();
+
+        meta.MappedProperties.Should().ContainKey("ShadowMarker");
+        meta.MappedProperties["ShadowMarker"].Column.ColumnName.Should().Be("shadow_marker");
+    }
+
+    [Fact]
+    public void Anonymisation_metadata_discovers_built_in_factory_and_inherited_anonymised_at_in_ordinal_order()
+    {
+        using var context = CreateContext<MappedAndAnonymisedContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(AnonymisedCustomer));
+        meta.AnonymisedAtPropertyName.Should().Be("AnonymisedAt");
+
+        meta.AnonymiseMembers.Select(m => m.PropertyName)
+            .Should()
+            .Equal("DisplayName", "Email", "Notes", "PhoneNumber");
+
+        var displayName = meta.AnonymiseMembers[0];
+        displayName.Kind.Should().Be(AnonymiseMemberKind.BuiltIn);
+        displayName.Method.Should().Be(AnonymiseMethod.FixedLiteral);
+        displayName.Literal.Should().Be("[redacted]");
+        displayName.FactoryType.Should().BeNull();
+        displayName.TableSchema.Should().Be("public");
+        displayName.TableName.Should().Be("anonymised_customers");
+
+        var email = meta.AnonymiseMembers[1];
+        email.Kind.Should().Be(AnonymiseMemberKind.Factory);
+        email.Method.Should().BeNull();
+        email.Literal.Should().BeNull();
+        email.FactoryType.Should().Be<FakeEmailFactory>();
+        email.Column.ColumnName.Should().Be("email_address");
+
+        var notes = meta.AnonymiseMembers[2];
+        notes.Kind.Should().Be(AnonymiseMemberKind.BuiltIn);
+        notes.Method.Should().Be(AnonymiseMethod.Null);
+        notes.Literal.Should().BeNull();
+        notes.FactoryType.Should().BeNull();
+
+        var phone = meta.AnonymiseMembers[3];
+        phone.Kind.Should().Be(AnonymiseMemberKind.BuiltIn);
+        phone.Method.Should().Be(AnonymiseMethod.EmptyString);
+        phone.Literal.Should().BeNull();
+        phone.FactoryType.Should().BeNull();
+
+        var overridden = registry.Entities.Single(e =>
+            e.EntityType == typeof(OverriddenAnonymisedChild)
+        );
+        overridden.AnonymisedAtPropertyName.Should().Be("AnonymisedAt");
+        overridden.AnonymiseMembers.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Unmapped_abstract_tph_and_tpc_bases_with_empty_physical_tables_still_populate_mapped_properties()
+    {
+        using var tphDualContext = CreateContext<TphNoDiscDualMarkedContext>();
+        var tphDualRegistry = EfRetentionRegistry.Build(
+            tphDualContext.Model,
+            SingleTenantOptions()
+        );
+        var tphDualBase = tphDualRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TphNoDiscDualBase)
+        );
+        tphDualBase.PhysicalTables.Should().BeEmpty();
+        tphDualBase.TableName.Should().BeNull();
+        tphDualBase.Schema.Should().BeNull();
+        tphDualBase.MappedProperties.Should().ContainKeys("Id", "CreatedAt");
+        tphDualBase.MappedProperties["CreatedAt"].TableSchema.Should().BeNull();
+        tphDualBase.MappedProperties["CreatedAt"].TableName.Should().BeNull();
+
+        using var tphOwnedContext = CreateContext<TphNoDiscAbstractBaseOwnedContext>();
+        var tphOwnedRegistry = EfRetentionRegistry.Build(
+            tphOwnedContext.Model,
+            MultiTenantOptions("TenantId")
+        );
+        var tphOwnedBase = tphOwnedRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TphNoDiscOwnedBase)
+        );
+        tphOwnedBase.PhysicalTables.Should().ContainSingle();
+        tphOwnedBase.PhysicalTables[0].ConcreteClrType.Should().Be<TphNoDiscOwnedChild>();
+        tphOwnedBase.MappedProperties["CreatedAt"].Column.ColumnName.Should().Be("created_at");
+        tphOwnedBase.MappedProperties["TenantId"].Column.ColumnName.Should().Be("tenant_key");
+        tphOwnedBase.MappedProperties["CreatedAt"].TableName.Should().Be("tph_no_disc_base_owned");
+
+        using var tpcAllMarkedContext = CreateContext<TpcAbstractAllMarkedContext>();
+        var tpcAllMarkedRegistry = EfRetentionRegistry.Build(
+            tpcAllMarkedContext.Model,
+            SingleTenantOptions()
+        );
+        var tpcBase = tpcAllMarkedRegistry.Entities.Single(e =>
+            e.EntityType == typeof(TpcAllMarkedAbstractBase)
+        );
+        tpcBase.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        tpcBase.PhysicalTables.Should().BeEmpty();
+        tpcBase.TableName.Should().BeNull();
+        tpcBase.Schema.Should().BeNull();
+        tpcBase.MappedProperties.Should().ContainKeys("Id", "CreatedAt", "Secret");
+        tpcBase.MappedProperties["Secret"].TableSchema.Should().BeNull();
+        tpcBase.MappedProperties["Secret"].TableName.Should().BeNull();
+        tpcBase.AnonymiseMembers.Should().ContainSingle(m => m.PropertyName == "Secret");
+        tpcBase.AnonymiseMembers[0].TableName.Should().BeNull();
+    }
+
+    [Fact]
+    public void Tpt_and_tpc_populate_per_table_mapped_properties_and_concrete_clr_types()
+    {
+        using var tptContext = CreateContext<TptSubtypeAncestorContext>();
+        var tptRegistry = EfRetentionRegistry.Build(
+            tptContext.Model,
+            MultiTenantOptions("TenantId")
+        );
+        var oak = tptRegistry.Entities.Single(e => e.EntityType == typeof(TptOakTree));
+
+        oak.MappedProperties["PlantedAt"].TableName.Should().Be("tpt_plants");
+        oak.MappedProperties["PlantedAt"].Column.ColumnName.Should().Be("planted_at");
+        oak.MappedProperties["TenantId"].TableName.Should().Be("tpt_trees");
+        oak.MappedProperties["TenantId"].Column.ColumnName.Should().Be("org_tenant_id");
+        oak.MappedProperties["Rings"].TableName.Should().Be("tpt_oak_trees");
+        oak.MappedProperties["Rings"].Column.ColumnName.Should().Be("Rings");
+
+        var oakTable = oak.PhysicalTables.Single(t => t.TableName == "tpt_oak_trees");
+        oakTable.ConcreteClrType.Should().Be<TptOakTree>();
+        oakTable.MappedProperties!.Keys.Should().BeEquivalentTo(["Id", "Rings"]);
+
+        var treeTable = oak.PhysicalTables.Single(t => t.TableName == "tpt_trees");
+        treeTable.ConcreteClrType.Should().Be<TptTreeBase>();
+        treeTable.MappedProperties!.Keys.Should().BeEquivalentTo(["Id", "TenantId"]);
+        treeTable.MappedProperties["TenantId"].ColumnName.Should().Be("org_tenant_id");
+
+        var plantTable = oak.PhysicalTables.Single(t => t.TableName == "tpt_plants");
+        plantTable.ConcreteClrType.Should().Be<TptPlantBase>();
+        plantTable.MappedProperties!.Keys.Should().BeEquivalentTo(["Id", "PlantedAt"]);
+        plantTable.MappedProperties["PlantedAt"].ColumnName.Should().Be("planted_at");
+
+        using var tpcContext = CreateContext<TpcAbstractBaseContext>();
+        var tpcRegistry = EfRetentionRegistry.Build(
+            tpcContext.Model,
+            MultiTenantOptions("TenantId")
+        );
+        var tpcMeta = tpcRegistry.Entities.Single(e => e.EntityType == typeof(TpcAbstractEvent));
+
+        var auditTable = tpcMeta.PhysicalTables.Single(t => t.TableName == "tpc_audit_events");
+        auditTable.ConcreteClrType.Should().Be<TpcAuditEvent>();
+        auditTable.MappedProperties!["OccurredAt"].ColumnName.Should().Be("occurred_at");
+        auditTable.MappedProperties["TenantId"].ColumnName.Should().Be("tenant_key");
+
+        var loginTable = tpcMeta.PhysicalTables.Single(t => t.TableName == "tpc_login_events");
+        loginTable.ConcreteClrType.Should().Be<TpcLoginEvent>();
+        loginTable.MappedProperties!["OccurredAt"].ColumnName.Should().Be("OccurredAt");
+        loginTable.MappedProperties["TenantId"].ColumnName.Should().Be("TenantId");
+
+        // Entity-level MappedProperties resolves against the first concrete table.
+        tpcMeta.MappedProperties["OccurredAt"].TableName.Should().Be("tpc_audit_events");
+        tpcMeta.MappedProperties["OccurredAt"].Column.ColumnName.Should().Be("occurred_at");
     }
 
     private static TContext CreateContext<TContext>()
@@ -844,6 +1035,102 @@ public sealed class EfRetentionRegistryMetadataTests
                 e.HasOne(x => x.Detail).WithOne().HasForeignKey<SplitOrderDetail>(x => x.Id);
             });
             modelBuilder.Entity<SplitOrderDetail>(e => e.ToTable("split_orders"));
+        }
+    }
+
+    // --- Mapped properties, ValueConverter, shadow property, and anonymisation metadata ---
+    private sealed class FakeEmailFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
+
+        public object? Create(AnonymiseValueContext context) => "anon@example.invalid";
+    }
+
+    private abstract class InheritedAnonymisedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [RetentionAnonymisedAt]
+        public virtual DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000021")]
+    [Retain("anon-customer", nameof(CreatedAt))]
+    private sealed class AnonymisedCustomer : InheritedAnonymisedBase
+    {
+        [Anonymise(AnonymiseMethod.EmptyString)]
+        public string PhoneNumber { get; set; } = string.Empty;
+
+        [AnonymiseWith(typeof(FakeEmailFactory))]
+        public string Email { get; set; } = string.Empty;
+
+        [Anonymise(AnonymiseMethod.Null)]
+        public string? Notes { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral, "[redacted]")]
+        public string DisplayName { get; set; } = string.Empty;
+
+        public bool IsDeleted { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000022")]
+    [Retain("anon-overridden", nameof(CreatedAt))]
+    private sealed class OverriddenAnonymisedChild : InheritedAnonymisedBase
+    {
+        public override DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class MappedAndAnonymisedContext(
+        DbContextOptions<MappedAndAnonymisedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            var boolToInt = new ValueConverter<bool, int>(v => v ? 1 : 0, v => v != 0);
+
+            modelBuilder.Entity<AnonymisedCustomer>(e =>
+            {
+                e.ToTable("anonymised_customers");
+                e.Property(x => x.Email).HasColumnName("email_address");
+                e.Property(x => x.IsDeleted)
+                    .HasColumnName("is_deleted_flag")
+                    .HasConversion(boolToInt);
+                e.Property<DateTimeOffset?>("ShadowMarker").HasColumnName("shadow_marker");
+            });
+
+            modelBuilder.Entity<OverriddenAnonymisedChild>(e =>
+                e.ToTable("overridden_anonymised_children")
+            );
+        }
+    }
+
+    // --- TPC abstract base where every concrete subtype is separately retained ---
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000023")]
+    [Retain("tpc-all-marked-base", nameof(CreatedAt))]
+    private abstract class TpcAllMarkedAbstractBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [Anonymise(AnonymiseMethod.Null)]
+        public string? Secret { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000024")]
+    [Retain("tpc-all-marked-child", nameof(CreatedAt))]
+    private sealed class TpcAllMarkedConcreteChild : TpcAllMarkedAbstractBase;
+
+    private sealed class TpcAbstractAllMarkedContext(
+        DbContextOptions<TpcAbstractAllMarkedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TpcAllMarkedAbstractBase>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<TpcAllMarkedConcreteChild>(e => e.ToTable("tpc_all_marked_child"));
         }
     }
 }

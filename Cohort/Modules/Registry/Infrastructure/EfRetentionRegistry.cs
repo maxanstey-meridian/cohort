@@ -292,7 +292,9 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                                 tableName,
                                 pkColumns,
                                 anchorColumn,
-                                tenantColumn
+                                tenantColumn,
+                                BuildTableMappedProperties(entityType, storeObject),
+                                entityType.ClrType
                             ),
                         ];
                         tphFilter = BuildTphFilter(entityType, storeObject);
@@ -363,12 +365,27 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                                     tableName,
                                     pkColumns,
                                     anchorColumn,
-                                    tenantColumn
+                                    tenantColumn,
+                                    BuildTableMappedProperties(entityType, storeObject),
+                                    entityType.ClrType
                                 ),
                             ]
                             : [];
                     break;
             }
+
+            var mappedProperties = BuildEntityMappedProperties(
+                entityType,
+                mappingKind,
+                tableName,
+                resolvedSchema,
+                defaultSchema,
+                physicalTables
+            );
+            var (anonymiseMembers, anonymisedAtPropertyName) = BuildAnonymisationMetadata(
+                entityType,
+                mappedProperties
+            );
 
             entities.Add(
                 new RetainedEntityMetadata(
@@ -386,7 +403,10 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     MappingKind: mappingKind,
                     PhysicalTables: physicalTables,
                     TphFilter: tphFilter,
-                    TptHierarchy: tptHierarchy
+                    TptHierarchy: tptHierarchy,
+                    MappedProperties: mappedProperties,
+                    AnonymiseMembers: anonymiseMembers,
+                    AnonymisedAtPropertyName: anonymisedAtPropertyName
                 )
             );
         }
@@ -592,12 +612,15 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         );
         if (tableName is not null && resolvedSchema is not null)
         {
+            var owningStoreObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
             var owningTarget = new PhysicalTableTarget(
                 resolvedSchema,
                 tableName,
                 pkColumns,
                 anchorTableIndex == -1 ? anchorColumn : null,
-                tenantTableIndex == -1 ? tenantColumn : null
+                tenantTableIndex == -1 ? tenantColumn : null,
+                BuildTableMappedProperties(entityType, owningStoreObject),
+                entityType.ClrType
             );
             distinctTables.TryAdd((owningTarget.Schema, owningTarget.TableName), owningTarget);
         }
@@ -705,14 +728,246 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             .FindPrimaryKey()!
             .Properties.Select(p => CreateColumnMetadata(p, storeObject))
             .ToList();
+        var mappedProperties = BuildTableMappedProperties(entityType, storeObject);
 
         return new PhysicalTableTarget(
             resolvedSchema,
             tableName,
             pkColumns,
             anchorColumn,
-            tenantColumn
+            tenantColumn,
+            mappedProperties,
+            entityType.ClrType
         );
+    }
+
+    private static Dictionary<string, ColumnMetadata> BuildTableMappedProperties(
+        IEntityType entityType,
+        StoreObjectIdentifier? storeObject
+    )
+    {
+        var mapped = new Dictionary<string, ColumnMetadata>(StringComparer.Ordinal);
+        foreach (var property in entityType.GetProperties())
+        {
+            if (storeObject is { } so && property.GetColumnName(so) is null)
+            {
+                continue;
+            }
+
+            mapped[property.Name] = CreateColumnMetadata(property, storeObject);
+        }
+
+        return mapped;
+    }
+
+    private static Dictionary<string, MappedPropertyMetadata> BuildEntityMappedProperties(
+        IEntityType entityType,
+        EntityMappingKind mappingKind,
+        string? tableName,
+        string? resolvedSchema,
+        string defaultSchema,
+        IReadOnlyList<PhysicalTableTarget> physicalTables
+    )
+    {
+        var mapped = new Dictionary<string, MappedPropertyMetadata>(StringComparer.Ordinal);
+        var firstConcreteTarget = physicalTables.Count > 0 ? physicalTables[0] : null;
+        var entityStoreObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+        var matchingTableTarget =
+            tableName is not null && resolvedSchema is not null
+                ? physicalTables.FirstOrDefault(t =>
+                    string.Equals(t.TableName, tableName, StringComparison.Ordinal)
+                    && string.Equals(t.Schema, resolvedSchema, StringComparison.Ordinal)
+                )
+                : null;
+
+        foreach (var property in entityType.GetProperties())
+        {
+            string? propSchema;
+            string? propTable;
+            ColumnMetadata column;
+
+            if (mappingKind == EntityMappingKind.Tpt)
+            {
+                var declaringEntity = property.DeclaringType as IEntityType ?? entityType;
+                var declaringTable = declaringEntity.GetTableName();
+                if (declaringTable is not null)
+                {
+                    propTable = declaringTable;
+                    propSchema = declaringEntity.GetSchema() ?? defaultSchema;
+                    var declaringStoreObject = StoreObjectIdentifier.Create(
+                        declaringEntity,
+                        StoreObjectType.Table
+                    );
+                    column = CreateColumnMetadata(property, declaringStoreObject);
+                }
+                else if (tableName is not null && resolvedSchema is not null)
+                {
+                    propTable = tableName;
+                    propSchema = resolvedSchema;
+                    column = CreateColumnMetadata(property, entityStoreObject);
+                }
+                else
+                {
+                    propTable = null;
+                    propSchema = null;
+                    column = CreateColumnMetadata(property, storeObject: null);
+                }
+            }
+            else if (tableName is not null && resolvedSchema is not null)
+            {
+                propTable = tableName;
+                propSchema = resolvedSchema;
+                if (
+                    matchingTableTarget?.MappedProperties is { } matchingMap
+                    && matchingMap.TryGetValue(property.Name, out var matchingColumn)
+                )
+                {
+                    column = matchingColumn;
+                }
+                else
+                {
+                    column = CreateColumnMetadata(property, entityStoreObject);
+                }
+            }
+            else if (firstConcreteTarget is not null)
+            {
+                propTable = firstConcreteTarget.TableName;
+                propSchema = firstConcreteTarget.Schema;
+                if (
+                    firstConcreteTarget.MappedProperties is { } firstMap
+                    && firstMap.TryGetValue(property.Name, out var firstColumn)
+                )
+                {
+                    column = firstColumn;
+                }
+                else
+                {
+                    column = CreateColumnMetadata(property, storeObject: null);
+                }
+            }
+            else
+            {
+                propTable = null;
+                propSchema = null;
+                column = CreateColumnMetadata(property, storeObject: null);
+            }
+
+            mapped[property.Name] = new MappedPropertyMetadata(
+                property.Name,
+                column,
+                propSchema,
+                propTable
+            );
+        }
+
+        return mapped;
+    }
+
+    private static (
+        IReadOnlyList<AnonymiseMemberMetadata> Members,
+        string? AnonymisedAtPropertyName
+    ) BuildAnonymisationMetadata(
+        IEntityType entityType,
+        Dictionary<string, MappedPropertyMetadata> mappedProperties
+    )
+    {
+        var members = new List<AnonymiseMemberMetadata>();
+        string? anonymisedAtPropertyName = null;
+        var clrType = entityType.ClrType;
+
+        foreach (
+            var property in entityType.GetProperties().OrderBy(p => p.Name, StringComparer.Ordinal)
+        )
+        {
+            var mapped = mappedProperties[property.Name];
+
+            var anonymiseAttr = FindPropertyAttribute<AnonymiseAttribute>(property, clrType);
+            if (anonymiseAttr is not null)
+            {
+                members.Add(
+                    new AnonymiseMemberMetadata(
+                        property.Name,
+                        mapped.Column,
+                        mapped.TableSchema,
+                        mapped.TableName,
+                        AnonymiseMemberKind.BuiltIn,
+                        anonymiseAttr.Method,
+                        anonymiseAttr.Literal,
+                        FactoryType: null
+                    )
+                );
+            }
+
+            var anonymiseWithAttr = FindPropertyAttribute<AnonymiseWithAttribute>(
+                property,
+                clrType
+            );
+            if (anonymiseWithAttr is not null)
+            {
+                members.Add(
+                    new AnonymiseMemberMetadata(
+                        property.Name,
+                        mapped.Column,
+                        mapped.TableSchema,
+                        mapped.TableName,
+                        AnonymiseMemberKind.Factory,
+                        Method: null,
+                        Literal: null,
+                        FactoryType: anonymiseWithAttr.FactoryType
+                    )
+                );
+            }
+
+            if (
+                anonymisedAtPropertyName is null
+                && FindPropertyAttribute<RetentionAnonymisedAtAttribute>(property, clrType)
+                    is not null
+            )
+            {
+                anonymisedAtPropertyName = property.Name;
+            }
+        }
+
+        return (members, anonymisedAtPropertyName);
+    }
+
+    private static TAttribute? FindPropertyAttribute<TAttribute>(
+        IProperty property,
+        Type entityClrType
+    )
+        where TAttribute : Attribute
+    {
+        var direct = property.PropertyInfo?.GetCustomAttribute<TAttribute>(inherit: false);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        for (
+            var current = entityClrType;
+            current is not null && current != typeof(object);
+            current = current.BaseType
+        )
+        {
+            var clrProperty = current
+                .GetProperties(
+                    BindingFlags.Public
+                        | BindingFlags.NonPublic
+                        | BindingFlags.Instance
+                        | BindingFlags.DeclaredOnly
+                )
+                .FirstOrDefault(p =>
+                    string.Equals(p.Name, property.Name, StringComparison.Ordinal)
+                    && p.GetIndexParameters().Length == 0
+                );
+            var attr = clrProperty?.GetCustomAttribute<TAttribute>(inherit: false);
+            if (attr is not null)
+            {
+                return attr;
+            }
+        }
+
+        return null;
     }
 
     private sealed class SchemaTableComparer : IEqualityComparer<(string Schema, string TableName)>

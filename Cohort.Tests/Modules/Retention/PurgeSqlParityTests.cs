@@ -486,23 +486,6 @@ public sealed class PurgeSqlParityTests(
         }
     }
 
-    [Theory]
-    [InlineData(RetentionStrategy.SoftDelete)]
-    [InlineData(RetentionStrategy.Anonymise)]
-    public async Task Deferred_strategies_throw_NotImplementedException_for_sweep_strategies_slice(
-        RetentionStrategy strategy
-    )
-    {
-        var rule = new RetentionRule(RetentionPeriod.FromDays(10), strategy);
-        await using var host = await CreateHostAsync<ParityDbContext>(
-            new StaticRuleProvider(("parity-ts", rule)),
-            options => options.SingleTenant()
-        );
-
-        var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted());
-        await act.Should().ThrowAsync<NotImplementedException>().WithMessage("*sweep-strategies*");
-    }
-
     [Fact]
     public async Task Fk_blocking_protects_plain_tpt_external_descendant_association_and_partitioned_leaf_parents()
     {

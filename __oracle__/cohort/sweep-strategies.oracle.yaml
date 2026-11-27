@@ -33,93 +33,93 @@ rows:
     question: null
   - id: api_enum_anonymise_factory_execution_mode_per_row
     where: Cohort/Abstractions/AnonymiseFactoryExecutionMode.cs
-    status: shortfall
+    status: active
     when: "A host's [AnonymiseWith] value factory declares AnonymiseFactoryExecutionMode.PerRow and Cohort anonymises due rows of the marked entity."
     expect: "AnonymiseFactoryExecutionMode.PerRow exists with ordinal value 1; Cohort invokes a PerRow factory once per retiring row without loading the original column value, so AnonymiseValueContext.OriginalValue is null."
     source: ruling
-    shortfall: "No value factory is ever invoked today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so the per-row invocation contract is unmet."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_anonymise_factory_execution_mode_per_row_with_original_value
     where: Cohort/Abstractions/AnonymiseFactoryExecutionMode.cs
-    status: shortfall
+    status: active
     when: "A host's [AnonymiseWith] value factory declares AnonymiseFactoryExecutionMode.PerRowWithOriginalValue and Cohort anonymises due rows of the marked entity."
     expect: "AnonymiseFactoryExecutionMode.PerRowWithOriginalValue exists with ordinal value 2; Cohort loads the original column value and invokes the factory once per retiring row with that value in AnonymiseValueContext.OriginalValue."
     source: ruling
-    shortfall: "No value factory is ever invoked today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so the per-row-with-original-value invocation contract is unmet."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_anonymise_factory_execution_mode_static
     where: Cohort/Abstractions/AnonymiseFactoryExecutionMode.cs
-    status: shortfall
+    status: active
     when: "A host's [AnonymiseWith] value factory declares AnonymiseFactoryExecutionMode.Static and Cohort anonymises a batch of due rows for the marked entity."
     expect: "AnonymiseFactoryExecutionMode.Static exists with ordinal value 0; Cohort invokes a Static factory once per batch and applies the returned value to every row in the batch."
     source: ruling
-    shortfall: "No value factory is ever invoked today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so the once-per-batch invocation contract is unmet."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_anonymise_method_empty_string
     where: Cohort/Abstractions/AnonymiseMethod.cs
-    status: shortfall
+    status: active
     when: "A retained entity property is marked [Anonymise(AnonymiseMethod.EmptyString)] and Cohort anonymises due rows of the entity."
     expect: "AnonymiseMethod.EmptyString exists with ordinal value 1; Cohort replaces an EmptyString-marked property's column value with the empty string during anonymisation."
     source: ruling
-    shortfall: "No anonymisation runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no marked property value is ever replaced."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_anonymise_method_fixed_literal
     where: Cohort/Abstractions/AnonymiseMethod.cs
-    status: shortfall
+    status: active
     when: "A retained entity property is marked [Anonymise(AnonymiseMethod.FixedLiteral, literal)] and Cohort anonymises due rows of the entity."
     expect: "AnonymiseMethod.FixedLiteral exists with ordinal value 2; Cohort replaces a FixedLiteral-marked property's column value with the literal supplied to AnonymiseAttribute during anonymisation."
     source: ruling
-    shortfall: "No anonymisation runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no marked property value is ever replaced."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_anonymise_method_null
     where: Cohort/Abstractions/AnonymiseMethod.cs
-    status: shortfall
+    status: active
     when: "A retained entity property is marked [Anonymise(AnonymiseMethod.Null)] and Cohort anonymises due rows of the entity."
     expect: "AnonymiseMethod.Null exists with ordinal value 0; Cohort replaces a Null-marked property's column value with null during anonymisation."
     source: ruling
-    shortfall: "No anonymisation runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no marked property value is ever replaced."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_retention_strategy_anonymise
     where: Cohort/Abstractions/RetentionStrategy.cs
-    status: shortfall
+    status: active
     when: "A host resolves a RetentionRule with RetentionStrategy.Anonymise for an entity whose retention period has elapsed."
     expect: "RetentionStrategy.Anonymise exists with ordinal value 2; a rule resolving with Anonymise retires due rows by overwriting their annotated personal data columns."
     source: ruling
-    shortfall: "No rule is ever executed today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no due row is ever anonymised."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_retention_strategy_purge
     where: Cohort/Abstractions/RetentionStrategy.cs
-    status: shortfall
+    status: active
     when: "A host resolves a RetentionRule with RetentionStrategy.Purge for an entity whose retention period has elapsed."
     expect: "RetentionStrategy.Purge exists with ordinal value 0; a rule resolving with Purge retires due rows by permanently deleting them from the table."
     source: ruling
-    shortfall: "No rule is ever executed today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no due row is ever purged."
+    shortfall: null
     reason: null
     question: null
   - id: api_enum_retention_strategy_soft_delete
     where: Cohort/Abstractions/RetentionStrategy.cs
-    status: shortfall
+    status: active
     when: "A host resolves a RetentionRule with RetentionStrategy.SoftDelete for an entity whose retention period has elapsed."
     expect: "RetentionStrategy.SoftDelete exists with ordinal value 1; a rule resolving with SoftDelete retires due rows by marking them soft-deleted using the configured ISoftDeleteWriter."
     source: ruling
-    shortfall: "No rule is ever executed today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no due row is ever soft-deleted."
+    shortfall: null
     reason: null
     question: null
   - id: api_ext_service_collection_extensions_add_retirement_step
     where: Cohort/Hosting/ServiceCollectionExtensions.cs
-    status: shortfall
+    status: active
     when: "A host registers a retirement step for a retained entity type via AddRetirementStep<TEntity, TStep> on the service collection."
     expect: "AddRetirementStep<TEntity, TStep>(this IServiceCollection services) where TStep : class, IRetentionStep<TEntity> registers TStep so Cohort executes it for each retiring row of TEntity inside the same database transaction as the retiring batch."
     source: ruling
     sourceRef: docs/rulings.json#ruling-retirement-steps
-    shortfall: "AddRetirementStep<TEntity, TStep> throws NotImplementedException ('Not implemented: slice sweep-strategies') instead of registering the step, so no retirement step can be registered or executed."
+    shortfall: null
     reason: null
     question: null
   - id: api_ext_soft_delete_writers_custom
@@ -151,60 +151,60 @@ rows:
     question: null
   - id: api_port_anonymise_update_hook_get_assignments
     where: Cohort/Abstractions/IAnonymiseUpdateHook.cs
-    status: shortfall
+    status: active
     when: "Cohort executes an Anonymise rule for an entity whose options configure an IAnonymiseUpdateHook."
     expect: "Cohort applies the hook's GetAssignments(context) column assignments in the same SQL UPDATE as the anonymisation (redaction plus anonymised-at stamp)."
     source: ruling
     sourceRef: docs/rulings.json#ruling-anonymise-stamp
-    shortfall: "No anonymisation update ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so the hook is never consulted."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_anonymise_value_factory_create
     where: Cohort/Abstractions/IAnonymiseValueFactory.cs
-    status: shortfall
+    status: active
     when: "Cohort anonymises a property marked [AnonymiseWith(typeof(TFactory))] and needs a replacement value."
     expect: "Cohort invokes Create(AnonymiseValueContext) on the marked factory type and writes the returned value to the marked property's column in the anonymisation UPDATE; the context names the entity type, member, original value (per execution mode), operation timestamp, and tenant."
     source: ruling
-    shortfall: "No value factory is ever invoked today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so Create is never called and no replacement value is written."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_anonymise_value_factory_execution_mode
     where: Cohort/Abstractions/IAnonymiseValueFactory.cs
-    status: shortfall
+    status: active
     when: "A host's [AnonymiseWith] value factory declares its AnonymiseFactoryExecutionMode."
     expect: "A factory's ExecutionMode property tells Cohort how often to invoke Create, honouring the declared AnonymiseFactoryExecutionMode (Static, PerRow, or PerRowWithOriginalValue)."
     source: ruling
-    shortfall: "Nothing reads ExecutionMode today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no factory is ever invoked in any mode."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_retention_step_execute_async
     where: Cohort/Abstractions/IRetentionStep.cs
-    status: shortfall
+    status: active
     when: "A host registered a retirement step via AddRetirementStep<TEntity, TStep> and Cohort retires rows of TEntity."
     expect: "Cohort executes ExecuteAsync(row, RetirementStepContext, cancellationToken) for each retiring row inside the same database transaction as the retiring batch."
     source: ruling
     sourceRef: docs/rulings.json#ruling-retirement-steps
-    shortfall: "AddRetirementStep throws NotImplementedException ('Not implemented: slice sweep-strategies') and the sweep is a stub, so no step is ever registered or executed."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_soft_delete_writer_get_assignments
     where: Cohort/Abstractions/ISoftDeleteWriter.cs
-    status: shortfall
+    status: active
     when: "Cohort executes a SoftDelete rule and asks the configured writer for the columns to write."
     expect: "Cohort applies the assignments returned by ISoftDeleteWriter.GetAssignments(context) to due rows in the soft-delete UPDATE; the context carries the entity type, category, tenant id, and operation timestamp (ColumnAssignmentContext)."
     source: written
     sourceRef: docs/capabilities.json#strategies.soft-delete
-    shortfall: "No soft-delete update ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so GetAssignments is never consulted by Cohort."
+    shortfall: null
     reason: null
     question: null
   - id: api_port_soft_delete_writer_marker_property_name
     where: Cohort/Abstractions/ISoftDeleteWriter.cs
-    status: shortfall
+    status: active
     when: "Cohort evaluates which rows a SoftDelete rule still needs to retire."
     expect: "ISoftDeleteWriter.MarkerPropertyName names the CLR property Cohort treats as the soft-delete marker; rows whose marker property is already set (a true flag, or a non-null deleted-at timestamp) are already soft-deleted and are skipped without re-stamping."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-in-scope
-    shortfall: "No sweep evaluates the marker today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so already-soft-deleted rows are never detected or skipped."
+    shortfall: null
     reason: null
     question: null
   - id: api_type_column_assignment_increment
@@ -229,111 +229,111 @@ rows:
     question: null
   - id: cap_soft_delete_custom_writer
     where: docs/capabilities.json#softDeleteShapes.custom-writer
-    status: shortfall
+    status: active
     when: "A host supplies a custom ISoftDeleteWriter (or SoftDeleteWriters.Custom with a marker property and an assignment delegate) and a SoftDelete rule retires due rows."
     expect: "Cohort applies the writer's host-defined column assignments — such as a DeletedBy value, an UpdatedAt stamp, or a Version increment — in the soft-delete UPDATE."
     source: written
     sourceRef: docs/capabilities.json#softDeleteShapes.custom-writer
-    shortfall: "No soft-delete update ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so a custom writer's assignments are never applied."
+    shortfall: null
     reason: null
     question: null
   - id: cap_soft_delete_flag_and_timestamp
     where: docs/capabilities.json#softDeleteShapes.flag-and-timestamp
-    status: shortfall
+    status: active
     when: "A host configures soft delete via SoftDeleteWriters.FlagAndTimestamp or CohortOptionsBuilder.SoftDeleteFlagAndTimestamp and a SoftDelete rule retires due rows."
     expect: "Cohort sets the boolean flag column true and stamps the deleted-at timestamp column in the soft-delete UPDATE, applying any extra assignments."
     source: written
     sourceRef: docs/capabilities.json#softDeleteShapes.flag-and-timestamp
-    shortfall: "No soft-delete update ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no flag-and-timestamp soft delete is ever applied."
+    shortfall: null
     reason: null
     question: null
   - id: cap_soft_delete_timestamp_only
     where: docs/capabilities.json#softDeleteShapes.timestamp-only
-    status: shortfall
+    status: active
     when: "A host configures soft delete via SoftDeleteWriters.TimestampOnly or CohortOptionsBuilder.SoftDeleteTimestampOnly and a SoftDelete rule retires due rows."
     expect: "Cohort stamps only the nullable deleted-at timestamp column (no boolean flag) and treats a non-null value in that column as already soft-deleted."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-timestamp-only
-    shortfall: "The writer half is delivered (SoftDeleteWriters.TimestampOnly stamps only the deleted-at column), but no sweep evaluates soft-deleted state today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge')."
+    shortfall: null
     reason: null
     question: null
   - id: cap_soft_delete_unconfigured_refused
     where: docs/capabilities.json#softDeleteShapes.unconfigured-refused
-    status: shortfall
+    status: active
     when: "A SoftDelete rule resolves for an entity with no ISoftDeleteWriter configured, or the configured writer's target columns are absent on the entity."
     expect: "Cohort records an entry for that entity in EntityFailures, touches zero rows for it, and continues the sweep for the remaining entities, matching the missing-rule failure pattern; an Anonymise rule that resolves for a table with no anonymised marker configured fails the same way."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-config
-    shortfall: "No SoftDelete rule ever resolves today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no unconfigured-writer or missing-marker loud failure exists."
+    shortfall: null
     reason: null
     question: null
   - id: cap_strategy_anonymise
     where: docs/capabilities.json#strategies.anonymise
-    status: shortfall
+    status: active
     when: "An Anonymise rule retires due rows of a retained entity with marked anonymise members."
     expect: "Cohort redacts the marked anonymise members, stamps the configured anonymised-at marker, and applies any configured IAnonymiseUpdateHook assignments, all in a single UPDATE."
     source: written
     sourceRef: docs/capabilities.json#strategies.anonymise
-    shortfall: "No anonymisation ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no due row is redacted or stamped."
+    shortfall: null
     reason: null
     question: null
   - id: cap_strategy_soft_delete
     where: docs/capabilities.json#strategies.soft-delete
-    status: shortfall
+    status: active
     when: "A SoftDelete rule retires due rows of a retained entity with a configured ISoftDeleteWriter."
     expect: "Cohort applies the configured ISoftDeleteWriter's column assignments to due rows that are not already soft-deleted."
     source: written
     sourceRef: docs/capabilities.json#strategies.soft-delete
-    shortfall: "No soft-delete ever runs today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so no due row is ever soft-deleted."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_anonymise_stamp
     where: docs/rulings.json#ruling-anonymise-stamp
-    status: shortfall
+    status: active
     when: "Cohort executes an Anonymise rule against a retained entity's table."
     expect: "The Anonymise rule stamps the configured anonymised-at property (or the [RetentionAnonymisedAt]-marked property) and applies any configured IAnonymiseUpdateHook column assignments in the same SQL UPDATE, and Cohort fails loudly if the Anonymise rule hits a table with no anonymised marker configured."
     source: ruling
     sourceRef: docs/rulings.json#ruling-anonymise-stamp
-    shortfall: "No Anonymise rule ever executes today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), and no marker-missing loud failure exists."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_retirement_steps
     where: docs/rulings.json#ruling-retirement-steps
-    status: shortfall
+    status: active
     when: "A host registers retirement steps via AddRetirementStep<TEntity, TStep> and a sweep retires rows of TEntity."
     expect: "Steps registered via AddRetirementStep<TEntity, TStep> execute inside the same database transaction as the retiring batch for each retired row, allowing hosts to retire related rows or write to their own outbox without Cohort owning messaging infrastructure."
     source: ruling
     sourceRef: docs/rulings.json#ruling-retirement-steps
-    shortfall: "AddRetirementStep throws NotImplementedException ('Not implemented: slice sweep-strategies') and the sweep is a stub, so no retirement step ever runs in-transaction."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_soft_delete_config
     where: docs/rulings.json#ruling-soft-delete-config
-    status: shortfall
+    status: active
     when: "A host configures soft delete at the composition root and Cohort resolves a SoftDelete rule."
     expect: "Hosts configure soft-delete writes through CohortOptionsBuilder.SoftDelete, SoftDeleteFlagAndTimestamp, or SoftDeleteTimestampOnly using ISoftDeleteWriter and ColumnAssignment; Cohort makes no built-in column-name assumptions and fails loudly if a SoftDelete rule resolves with no writer configured or target columns missing on the entity."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-config
-    shortfall: "The configuration half is delivered (all three CohortOptionsBuilder methods store a writer), but no SoftDelete rule ever resolves today because the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge'), so the loud-failure guarantee is undelivered."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_soft_delete_in_scope
     where: docs/rulings.json#ruling-soft-delete-in-scope
-    status: shortfall
+    status: active
     when: "A retained entity's rule resolves with RetentionStrategy.SoftDelete, or a row is already soft-deleted when a sweep runs."
     expect: "Cohort supports SoftDelete as a retention strategy, skips rows that are already soft-deleted without re-stamping them, and continues to treat already-soft-deleted rows as eligible for Purge or Anonymise when their retention period expires."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-in-scope
-    shortfall: "No sweep runs today: StubRetentionSweep.ExecuteAsync throws NotImplementedException ('Not implemented: slice sweep-purge'), so none of the three behaviours — SoftDelete execution, already-soft-deleted skipping, or continued Purge/Anonymise eligibility — is delivered."
+    shortfall: null
     reason: null
     question: null
   - id: ruling_soft_delete_timestamp_only
     where: docs/rulings.json#ruling-soft-delete-timestamp-only
-    status: shortfall
+    status: active
     when: "A host configures timestamp-only soft delete via SoftDeleteWriters.TimestampOnly or CohortOptionsBuilder.SoftDeleteTimestampOnly."
     expect: "SoftDeleteWriters.TimestampOnly and CohortOptionsBuilder.SoftDeleteTimestampOnly stamp only the nullable deleted-at timestamp column and Cohort treats a non-null value in that column as already soft-deleted."
     source: ruling
     sourceRef: docs/rulings.json#ruling-soft-delete-timestamp-only
-    shortfall: "The writer half is delivered (TimestampOnly stamps only the deleted-at column and its MarkerPropertyName is the deleted-at property), but no sweep treats non-null rows as already soft-deleted today: the sweep is a stub (StubRetentionSweep.ExecuteAsync throws NotImplementedException 'Not implemented: slice sweep-purge')."
+    shortfall: null
     reason: null
     question: null

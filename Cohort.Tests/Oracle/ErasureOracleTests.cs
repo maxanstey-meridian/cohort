@@ -696,7 +696,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Erasure_Subject_Kind()
     {
         new ErasureSubjectAttribute("email").Kind.Should().Be("email");

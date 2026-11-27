@@ -163,12 +163,12 @@ rows:
     question: null
   - id: cap_runtime_pgbouncer_transaction_mode
     where: docs/capabilities.json#runtimeModes.pgbouncer-transaction-mode
-    status: shortfall
+    status: active
     when: 'The Cohort sweep or erasure runs against PostgreSQL reached through PgBouncer in transaction pooling mode.'
     expect: 'Cohort completes its sweep and erasure batches through PgBouncer transaction pooling mode using no session-pinned state, so batches behave the same as connections rotate between transactions.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.pgbouncer-transaction-mode
-    shortfall: 'Sweep batches now complete through PgBouncer transaction pooling, but StubRetentionErasure still throws NotImplementedException until the erasure slice lands.'
+    shortfall: null
     reason: null
     question: null
   - id: cap_runtime_rls_system_role

@@ -303,7 +303,8 @@ public sealed class HostDeleteCascadePlannerTests
             ),
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var tptSeparateSub = new RetainedEntityMetadata(
@@ -331,7 +332,8 @@ public sealed class HostDeleteCascadePlannerTests
             ),
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var derivedChild = PlainEntity(_idC, "derived-child", "public", "owned_derived_children");
@@ -1222,7 +1224,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         // Register derived subtypes in reverse EntityId order to verify deterministic sorting.
@@ -1248,7 +1251,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var tphDerivedTenantless = new RetainedEntityMetadata(
@@ -1273,7 +1277,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var derivedChild = PlainEntity(_idD, "derived-child-cat", "public", "derived_children");
@@ -1452,7 +1457,8 @@ public sealed class HostDeleteCascadePlannerTests
             ),
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var tptDerived = new RetainedEntityMetadata(
@@ -1480,7 +1486,8 @@ public sealed class HostDeleteCascadePlannerTests
             ),
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var unrelatedTpt = new RetainedEntityMetadata(
@@ -1508,7 +1515,8 @@ public sealed class HostDeleteCascadePlannerTests
             ),
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var derivedChild = MultiTenantEntity(
@@ -1636,7 +1644,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
         var tphDerived = new RetainedEntityMetadata(
             typeof(HierarchyDerivedOne),
@@ -1660,7 +1669,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         var edges = new[]
@@ -2036,7 +2046,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
     private static RetainedEntityMetadata MultiTenantEntity(
@@ -2063,7 +2074,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
     private static RetainedEntityMetadata TphEntity(
@@ -2095,7 +2107,8 @@ public sealed class HostDeleteCascadePlannerTests
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
     private static ForeignKeyEdge Edge(

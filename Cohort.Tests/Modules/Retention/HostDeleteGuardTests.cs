@@ -2633,7 +2633,8 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             TptHierarchy: null,
             MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
             AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
         );
 
         Action resolveOwning = () =>

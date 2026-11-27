@@ -15,9 +15,8 @@ using Xunit;
 namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/erasure.oracle.yaml (Decision D1). Test method names
-// normalise (lowercase, alphanumeric only) to their row id (Decision D4). Active rows assert
-// delivered behaviour; shortfall rows carry [Trait("OracleStatus", "shortfall")] (Decision D3),
-// assert the locked expect, and fail plainly against today's Phase 0 stubs.
+// normalise (lowercase, alphanumeric only) to their row id (Decision D4). All rows are active and
+// assert delivered behaviour.
 [Collection(PostgresCollection.Name)]
 public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
 {
@@ -75,7 +74,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Enum_Erasure_Transaction_Caller()
     {
         // Commit run: Cohort executes inside the caller's active PostgreSQL transaction without
@@ -382,10 +380,9 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         matched.Transaction.Should().Be(ErasureTransaction.Caller);
     }
 
-    // --- Shortfall rows: locked expects that today's Phase 0 stubs do not deliver yet. ---
+    // --- Active rows: erasure port execution and strict erasure ruling. ---
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Api_Port_Retention_Erasure_Execute_Async()
     {
         await using var scenario = await OracleScenario.CreateAsync<ErasurePortContext>(
@@ -501,7 +498,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Erasure_Strict()
     {
         await using var scenario = await OracleScenario.CreateAsync<ErasureStrictContext>(

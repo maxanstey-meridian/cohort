@@ -113,3 +113,26 @@ invariants:
     related:
       - REG-004
       - HOLD-001
+  - id: RET-006
+    title: Erasure pipeline enforces strict count-only erasure, positive LegalMin protection, and caller transaction requirements
+    rule: RetentionErasurePipeline enforces ruling-erasure-strict through Retention's existing PostgresBatchSweepEngine, PostgresPurgeBatchStore, and PostgresAnonymiseBatchStore with RecordRowKeys = false (writing zero rows to retention_run_rows), always anonymising entities with anonymise members via AnonymiseWorkItemBuilder.TryBuild and purging all other entities (never soft-deleting), ignoring RetentionRule.Period while protecting rows under a positive RetentionRule.LegalMin (counted in RetainedCount) as well as active holds and blocking foreign keys in child-first order, running registered IRetentionStep<TEntity> steps in-transaction, recording EntityFailures and touching zero rows when ResolveAsync returns null, and verifying an active caller transaction via PostgresCallerTransactionCheck.HasActiveCallerTransactionAsync before BeginRunAsync when ErasureTransaction.Caller is requested.
+    why: Reusing Retention's batch engine with RecordRowKeys = false keeps GDPR erasure count-only so erased subject keys never persist in retention_run_rows, strict Anonymise-or-Purge prevents SoftDelete rules from leaving subject data behind, positive LegalMin and hold/FK checks preserve statutory and referential protection, failing safe on missing rules prevents erasing rows under unresolved LegalMin periods, and verifying caller transactions up front keeps ErasureTransaction.Caller atomic under caller commit or rollback.
+    owner:
+      - RetentionErasurePipeline.ExecuteAsync
+      - PostgresBatchSweepEngine.ExecuteEntityAsync
+      - PostgresPurgeBatchStore.ExecuteEntityAsync
+      - PostgresAnonymiseBatchStore.ExecuteEntityAsync
+      - PostgresCallerTransactionCheck.HasActiveCallerTransactionAsync
+      - AnonymiseWorkItemBuilder.TryBuild
+    proof:
+      - RetentionErasurePipelineTests
+      - ErasureOracleTests.Api_Enum_Erasure_Transaction_Caller
+      - ErasureOracleTests.Api_Port_Retention_Erasure_Execute_Async
+      - ErasureOracleTests.Ruling_Erasure_Strict
+      - HoldsOracleTests.Ruling_Holds_In_Scope
+      - RuntimeOracleTests.Cap_Runtime_Pgbouncer_Transaction_Mode
+    related:
+      - ERA-001
+      - REG-001
+      - REG-004
+      - HOLD-001

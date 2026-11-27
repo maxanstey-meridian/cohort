@@ -43,6 +43,14 @@ internal sealed record AnonymiseMemberMetadata(
     Type? FactoryType
 );
 
+internal sealed record ErasureSubjectColumnMetadata(
+    string Kind,
+    string PropertyName,
+    ColumnMetadata Column,
+    string? TableSchema,
+    string? TableName
+);
+
 internal sealed record PhysicalTableTarget(
     string Schema,
     string TableName,
@@ -95,5 +103,6 @@ internal sealed record RetainedEntityMetadata(
     TptHierarchyMetadata? TptHierarchy,
     IReadOnlyDictionary<string, MappedPropertyMetadata> MappedProperties,
     IReadOnlyList<AnonymiseMemberMetadata> AnonymiseMembers,
-    string? AnonymisedAtPropertyName
+    string? AnonymisedAtPropertyName,
+    IReadOnlyList<ErasureSubjectColumnMetadata> ErasureSubjectColumns
 );

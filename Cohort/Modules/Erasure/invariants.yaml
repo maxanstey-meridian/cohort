@@ -1,0 +1,13 @@
+invariants:
+  - id: ERA-001
+    title: RetentionErasureService validates public erasure requests and computes completeness over IRetentionErasurePipeline
+    rule: RetentionErasureService validates RetentionErasureRequest (non-null request, non-whitespace ErasureScope.Kind, defined ErasureTransaction enum value, and non-empty Tenant.Id on TenantedRequest) before delegating strictly through Retention's published IRetentionErasurePipeline contract, and computes ErasureResult.Complete as true only when EntityFailures is empty and every EntitySweepCount has zero HeldCount, BlockedCount, SkippedCount, DeferredCount, and RetainedCount.
+    why: Validating public request inputs at the Erasure module boundary prevents invalid requests from opening ledger runs or touching database rows, delegating through IRetentionErasurePipeline preserves the Erasure -> Retention module DAG without duplicating sweep SQL, and computing Complete from all failure and protection counters ensures callers never mistake a partially held, blocked, skipped, deferred, or LegalMin-retained erasure for complete.
+    owner:
+      - RetentionErasureService.ExecuteAsync
+    proof:
+      - RetentionErasureTests
+      - ErasureOracleTests.Api_Port_Retention_Erasure_Execute_Async
+      - ErasureOracleTests.Ruling_Erasure_Strict
+    related:
+      - RET-006

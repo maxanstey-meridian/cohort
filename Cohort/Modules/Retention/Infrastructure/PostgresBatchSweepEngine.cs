@@ -5,6 +5,7 @@ using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -164,7 +165,9 @@ internal static class PostgresBatchSweepEngine
             Task<BatchMutationResult>
         > executeStatement2Async,
         CancellationToken cancellationToken,
-        int? batchSizeOverride = null
+        int? batchSizeOverride = null,
+        ErasureFilter? erasureFilter = null,
+        TimeZoneInfo? timeZone = null
     )
     {
         var anchorColumn = target.AnchorColumn ?? entity.AnchorColumn;
@@ -188,7 +191,10 @@ internal static class PostgresBatchSweepEngine
                     effectiveCutoffUtc,
                     effectiveCutoffDate,
                     scopedTenantId,
-                    eligibility
+                    eligibility,
+                    erasureFilter,
+                    entity,
+                    timeZone
                 ),
             executeStatement1Async: (unitOfWork, lastPkValues, ct) =>
                 ExecuteSingleTableStatement1Async(
@@ -204,10 +210,14 @@ internal static class PostgresBatchSweepEngine
                     batchSize,
                     eligibility,
                     lastPkValues,
-                    ct
+                    ct,
+                    erasureFilter,
+                    entity,
+                    timeZone
                 ),
             executeStatement2Async,
-            cancellationToken
+            cancellationToken,
+            skipNonDue: erasureFilter is { HasLegalMinCutoff: false }
         );
     }
 
@@ -230,7 +240,9 @@ internal static class PostgresBatchSweepEngine
             Task<BatchMutationResult>
         > executeStatement2Async,
         CancellationToken cancellationToken,
-        int? batchSizeOverride = null
+        int? batchSizeOverride = null,
+        ErasureFilter? erasureFilter = null,
+        TimeZoneInfo? timeZone = null
     )
     {
         var batchSize = batchSizeOverride ?? options.BatchSize;
@@ -247,7 +259,10 @@ internal static class PostgresBatchSweepEngine
                         effectiveCutoffUtc,
                         effectiveCutoffDate,
                         scopedTenantId,
-                        eligibility
+                        eligibility,
+                        erasureFilter,
+                        entity,
+                        timeZone
                     ),
                 executeStatement1Async: (unitOfWork, lastPkValues, ct) =>
                     ExecuteTptStatement1Async(
@@ -261,10 +276,14 @@ internal static class PostgresBatchSweepEngine
                         batchSize,
                         eligibility,
                         lastPkValues,
-                        ct
+                        ct,
+                        erasureFilter,
+                        entity,
+                        timeZone
                     ),
                 executeStatement2Async,
-                cancellationToken
+                cancellationToken,
+                skipNonDue: erasureFilter is { HasLegalMinCutoff: false }
             )
             .ConfigureAwait(false);
 
@@ -284,7 +303,10 @@ internal static class PostgresBatchSweepEngine
         int batchSize,
         EligibilityPredicate? eligibility,
         object[]? lastPkValues,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ErasureFilter? erasureFilter = null,
+        RetainedEntityMetadata? entity = null,
+        TimeZoneInfo? timeZone = null
     )
     {
         var qualifiedTable = QualifyTable(target.Schema, target.TableName);
@@ -317,6 +339,41 @@ internal static class PostgresBatchSweepEngine
         var lastRowColsList = string.Join(", ", lastRowSelectCols);
         var keyTextExprOnT = CohortHoldGuardSql.BuildKeyTextExpression(cohortSchema, quotedPkOnT);
 
+        string winPrimaryPredicate;
+        string lockedPrimaryPredicate;
+        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        var includeCutoffParameter = true;
+
+        if (erasureFilter is null)
+        {
+            winPrimaryPredicate = $"{quotedAnchor} IS NOT NULL\n  AND {quotedAnchor} <= @cutoff";
+            lockedPrimaryPredicate =
+                $"t.{quotedAnchor} IS NOT NULL\n  AND t.{quotedAnchor} <= @cutoff";
+        }
+        else
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+            var (winSubject, lockedSubject, resolvedCols) = BuildSingleTableSubjectPredicate(
+                entity,
+                target,
+                erasureFilter
+            );
+            subjectColumns = resolvedCols;
+            if (erasureFilter.HasLegalMinCutoff)
+            {
+                winPrimaryPredicate =
+                    $"({quotedAnchor} IS NULL OR {quotedAnchor} <= @cutoff)\n  AND {winSubject}";
+                lockedPrimaryPredicate =
+                    $"(t.{quotedAnchor} IS NULL OR t.{quotedAnchor} <= @cutoff)\n  AND {lockedSubject}";
+            }
+            else
+            {
+                winPrimaryPredicate = winSubject;
+                lockedPrimaryPredicate = lockedSubject;
+                includeCutoffParameter = false;
+            }
+        }
+
         var eligibilityOnWin = eligibility is not null ? $"AND {eligibility.WinSql}" : string.Empty;
         var eligibilityOnT = eligibility is not null
             ? $"AND {eligibility.LockedSql}"
@@ -344,8 +401,7 @@ internal static class PostgresBatchSweepEngine
             WITH win AS (
                 SELECT {pkColsList}
                 FROM {qualifiedTable}
-                WHERE {quotedAnchor} IS NOT NULL
-                  AND {quotedAnchor} <= @cutoff
+                WHERE {winPrimaryPredicate}
                   {eligibilityOnWin}
                   {tenantPredicate}
                   {tphPredicate}
@@ -359,8 +415,7 @@ internal static class PostgresBatchSweepEngine
                        {keyTextExprOnT} AS __cohort_record_key
                 FROM win w
                 JOIN {qualifiedTable} t ON {pkJoinPredicate}
-                WHERE t.{quotedAnchor} IS NOT NULL
-                  AND t.{quotedAnchor} <= @cutoff
+                WHERE {lockedPrimaryPredicate}
                   {eligibilityOnT}
                   {tenantPredicateOnT}
                   {tphPredicateOnT}
@@ -394,13 +449,27 @@ internal static class PostgresBatchSweepEngine
             unitOfWork.Connection,
             unitOfWork.Transaction
         );
-        lockCmd.Parameters.Add(
-            PostgresParameterBinder.CreateCutoffParameter(
-                anchorColumn,
-                effectiveCutoffUtc,
-                effectiveCutoffDate
-            )
-        );
+        if (includeCutoffParameter)
+        {
+            lockCmd.Parameters.Add(
+                PostgresParameterBinder.CreateCutoffParameter(
+                    anchorColumn,
+                    effectiveCutoffUtc,
+                    effectiveCutoffDate
+                )
+            );
+        }
+
+        if (erasureFilter is not null && subjectColumns is not null)
+        {
+            AddErasureSubjectParameters(
+                lockCmd,
+                subjectColumns,
+                erasureFilter.SubjectValue,
+                timeZone
+            );
+        }
+
         lockCmd.Parameters.Add(
             new NpgsqlParameter("batchSize", NpgsqlDbType.Integer) { Value = batchSize }
         );
@@ -451,7 +520,10 @@ internal static class PostgresBatchSweepEngine
         int batchSize,
         EligibilityPredicate? eligibility,
         object[]? lastPkValues,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        ErasureFilter? erasureFilter = null,
+        RetainedEntityMetadata? entity = null,
+        TimeZoneInfo? timeZone = null
     )
     {
         var pkCount = pkColumns.Count;
@@ -459,6 +531,40 @@ internal static class PostgresBatchSweepEngine
             cohortSchema,
             plan.QuotedPkOnT
         );
+
+        string primaryPredicate;
+        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        var includeCutoffParameter = true;
+
+        if (erasureFilter is null)
+        {
+            primaryPredicate = $"{plan.AnchorExpr} IS NOT NULL\n  AND {plan.AnchorExpr} <= @cutoff";
+        }
+        else
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+            var hierarchy = entity.TptHierarchy
+                ?? throw new InvalidOperationException(
+                    $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
+                );
+            var (subjectPredicate, resolvedCols) = BuildTptSubjectPredicate(
+                entity,
+                hierarchy,
+                erasureFilter
+            );
+            subjectColumns = resolvedCols;
+            if (erasureFilter.HasLegalMinCutoff)
+            {
+                primaryPredicate =
+                    $"({plan.AnchorExpr} IS NULL OR {plan.AnchorExpr} <= @cutoff)\n  AND {subjectPredicate}";
+            }
+            else
+            {
+                primaryPredicate = subjectPredicate;
+                includeCutoffParameter = false;
+            }
+        }
+
         var eligibilityOnWin = eligibility is not null ? $"AND {eligibility.WinSql}" : string.Empty;
         var eligibilityOnLocked = eligibility is not null
             ? $"AND {eligibility.LockedSql}"
@@ -478,8 +584,7 @@ internal static class PostgresBatchSweepEngine
                 SELECT {plan.OwningPkOnTList}
                 FROM {plan.QualifiedOwningTable} t
                 {plan.AncestorJoinClause}
-                WHERE {plan.AnchorExpr} IS NOT NULL
-                  AND {plan.AnchorExpr} <= @cutoff
+                WHERE {primaryPredicate}
                   {eligibilityOnWin}
                   {tenantPredicate}
                   {excludedPredicateClause}
@@ -494,8 +599,7 @@ internal static class PostgresBatchSweepEngine
                 FROM win w
                 JOIN {plan.QualifiedOwningTable} t ON {plan.PkJoinWithWin}
                 {plan.AncestorJoinClause}
-                WHERE {plan.AnchorExpr} IS NOT NULL
-                  AND {plan.AnchorExpr} <= @cutoff
+                WHERE {primaryPredicate}
                   {eligibilityOnLocked}
                   {tenantPredicate}
                   {excludedPredicateClause}
@@ -529,13 +633,27 @@ internal static class PostgresBatchSweepEngine
             unitOfWork.Connection,
             unitOfWork.Transaction
         );
-        lockCmd.Parameters.Add(
-            PostgresParameterBinder.CreateCutoffParameter(
-                plan.AnchorColumn,
-                effectiveCutoffUtc,
-                effectiveCutoffDate
-            )
-        );
+        if (includeCutoffParameter)
+        {
+            lockCmd.Parameters.Add(
+                PostgresParameterBinder.CreateCutoffParameter(
+                    plan.AnchorColumn,
+                    effectiveCutoffUtc,
+                    effectiveCutoffDate
+                )
+            );
+        }
+
+        if (erasureFilter is not null && subjectColumns is not null)
+        {
+            AddErasureSubjectParameters(
+                lockCmd,
+                subjectColumns,
+                erasureFilter.SubjectValue,
+                timeZone
+            );
+        }
+
         lockCmd.Parameters.Add(
             new NpgsqlParameter("batchSize", NpgsqlDbType.Integer) { Value = batchSize }
         );
@@ -828,7 +946,8 @@ internal static class PostgresBatchSweepEngine
         IReadOnlyList<TRow> confirmedRows,
         Func<TRow, string> getRecordKey,
         IReadOnlyList<LoadedRetentionEntity> loadedEntities,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool recordRowKeys = true
     )
     {
         if (confirmedRows.Count == 0)
@@ -842,16 +961,19 @@ internal static class PostgresBatchSweepEngine
             confirmedKeys[i] = getRecordKey(confirmedRows[i]);
         }
 
-        await InsertRetentionRunRowsAsync(
-                unitOfWork.Connection,
-                unitOfWork.Transaction,
-                cohortSchema,
-                runId,
-                entity.EntityId,
-                confirmedKeys,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
+        if (recordRowKeys)
+        {
+            await InsertRetentionRunRowsAsync(
+                    unitOfWork.Connection,
+                    unitOfWork.Transaction,
+                    cohortSchema,
+                    runId,
+                    entity.EntityId,
+                    confirmedKeys,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
 
         await ExecuteConfirmedStepsAsync(
                 stepExecutor,
@@ -1309,17 +1431,20 @@ internal static class PostgresBatchSweepEngine
             CancellationToken,
             Task<BatchMutationResult>
         > executeStatement2Async,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool skipNonDue = false
     )
     {
-        var nonDue = await CountNonDueRowsAsync(
-                dbContext,
-                lease,
-                options,
-                createNonDueCommand,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
+        var nonDue = skipNonDue
+            ? new NonDueCountsOutcome(Deferred: false, NullAnchorCount: 0, RetainedCount: 0)
+            : await CountNonDueRowsAsync(
+                    dbContext,
+                    lease,
+                    options,
+                    createNonDueCommand,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
 
         if (nonDue.Deferred)
         {
@@ -1381,13 +1506,29 @@ internal static class PostgresBatchSweepEngine
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? tenantId,
-        EligibilityPredicate? eligibility
+        EligibilityPredicate? eligibility,
+        ErasureFilter? erasureFilter = null,
+        RetainedEntityMetadata? entity = null,
+        TimeZoneInfo? timeZone = null
     )
     {
         var qualifiedTable = QualifyTable(target.Schema, target.TableName);
         var quotedAnchor = CohortHoldGuardSql.QuoteIdentifier(anchorColumn.ColumnName);
 
-        var predicates = new List<string>(3);
+        var predicates = new List<string>(4);
+        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        if (erasureFilter is not null)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+            var (winSubject, _, resolvedCols) = BuildSingleTableSubjectPredicate(
+                entity,
+                target,
+                erasureFilter
+            );
+            subjectColumns = resolvedCols;
+            predicates.Add(winSubject);
+        }
+
         if (eligibility is not null)
         {
             predicates.Add(eligibility.WinSql);
@@ -1408,10 +1549,14 @@ internal static class PostgresBatchSweepEngine
         var whereClause =
             predicates.Count > 0 ? $"WHERE {string.Join(" AND ", predicates)}" : string.Empty;
 
+        var nullAnchorSelect = erasureFilter is not null
+            ? "0::bigint"
+            : $"COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL)";
+
         var cmd = new NpgsqlCommand(
             $"""
             SELECT
-                COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL),
+                {nullAnchorSelect},
                 COUNT(*) FILTER (WHERE {quotedAnchor} IS NOT NULL AND {quotedAnchor} > @cutoff)
             FROM {qualifiedTable}
             {whereClause};
@@ -1426,6 +1571,11 @@ internal static class PostgresBatchSweepEngine
                 effectiveCutoffDate
             )
         );
+        if (erasureFilter is not null && subjectColumns is not null)
+        {
+            AddErasureSubjectParameters(cmd, subjectColumns, erasureFilter.SubjectValue, timeZone);
+        }
+
         if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
         {
             cmd.Parameters.Add(eligibilityParam);
@@ -1446,10 +1596,30 @@ internal static class PostgresBatchSweepEngine
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? tenantId,
-        EligibilityPredicate? eligibility
+        EligibilityPredicate? eligibility,
+        ErasureFilter? erasureFilter = null,
+        RetainedEntityMetadata? entity = null,
+        TimeZoneInfo? timeZone = null
     )
     {
-        var predicates = new List<string>(2 + plan.ExcludedPredicates.Count);
+        var predicates = new List<string>(3 + plan.ExcludedPredicates.Count);
+        IReadOnlyList<ColumnMetadata>? subjectColumns = null;
+        if (erasureFilter is not null)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+            var hierarchy = entity.TptHierarchy
+                ?? throw new InvalidOperationException(
+                    $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
+                );
+            var (subjectPredicate, resolvedCols) = BuildTptSubjectPredicate(
+                entity,
+                hierarchy,
+                erasureFilter
+            );
+            subjectColumns = resolvedCols;
+            predicates.Add(subjectPredicate);
+        }
+
         if (eligibility is not null)
         {
             predicates.Add(eligibility.WinSql);
@@ -1465,10 +1635,14 @@ internal static class PostgresBatchSweepEngine
         var whereClause =
             predicates.Count > 0 ? $"WHERE {string.Join(" AND ", predicates)}" : string.Empty;
 
+        var nullAnchorSelect = erasureFilter is not null
+            ? "0::bigint"
+            : $"COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NULL)";
+
         var cmd = new NpgsqlCommand(
             $"""
             SELECT
-                COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NULL),
+                {nullAnchorSelect},
                 COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NOT NULL AND {plan.AnchorExpr} > @cutoff)
             FROM {plan.QualifiedOwningTable} t
             {plan.AncestorJoinClause}
@@ -1484,6 +1658,11 @@ internal static class PostgresBatchSweepEngine
                 effectiveCutoffDate
             )
         );
+        if (erasureFilter is not null && subjectColumns is not null)
+        {
+            AddErasureSubjectParameters(cmd, subjectColumns, erasureFilter.SubjectValue, timeZone);
+        }
+
         if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
         {
             cmd.Parameters.Add(eligibilityParam);
@@ -1497,6 +1676,90 @@ internal static class PostgresBatchSweepEngine
         }
 
         return cmd;
+    }
+
+    private static (
+        string WinPredicate,
+        string LockedPredicate,
+        IReadOnlyList<ColumnMetadata> ResolvedColumns
+    ) BuildSingleTableSubjectPredicate(
+        RetainedEntityMetadata entity,
+        PhysicalTableTarget target,
+        ErasureFilter erasureFilter
+    )
+    {
+        var count = erasureFilter.SubjectColumns.Count;
+        var winParts = new string[count];
+        var lockedParts = new string[count];
+        var resolvedColumns = new ColumnMetadata[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            var col = erasureFilter.SubjectColumns[i];
+            var resolved = TptSqlPlanBuilder.ResolveTargetColumn(target, entity, col.PropertyName);
+            resolvedColumns[i] = resolved;
+            var quoted = CohortHoldGuardSql.QuoteIdentifier(resolved.ColumnName);
+            var paramName = $"@erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
+            winParts[i] = $"{quoted} = {paramName}";
+            lockedParts[i] = $"t.{quoted} = {paramName}";
+        }
+
+        return (
+            $"({string.Join(" OR ", winParts)})",
+            $"({string.Join(" OR ", lockedParts)})",
+            resolvedColumns
+        );
+    }
+
+    private static (
+        string Predicate,
+        IReadOnlyList<ColumnMetadata> ResolvedColumns
+    ) BuildTptSubjectPredicate(
+        RetainedEntityMetadata entity,
+        TptHierarchyMetadata hierarchy,
+        ErasureFilter erasureFilter
+    )
+    {
+        var count = erasureFilter.SubjectColumns.Count;
+        var parts = new string[count];
+        var resolvedColumns = new ColumnMetadata[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            var col = erasureFilter.SubjectColumns[i];
+            resolvedColumns[i] = col.Column;
+            var alias = TptSqlPlanBuilder.ResolveTptTableAlias(
+                entity,
+                hierarchy,
+                col.TableSchema ?? entity.Schema,
+                col.TableName ?? entity.TableName
+            );
+            var quoted = CohortHoldGuardSql.QuoteIdentifier(col.Column.ColumnName);
+            var paramName = $"@erasureSubject{i.ToString(CultureInfo.InvariantCulture)}";
+            parts[i] = $"{alias}.{quoted} = {paramName}";
+        }
+
+        return ($"({string.Join(" OR ", parts)})", resolvedColumns);
+    }
+
+    private static void AddErasureSubjectParameters(
+        NpgsqlCommand cmd,
+        IReadOnlyList<ColumnMetadata> resolvedColumns,
+        object subjectValue,
+        TimeZoneInfo? timeZone
+    )
+    {
+        for (var i = 0; i < resolvedColumns.Count; i++)
+        {
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTypedParameter(
+                    resolvedColumns[i],
+                    $"erasureSubject{i.ToString(CultureInfo.InvariantCulture)}",
+                    subjectValue,
+                    timeZone
+                )
+            );
+        }
     }
 
     private static async Task<NonDueCountsOutcome> CountNonDueRowsAsync(

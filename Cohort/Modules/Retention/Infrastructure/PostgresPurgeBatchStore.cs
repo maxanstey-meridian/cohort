@@ -125,6 +125,22 @@ internal sealed class PostgresPurgeBatchStore(
 
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
 
+        var loggedCteSql = item.RecordRowKeys
+            ? $"""
+                ,
+                logged AS (
+                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                    SELECT @runId, @entityId, d.__cohort_record_key
+                    FROM deleted d
+                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                    RETURNING 1
+                )
+                """
+            : string.Empty;
+        var loggedCountSelectSql = item.RecordRowKeys
+            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
+            : string.Empty;
+
         var statement2Sql = hasBlockingCheck
             ? $"""
                 WITH locked AS (
@@ -153,19 +169,11 @@ internal sealed class PostgresPurgeBatchStore(
                       AND NOT c.__cohort_is_held
                       AND NOT c.__cohort_is_blocked
                     RETURNING c.__cohort_record_key
-                ),
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, d.__cohort_record_key
-                    FROM deleted d
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
+                ){loggedCteSql}
                 SELECT
                     (SELECT COUNT(*) FROM deleted)::bigint,
                     (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE NOT __cohort_is_held AND __cohort_is_blocked)::bigint,
-                    (SELECT COUNT(*) FROM logged)::bigint;
+                    (SELECT COUNT(*) FROM classified WHERE NOT __cohort_is_held AND __cohort_is_blocked)::bigint{loggedCountSelectSql};
                 """
             : $"""
                 WITH locked AS (
@@ -189,19 +197,11 @@ internal sealed class PostgresPurgeBatchStore(
                       AND t.ctid = c.row_ctid
                       AND NOT c.__cohort_is_held
                     RETURNING c.__cohort_record_key
-                ),
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, d.__cohort_record_key
-                    FROM deleted d
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
+                ){loggedCteSql}
                 SELECT
                     (SELECT COUNT(*) FROM deleted)::bigint,
                     (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                    0::bigint,
-                    (SELECT COUNT(*) FROM logged)::bigint;
+                    0::bigint{loggedCountSelectSql};
                 """;
 
         var blockedExpr = hasBlockingCheck
@@ -253,17 +253,9 @@ internal sealed class PostgresPurgeBatchStore(
                     WHERE t.tableoid = tg.row_tableoid
                       AND t.ctid = tg.row_ctid
                     RETURNING tg.__cohort_record_key
-                ),
-                logged AS (
-                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                    SELECT @runId, @entityId, d.__cohort_record_key
-                    FROM deleted d
-                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                    RETURNING 1
-                )
+                ){loggedCteSql}
                 SELECT
-                    COALESCE((SELECT array_agg(d.__cohort_record_key) FROM deleted d), ARRAY[]::text[]),
-                    (SELECT COUNT(*) FROM logged)::bigint;
+                    COALESCE((SELECT array_agg(d.__cohort_record_key) FROM deleted d), ARRAY[]::text[]){loggedCountSelectSql};
                 """
             : string.Empty;
 
@@ -319,9 +311,13 @@ internal sealed class PostgresPurgeBatchStore(
                     deleteCmd.Parameters.Add(
                         new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
                     );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                    );
+                    if (item.RecordRowKeys)
+                    {
+                        deleteCmd.Parameters.Add(
+                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                        );
+                    }
+
                     PostgresBatchSweepEngine.AddClonedParameters(
                         deleteCmd,
                         blockingClause.Parameters
@@ -457,15 +453,18 @@ internal sealed class PostgresPurgeBatchStore(
                             Value = retiringKeys.ToArray(),
                         }
                     );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                    );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
+                    if (item.RecordRowKeys)
+                    {
+                        deleteCmd.Parameters.Add(
+                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                        );
+                        deleteCmd.Parameters.Add(
+                            new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
+                            {
+                                Value = entity.EntityId,
+                            }
+                        );
+                    }
 
                     await using var reader = await deleteCmd
                         .ExecuteReaderAsync(ct)
@@ -494,7 +493,9 @@ internal sealed class PostgresPurgeBatchStore(
 
                 return new BatchMutationResult(confirmedKeys.Length, held, blocked);
             },
-            cancellationToken
+            cancellationToken,
+            erasureFilter: item.ErasureFilter,
+            timeZone: item.TimeZone
         );
     }
 
@@ -949,13 +950,16 @@ internal sealed class PostgresPurgeBatchStore(
                         confirmedRows,
                         static row => row.RecordKey,
                         loadedEntities,
-                        ct
+                        ct,
+                        recordRowKeys: item.RecordRowKeys
                     )
                     .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedRows.Count, held, blocked);
             },
-            cancellationToken
+            cancellationToken,
+            erasureFilter: item.ErasureFilter,
+            timeZone: item.TimeZone
         );
     }
 

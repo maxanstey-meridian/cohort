@@ -561,6 +561,116 @@ public sealed class EfRetentionRegistryMetadataTests
         tpcMeta.MappedProperties["OccurredAt"].Column.ColumnName.Should().Be("occurred_at");
     }
 
+    [Fact]
+    public void Erasure_subject_columns_collect_plain_multiple_custom_column_value_converter_and_inherited_attributes_in_ordinal_order()
+    {
+        using var context = CreateContext<ErasureSubjectPlainAndInheritedContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+
+        var plain = registry.Entities.Single(e => e.EntityType == typeof(PlainErasureSubjectRow));
+        plain
+            .ErasureSubjectColumns.Select(c => c.PropertyName)
+            .Should()
+            .Equal("AccountId", "OrgId", "SecondaryUserId", "UserId");
+
+        var account = plain.ErasureSubjectColumns[0];
+        account.Kind.Should().Be("account");
+        account.TableSchema.Should().Be("public");
+        account.TableName.Should().Be("erasure_plain_rows");
+        account.Column.ColumnName.Should().Be("AccountId");
+        account.Column.ClrType.Should().Be<int>();
+        account.Column.ValueConverter.Should().BeNull();
+
+        var org = plain.ErasureSubjectColumns[1];
+        org.Kind.Should().Be("org");
+        org.TableSchema.Should().Be("public");
+        org.TableName.Should().Be("erasure_plain_rows");
+        org.Column.ColumnName.Should().Be("org_ref");
+
+        var secondary = plain.ErasureSubjectColumns[2];
+        secondary.Kind.Should().Be("user");
+        secondary.Column.ColumnName.Should().Be("SecondaryUserId");
+
+        var user = plain.ErasureSubjectColumns[3];
+        user.Kind.Should().Be("user");
+        user.TableSchema.Should().Be("public");
+        user.TableName.Should().Be("erasure_plain_rows");
+        user.Column.ColumnName.Should().Be("user_subject_key");
+        user.Column.ClrType.Should().Be<Guid>();
+        user.Column.ValueConverter.Should().NotBeNull();
+        user.Column.ValueConverter!.ProviderClrType.Should().Be<string>();
+
+        var overridden = registry.Entities.Single(e =>
+            e.EntityType == typeof(OverriddenErasureSubjectChild)
+        );
+        overridden.ErasureSubjectColumns.Should().ContainSingle();
+        overridden.ErasureSubjectColumns[0].PropertyName.Should().Be("OrgId");
+        overridden.ErasureSubjectColumns[0].Kind.Should().Be("org");
+        overridden.ErasureSubjectColumns[0].TableName.Should().Be("erasure_overridden_children");
+
+        var unmarked = registry.Entities.Single(e => e.EntityType == typeof(NoErasureSubjectRow));
+        unmarked.ErasureSubjectColumns.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Erasure_subject_columns_resolve_table_and_column_metadata_across_tph_tpt_and_tpc()
+    {
+        using var tphContext = CreateContext<ErasureSubjectTphContext>();
+        var tphRegistry = EfRetentionRegistry.Build(tphContext.Model, SingleTenantOptions());
+
+        var tphBase = tphRegistry.Entities.Single(e => e.EntityType == typeof(ErasureTphBase));
+        tphBase.MappingKind.Should().Be(EntityMappingKind.Tph);
+        tphBase.ErasureSubjectColumns.Should().ContainSingle();
+        tphBase.ErasureSubjectColumns[0].Kind.Should().Be("user");
+        tphBase.ErasureSubjectColumns[0].PropertyName.Should().Be("OwnerId");
+        tphBase.ErasureSubjectColumns[0].TableSchema.Should().Be("public");
+        tphBase.ErasureSubjectColumns[0].TableName.Should().Be("erasure_tph_items");
+        tphBase.ErasureSubjectColumns[0].Column.ColumnName.Should().Be("owner_subject_id");
+
+        var tphDerived = tphRegistry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTphDerived)
+        );
+        tphDerived
+            .ErasureSubjectColumns.Select(c => (c.PropertyName, c.Kind, c.Column.ColumnName))
+            .Should()
+            .Equal(
+                ("AgentId", "agent", "agent_subject_id"),
+                ("OwnerId", "user", "owner_subject_id")
+            );
+
+        using var tptContext = CreateContext<ErasureSubjectTptContext>();
+        var tptRegistry = EfRetentionRegistry.Build(tptContext.Model, SingleTenantOptions());
+
+        var tptSub = tptRegistry.Entities.Single(e => e.EntityType == typeof(ErasureTptSubtype));
+        tptSub.MappingKind.Should().Be(EntityMappingKind.Tpt);
+        tptSub
+            .ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("BaseSubjectId", "user", "public", "erasure_tpt_base", "base_subject_id"),
+                ("SubSubjectId", "user", "public", "erasure_tpt_sub", "sub_subject_id")
+            );
+
+        using var tpcContext = CreateContext<ErasureSubjectTpcContext>();
+        var tpcRegistry = EfRetentionRegistry.Build(tpcContext.Model, SingleTenantOptions());
+
+        var tpcBase = tpcRegistry.Entities.Single(e =>
+            e.EntityType == typeof(ErasureTpcAbstractBase)
+        );
+        tpcBase.MappingKind.Should().Be(EntityMappingKind.Tpc);
+        tpcBase.ErasureSubjectColumns.Should().ContainSingle();
+        tpcBase.ErasureSubjectColumns[0].Kind.Should().Be("user");
+        tpcBase.ErasureSubjectColumns[0].PropertyName.Should().Be("SubjectId");
+
+        var tpcTableA = tpcBase.PhysicalTables.Single(t => t.TableName == "erasure_tpc_alpha");
+        tpcTableA.MappedProperties!["SubjectId"].ColumnName.Should().Be("alpha_subject_id");
+
+        var tpcTableB = tpcBase.PhysicalTables.Single(t => t.TableName == "erasure_tpc_beta");
+        tpcTableB.MappedProperties!["SubjectId"].ColumnName.Should().Be("SubjectId");
+    }
+
     private static TContext CreateContext<TContext>()
         where TContext : DbContext
     {
@@ -1131,6 +1241,184 @@ public sealed class EfRetentionRegistryMetadataTests
             modelBuilder.ConfigureCohortTables();
             modelBuilder.Entity<TpcAllMarkedAbstractBase>(e => e.UseTpcMappingStrategy());
             modelBuilder.Entity<TpcAllMarkedConcreteChild>(e => e.ToTable("tpc_all_marked_child"));
+        }
+    }
+
+    // --- [ErasureSubject] metadata: Plain, inherited, TPH, TPT, and TPC ---
+    private abstract class ErasureSubjectInheritedBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [ErasureSubject("org")]
+        public virtual string OrgId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000025")]
+    [Retain("erasure-plain", nameof(CreatedAt))]
+    private sealed class PlainErasureSubjectRow : ErasureSubjectInheritedBase
+    {
+        [ErasureSubject("user")]
+        public Guid UserId { get; set; }
+
+        [ErasureSubject("user")]
+        public string SecondaryUserId { get; set; } = string.Empty;
+
+        [ErasureSubject("account")]
+        public int AccountId { get; set; }
+
+        public string Notes { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000026")]
+    [Retain("erasure-overridden", nameof(CreatedAt))]
+    private sealed class OverriddenErasureSubjectChild : ErasureSubjectInheritedBase
+    {
+        public override string OrgId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000027")]
+    [Retain("erasure-unmarked", nameof(CreatedAt))]
+    private sealed class NoErasureSubjectRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ErasureSubjectPlainAndInheritedContext(
+        DbContextOptions<ErasureSubjectPlainAndInheritedContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            var guidToString = new ValueConverter<Guid, string>(
+                v => v.ToString("D"),
+                v => Guid.Parse(v)
+            );
+
+            modelBuilder.Entity<PlainErasureSubjectRow>(e =>
+            {
+                e.ToTable("erasure_plain_rows");
+                e.Property(x => x.OrgId).HasColumnName("org_ref");
+                e.Property(x => x.UserId)
+                    .HasColumnName("user_subject_key")
+                    .HasConversion(guidToString);
+            });
+            modelBuilder.Entity<OverriddenErasureSubjectChild>(e =>
+                e.ToTable("erasure_overridden_children")
+            );
+            modelBuilder.Entity<NoErasureSubjectRow>(e => e.ToTable("erasure_unmarked_rows"));
+        }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000028")]
+    [Retain("erasure-tph-base", nameof(CreatedAt))]
+    private class ErasureTphBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [ErasureSubject("user")]
+        public string OwnerId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000029")]
+    [Retain("erasure-tph-derived", nameof(CreatedAt))]
+    private sealed class ErasureTphDerived : ErasureTphBase
+    {
+        [ErasureSubject("agent")]
+        public string AgentId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureSubjectTphContext(
+        DbContextOptions<ErasureSubjectTphContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTphBase>(e =>
+            {
+                e.ToTable("erasure_tph_items");
+                e.HasDiscriminator<string>("kind")
+                    .HasValue<ErasureTphBase>("base")
+                    .HasValue<ErasureTphDerived>("derived");
+                e.Property(x => x.OwnerId).HasColumnName("owner_subject_id");
+            });
+            modelBuilder.Entity<ErasureTphDerived>(e =>
+                e.Property(x => x.AgentId).HasColumnName("agent_subject_id")
+            );
+        }
+    }
+
+    private abstract class ErasureTptBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [ErasureSubject("user")]
+        public string BaseSubjectId { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002a")]
+    [Retain("erasure-tpt-sub", nameof(CreatedAt))]
+    private sealed class ErasureTptSubtype : ErasureTptBase
+    {
+        [ErasureSubject("user")]
+        public string SubSubjectId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureSubjectTptContext(
+        DbContextOptions<ErasureSubjectTptContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTptBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.ToTable("erasure_tpt_base");
+                e.Property(x => x.BaseSubjectId).HasColumnName("base_subject_id");
+            });
+            modelBuilder.Entity<ErasureTptSubtype>(e =>
+            {
+                e.ToTable("erasure_tpt_sub");
+                e.Property(x => x.SubSubjectId).HasColumnName("sub_subject_id");
+            });
+        }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-00000000002b")]
+    [Retain("erasure-tpc-base", nameof(CreatedAt))]
+    private abstract class ErasureTpcAbstractBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+
+        [ErasureSubject("user")]
+        public string SubjectId { get; set; } = string.Empty;
+    }
+
+    private sealed class ErasureTpcAlpha : ErasureTpcAbstractBase;
+
+    private sealed class ErasureTpcBeta : ErasureTpcAbstractBase;
+
+    private sealed class ErasureSubjectTpcContext(
+        DbContextOptions<ErasureSubjectTpcContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ErasureTpcAbstractBase>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<ErasureTpcAlpha>(e =>
+                e.ToTable("erasure_tpc_alpha", tb =>
+                    tb.Property(x => x.SubjectId).HasColumnName("alpha_subject_id")
+                )
+            );
+            modelBuilder.Entity<ErasureTpcBeta>(e => e.ToTable("erasure_tpc_beta"));
         }
     }
 }

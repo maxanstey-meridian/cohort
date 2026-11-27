@@ -481,7 +481,6 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Cap_Runtime_Pgbouncer_Transaction_Mode()
     {
         var databaseName = await pgbouncer.CreateDatabaseAsync();

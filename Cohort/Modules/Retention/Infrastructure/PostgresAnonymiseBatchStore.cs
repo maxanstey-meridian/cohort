@@ -221,6 +221,22 @@ internal sealed class PostgresAnonymiseBatchStore(
                         timeZone
                     );
 
+                    var fastLoggedCteSql = item.RecordRowKeys
+                        ? $"""
+                            ,
+                            logged AS (
+                                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                                SELECT @runId, @entityId, u.__cohort_record_key
+                                FROM updated u
+                                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                                RETURNING 1
+                            )
+                            """
+                        : string.Empty;
+                    var fastLoggedSelectSql = item.RecordRowKeys
+                        ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
+                        : string.Empty;
+
                     var fastUpdateSql = $"""
                         WITH locked AS (
                             SELECT u.row_tableoid::oid AS row_tableoid,
@@ -244,18 +260,10 @@ internal sealed class PostgresAnonymiseBatchStore(
                               AND t.ctid = c.row_ctid
                               AND NOT c.__cohort_is_held
                             RETURNING c.__cohort_record_key
-                        ),
-                        logged AS (
-                            INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                            SELECT @runId, @entityId, u.__cohort_record_key
-                            FROM updated u
-                            ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                            RETURNING 1
-                        )
+                        ){fastLoggedCteSql}
                         SELECT
                             (SELECT COUNT(*) FROM updated)::bigint,
-                            (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                            (SELECT COUNT(*) FROM logged)::bigint;
+                            (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint{fastLoggedSelectSql};
                         """;
 
                     await using var updateCmd = new NpgsqlCommand(
@@ -278,9 +286,12 @@ internal sealed class PostgresAnonymiseBatchStore(
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
                     );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                    );
+                    if (item.RecordRowKeys)
+                    {
+                        updateCmd.Parameters.Add(
+                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+                        );
+                    }
                     for (var i = 0; i < builtSet.Parameters.Count; i++)
                     {
                         updateCmd.Parameters.Add(builtSet.Parameters[i]);
@@ -416,6 +427,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                             unheldRows,
                             resolvedStaticAssignments,
                             timeZone,
+                            item.RecordRowKeys,
                             ct
                         )
                         .ConfigureAwait(false);
@@ -436,6 +448,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                             resolvedStaticAssignments,
                             tablePlan.PerRowFactorySlots,
                             originalSlotByFactorySlot,
+                            item.RecordRowKeys,
                             ct
                         )
                         .ConfigureAwait(false);
@@ -460,7 +473,9 @@ internal sealed class PostgresAnonymiseBatchStore(
                 return new BatchMutationResult(confirmedKeys.Length, held);
             },
             cancellationToken,
-            batchSizeOverride: batchSizeOverride
+            batchSizeOverride: batchSizeOverride,
+            erasureFilter: item.ErasureFilter,
+            timeZone: timeZone
         );
     }
 
@@ -791,14 +806,17 @@ internal sealed class PostgresAnonymiseBatchStore(
                         confirmedRows,
                         static row => row.RecordKey,
                         loadedEntities,
-                        ct
+                        ct,
+                        recordRowKeys: item.RecordRowKeys
                     )
                     .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedRows.Count, held);
             },
             cancellationToken,
-            batchSizeOverride: effectiveBatchSize
+            batchSizeOverride: effectiveBatchSize,
+            erasureFilter: item.ErasureFilter,
+            timeZone: timeZone
         );
     }
 
@@ -812,6 +830,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         IReadOnlyList<SingleTableUnheldRow> unheldRows,
         IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> staticAssignments,
         TimeZoneInfo timeZone,
+        bool recordRowKeys,
         CancellationToken cancellationToken
     )
     {
@@ -825,6 +844,22 @@ internal sealed class PostgresAnonymiseBatchStore(
             unheldCtids[i] = unheldRows[i].Ctid;
             unheldKeys[i] = unheldRows[i].RecordKey;
         }
+
+        var loggedCteSql = recordRowKeys
+            ? $"""
+                ,
+                logged AS (
+                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                    SELECT @runId, @entityId, u.__cohort_record_key
+                    FROM updated u
+                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                    RETURNING 1
+                )
+                """
+            : string.Empty;
+        var loggedSelectSql = recordRowKeys
+            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
+            : string.Empty;
 
         var sql = $"""
             WITH rows_to_update AS (
@@ -841,17 +876,9 @@ internal sealed class PostgresAnonymiseBatchStore(
                 WHERE t.tableoid = v.row_tableoid
                   AND t.ctid = v.row_ctid
                 RETURNING v.__cohort_record_key
-            ),
-            logged AS (
-                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                SELECT @runId, @entityId, u.__cohort_record_key
-                FROM updated u
-                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                RETURNING 1
-            )
+            ){loggedCteSql}
             SELECT
-                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]),
-                (SELECT COUNT(*) FROM logged)::bigint;
+                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedSelectSql};
             """;
 
         await using var updateCmd = new NpgsqlCommand(sql, connection, transaction);
@@ -873,10 +900,16 @@ internal sealed class PostgresAnonymiseBatchStore(
                 Value = unheldKeys,
             }
         );
-        updateCmd.Parameters.Add(new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId });
-        updateCmd.Parameters.Add(
-            new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entityId }
-        );
+        if (recordRowKeys)
+        {
+            updateCmd.Parameters.Add(
+                new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+            );
+            updateCmd.Parameters.Add(
+                new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entityId }
+            );
+        }
+
         for (var i = 0; i < builtSet.Parameters.Count; i++)
         {
             updateCmd.Parameters.Add(builtSet.Parameters[i]);
@@ -904,6 +937,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> staticAssignments,
         IReadOnlyList<ColumnUpdateSlot.PerRowFactorySlot> perRowSlots,
         Dictionary<int, int> originalSlotByFactorySlot,
+        bool recordRowKeys,
         CancellationToken cancellationToken
     )
     {
@@ -1001,10 +1035,16 @@ internal sealed class PostgresAnonymiseBatchStore(
             rowTuples[r] = $"({string.Join(", ", tupleParts)})";
         }
 
-        updateCmd.Parameters.Add(new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId });
-        updateCmd.Parameters.Add(
-            new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entity.EntityId }
-        );
+        if (recordRowKeys)
+        {
+            updateCmd.Parameters.Add(
+                new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
+            );
+            updateCmd.Parameters.Add(
+                new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entity.EntityId }
+            );
+        }
+
         if (builtStaticSet is not null)
         {
             for (var i = 0; i < builtStaticSet.Parameters.Count; i++)
@@ -1012,6 +1052,22 @@ internal sealed class PostgresAnonymiseBatchStore(
                 updateCmd.Parameters.Add(builtStaticSet.Parameters[i]);
             }
         }
+
+        var loggedCteSql = recordRowKeys
+            ? $"""
+                ,
+                logged AS (
+                    INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
+                    SELECT @runId, @entityId, u.__cohort_record_key
+                    FROM updated u
+                    ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
+                    RETURNING 1
+                )
+                """
+            : string.Empty;
+        var loggedSelectSql = recordRowKeys
+            ? ",\n    (SELECT COUNT(*) FROM logged)::bigint"
+            : string.Empty;
 
         updateCmd.CommandText = $"""
             WITH rows_to_update({string.Join(", ", valueAliases)}) AS (
@@ -1025,17 +1081,9 @@ internal sealed class PostgresAnonymiseBatchStore(
                 WHERE t.tableoid = v.row_tableoid
                   AND t.ctid = v.row_ctid
                 RETURNING v.__cohort_record_key
-            ),
-            logged AS (
-                INSERT INTO {qualifiedRunRowsTable} (run_id, entity_id, record_key)
-                SELECT @runId, @entityId, u.__cohort_record_key
-                FROM updated u
-                ON CONFLICT (run_id, entity_id, record_key) DO NOTHING
-                RETURNING 1
-            )
+            ){loggedCteSql}
             SELECT
-                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]),
-                (SELECT COUNT(*) FROM logged)::bigint;
+                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedSelectSql};
             """;
 
         await using var reader = await updateCmd

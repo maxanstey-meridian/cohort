@@ -1,6 +1,7 @@
 using Cohort.Application;
 using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
+using Cohort.Modules.Retention.Contracts;
 using Cohort.Modules.Retention.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -16,7 +17,9 @@ internal static class RetentionModule
         services.AddScoped<IPurgeBatchStore, PostgresPurgeBatchStore>();
         services.AddScoped<ISoftDeleteBatchStore, PostgresSoftDeleteBatchStore>();
         services.AddScoped<IAnonymiseBatchStore, PostgresAnonymiseBatchStore>();
+        services.AddScoped<ICallerTransactionCheck, PostgresCallerTransactionCheck>();
         services.AddScoped<IRetentionSweep, RetentionSweepService>();
+        services.AddScoped<IRetentionErasurePipeline, RetentionErasurePipeline>();
         services.AddScoped<IHostDeleteGuardStore, PostgresHostDeleteGuardStore>();
         services.AddScoped<IHostDeleteGuard, HostDeleteGuardService>();
         return services;

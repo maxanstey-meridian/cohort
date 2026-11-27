@@ -386,6 +386,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                 entityType,
                 mappedProperties
             );
+            var erasureSubjectColumns = BuildErasureSubjectColumns(entityType, mappedProperties);
 
             entities.Add(
                 new RetainedEntityMetadata(
@@ -406,7 +407,8 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     TptHierarchy: tptHierarchy,
                     MappedProperties: mappedProperties,
                     AnonymiseMembers: anonymiseMembers,
-                    AnonymisedAtPropertyName: anonymisedAtPropertyName
+                    AnonymisedAtPropertyName: anonymisedAtPropertyName,
+                    ErasureSubjectColumns: erasureSubjectColumns
                 )
             );
         }
@@ -929,6 +931,39 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         }
 
         return (members, anonymisedAtPropertyName);
+    }
+
+    private static List<ErasureSubjectColumnMetadata> BuildErasureSubjectColumns(
+        IEntityType entityType,
+        Dictionary<string, MappedPropertyMetadata> mappedProperties
+    )
+    {
+        var columns = new List<ErasureSubjectColumnMetadata>();
+        var clrType = entityType.ClrType;
+
+        foreach (
+            var property in entityType.GetProperties().OrderBy(p => p.Name, StringComparer.Ordinal)
+        )
+        {
+            var attr = FindPropertyAttribute<ErasureSubjectAttribute>(property, clrType);
+            if (attr is null)
+            {
+                continue;
+            }
+
+            var mapped = mappedProperties[property.Name];
+            columns.Add(
+                new ErasureSubjectColumnMetadata(
+                    attr.Kind,
+                    property.Name,
+                    mapped.Column,
+                    mapped.TableSchema,
+                    mapped.TableName
+                )
+            );
+        }
+
+        return columns;
     }
 
     private static TAttribute? FindPropertyAttribute<TAttribute>(

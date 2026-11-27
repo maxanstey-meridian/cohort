@@ -12,7 +12,9 @@ internal sealed record AnonymiseEntityWorkItem(
     string AnonymisedAtPropertyName,
     IReadOnlyList<ColumnAssignment> HookAssignments,
     TimeZoneInfo? TimeZone = null,
-    IReadOnlyDictionary<Type, IAnonymiseValueFactory>? ResolvedFactories = null
+    IReadOnlyDictionary<Type, IAnonymiseValueFactory>? ResolvedFactories = null,
+    ErasureFilter? ErasureFilter = null,
+    bool RecordRowKeys = true
 );
 
 internal interface IAnonymiseBatchStore

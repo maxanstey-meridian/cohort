@@ -83,11 +83,11 @@ rows:
     question: null
   - id: ruling_holds_in_scope
     where: docs/rulings.json#ruling-holds-in-scope
-    status: shortfall
+    status: active
     when: "A held row faces retirement or deletion: a retention sweep (Purge, SoftDelete, or Anonymise), an erasure run, a parent delete that would cascade to it, or a host-initiated delete."
     expect: "An active hold placed via IRetentionHolds.PlaceAsync prevents the held row (and any parent whose delete would cascade to it) from being purged, soft-deleted, anonymised, erased, or deleted by the host until the hold is removed via IRetentionHolds.RemoveAsync or expires at its ExpiresAt."
     source: ruling
     sourceRef: docs/rulings.json#ruling-holds-in-scope
-    shortfall: "Today no hold protection exists anywhere: PlaceAsync and RemoveAsync are StubRetentionHolds stubs that throw NotImplementedException, CreateCohortHoldGuard and GuardHeldRows throw NotImplementedException so no hold-guard trigger can be installed, and nothing in the sweep, erasure, or host-delete paths checks holds."
+    shortfall: null
     reason: null
     question: null

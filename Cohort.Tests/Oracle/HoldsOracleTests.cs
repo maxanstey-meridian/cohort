@@ -15,9 +15,8 @@ using static Cohort.Tests.Support.TestSqlHelpers;
 namespace Cohort.Tests.Oracle;
 
 // One test per row of __oracle__/cohort/holds.oracle.yaml (Decision D1). Test method names
-// normalise (lowercase, alphanumeric only) to their row id (Decision D4). The active row asserts
-// delivered behaviour; shortfall rows carry [Trait("OracleStatus", "shortfall")] (Decision D3),
-// assert the locked expect, and fail plainly against today's Phase 0 stubs.
+// normalise (lowercase, alphanumeric only) to their row id (Decision D4). All rows are active and
+// assert delivered behaviour.
 [Collection(PostgresCollection.Name)]
 public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
 {
@@ -289,10 +288,9 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         released.IsMatch.Should().BeTrue(released.FormatDiagnostics());
     }
 
-    // Shortfall row: the holds-in-scope ruling.
+    // Active row: the holds-in-scope ruling.
 
     [Fact]
-    [Trait("OracleStatus", "shortfall")]
     public async Task Ruling_Holds_In_Scope()
     {
         await using var scenario = await CreateScopeScenarioAsync(

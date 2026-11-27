@@ -31,21 +31,6 @@ internal sealed record TptSqlPlan(
             : null;
 }
 
-internal sealed class SchemaTableComparer : IEqualityComparer<(string Schema, string Table)>
-{
-    public static readonly SchemaTableComparer Instance = new();
-
-    public bool Equals((string Schema, string Table) x, (string Schema, string Table) y) =>
-        string.Equals(x.Schema, y.Schema, StringComparison.Ordinal)
-        && string.Equals(x.Table, y.Table, StringComparison.Ordinal);
-
-    public int GetHashCode((string Schema, string Table) obj) =>
-        HashCode.Combine(
-            StringComparer.Ordinal.GetHashCode(obj.Schema),
-            StringComparer.Ordinal.GetHashCode(obj.Table)
-        );
-}
-
 internal static class TptSqlPlanBuilder
 {
     internal static TptSqlPlan BuildTptSqlPlan(
@@ -269,5 +254,143 @@ internal static class TptSqlPlanBuilder
         }
 
         return string.Join(" AND ", conditions);
+    }
+
+    internal static SortedSet<int> ExpandOwnedDescendantsToLock(
+        TptHierarchyMetadata hierarchy,
+        SortedSet<int> referencedDescendants
+    )
+    {
+        ArgumentNullException.ThrowIfNull(hierarchy);
+        ArgumentNullException.ThrowIfNull(referencedDescendants);
+
+        var result = new SortedSet<int>(referencedDescendants);
+        var queue = new Queue<(string Schema, string Table)>();
+        foreach (var idx in referencedDescendants)
+        {
+            var desc = hierarchy.OwnedDescendantTables[idx];
+            queue.Enqueue((desc.Schema, desc.TableName));
+        }
+
+        while (queue.Count > 0)
+        {
+            var (childSchema, childTable) = queue.Dequeue();
+            for (var i = 0; i < hierarchy.InheritanceLinks.Count; i++)
+            {
+                var link = hierarchy.InheritanceLinks[i];
+                if (
+                    !SchemaTableComparer.Equals(
+                        link.ChildSchema,
+                        link.ChildTable,
+                        childSchema,
+                        childTable
+                    )
+                )
+                {
+                    continue;
+                }
+
+                for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
+                {
+                    var candidate = hierarchy.OwnedDescendantTables[j];
+                    if (
+                        SchemaTableComparer.Equals(
+                            candidate.Schema,
+                            candidate.TableName,
+                            link.ParentSchema,
+                            link.ParentTable
+                        )
+                    )
+                    {
+                        if (result.Add(j))
+                        {
+                            queue.Enqueue((candidate.Schema, candidate.TableName));
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    internal static (string Alias, string JoinClause)? ResolveTptTargetBinding(
+        RetainedEntityMetadata entity,
+        string owningSchema,
+        string owningTable,
+        string targetSchema,
+        string targetTable
+    )
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+
+        if (SchemaTableComparer.Equals(targetSchema, targetTable, owningSchema, owningTable))
+        {
+            return ("p", string.Empty);
+        }
+
+        if (entity.TptHierarchy is not { } hierarchy)
+        {
+            return null;
+        }
+
+        PhysicalTableTarget? matched = null;
+        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
+        {
+            var ancestor = hierarchy.AncestorTables[i];
+            if (
+                SchemaTableComparer.Equals(
+                    targetSchema,
+                    targetTable,
+                    ancestor.Schema,
+                    ancestor.TableName
+                )
+            )
+            {
+                matched = ancestor;
+                break;
+            }
+        }
+
+        if (matched is null)
+        {
+            for (var i = 0; i < hierarchy.OwnedDescendantTables.Count; i++)
+            {
+                var owned = hierarchy.OwnedDescendantTables[i];
+                if (
+                    SchemaTableComparer.Equals(
+                        targetSchema,
+                        targetTable,
+                        owned.Schema,
+                        owned.TableName
+                    )
+                )
+                {
+                    matched = owned;
+                    break;
+                }
+            }
+        }
+
+        if (matched is null)
+        {
+            return null;
+        }
+
+        var pkOnP = new string[entity.PrimaryKeyColumns.Count];
+        for (var k = 0; k < entity.PrimaryKeyColumns.Count; k++)
+        {
+            pkOnP[k] =
+                $"p.{CohortHoldGuardSql.QuoteIdentifier(entity.PrimaryKeyColumns[k].ColumnName)}";
+        }
+
+        var joinCond = BuildTptPkJoin("tgt", matched.PrimaryKeyColumns, pkOnP);
+        var qualifiedTarget = PostgresBatchSweepEngine.QualifyTable(
+            matched.Schema,
+            matched.TableName
+        );
+        return ("tgt", $"JOIN {qualifiedTarget} tgt ON {joinCond}");
     }
 }

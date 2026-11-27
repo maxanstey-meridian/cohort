@@ -105,48 +105,6 @@ internal sealed class RetentionStepBatchExecutor
         return _executorsByEntityType.TryGetValue(entityType, out var list) && list.Count > 0;
     }
 
-    public async Task<IReadOnlyList<object>> LoadEntitiesAsync(
-        DbContext dbContext,
-        PostgresUnitOfWork unitOfWork,
-        Type queryEntityType,
-        IReadOnlyList<object[]> retiringPkRows,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentNullException.ThrowIfNull(dbContext);
-        ArgumentNullException.ThrowIfNull(unitOfWork);
-        ArgumentNullException.ThrowIfNull(queryEntityType);
-        ArgumentNullException.ThrowIfNull(retiringPkRows);
-
-        if (retiringPkRows.Count == 0)
-        {
-            return [];
-        }
-
-        var keyedRows = new (string RecordKey, object[] PkValues)[retiringPkRows.Count];
-        for (var i = 0; i < retiringPkRows.Count; i++)
-        {
-            keyedRows[i] = (string.Empty, retiringPkRows[i]);
-        }
-
-        var loaded = await LoadEntitiesKeyedAsync(
-                dbContext,
-                unitOfWork,
-                queryEntityType,
-                keyedRows,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        var result = new object[loaded.Count];
-        for (var i = 0; i < loaded.Count; i++)
-        {
-            result[i] = loaded[i].Entity;
-        }
-
-        return result;
-    }
-
     public async Task<IReadOnlyList<LoadedRetentionEntity>> LoadEntitiesKeyedAsync(
         DbContext dbContext,
         PostgresUnitOfWork unitOfWork,
@@ -178,28 +136,16 @@ internal sealed class RetentionStepBatchExecutor
             >();
         });
 
-        var enlisted =
-            dbContext.Database.CurrentTransaction is null && unitOfWork.Transaction is not null;
-        if (enlisted)
-        {
-            await dbContext
-                .Database.UseTransactionAsync(unitOfWork.Transaction, cancellationToken)
-                .ConfigureAwait(false);
-        }
+        await using var _ = await DbContextTransactionEnlistment
+            .EnlistAsync(
+                dbContext,
+                unitOfWork,
+                disableAutoTransactionForRawCallerTx: false,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
-        try
-        {
-            return await loader(dbContext, retiringRows, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            if (enlisted)
-            {
-                await dbContext
-                    .Database.UseTransactionAsync(null, CancellationToken.None)
-                    .ConfigureAwait(false);
-            }
-        }
+        return await loader(dbContext, retiringRows, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ExecuteStepsAsync(
@@ -226,52 +172,20 @@ internal sealed class RetentionStepBatchExecutor
             return;
         }
 
-        var enlisted =
-            dbContext.Database.CurrentTransaction is null && unitOfWork.Transaction is not null;
-        var disableAutoTransaction =
-            !enlisted
-            && unitOfWork.HasCallerTransaction
-            && dbContext.Database.CurrentTransaction is null
-            && unitOfWork.Transaction is null;
-        var previousAutoTransactionBehavior = dbContext.Database.AutoTransactionBehavior;
+        await using var _ = await DbContextTransactionEnlistment
+            .EnlistAsync(
+                dbContext,
+                unitOfWork,
+                disableAutoTransactionForRawCallerTx: true,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
-        if (enlisted)
+        foreach (var entity in entities)
         {
-            await dbContext
-                .Database.UseTransactionAsync(unitOfWork.Transaction, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else if (disableAutoTransaction)
-        {
-            // When the caller opened a raw NpgsqlTransaction directly on the connection, EF Core's
-            // default AutoTransactionBehavior.WhenNeeded tries to begin a nested transaction on
-            // SaveChangesAsync and throws; disabling it lets commands run in the active transaction
-            // and PostgresUnitOfWork savepoint.
-            dbContext.Database.AutoTransactionBehavior = AutoTransactionBehavior.Never;
-        }
-
-        try
-        {
-            foreach (var entity in entities)
+            foreach (var step in steps)
             {
-                foreach (var step in steps)
-                {
-                    await step.ExecuteAsync(entity, stepContext, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-            }
-        }
-        finally
-        {
-            if (disableAutoTransaction)
-            {
-                dbContext.Database.AutoTransactionBehavior = previousAutoTransactionBehavior;
-            }
-
-            if (enlisted)
-            {
-                await dbContext
-                    .Database.UseTransactionAsync(null, CancellationToken.None)
+                await step.ExecuteAsync(entity, stepContext, cancellationToken)
                     .ConfigureAwait(false);
             }
         }

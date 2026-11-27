@@ -46,7 +46,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
-    public async Task LoadEntitiesAsync_HandlesSinglePkCompositePkValueConvertersIgnoredFiltersAndTpcIsolation()
+    public async Task LoadEntitiesKeyedAsync_HandlesSinglePkCompositePkValueConvertersIgnoredFiltersAndTpcIsolation()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await using var context = CreateDbContext(db.MigratorConnectionString);
@@ -123,60 +123,56 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         );
 
         // Empty PK list fast-returns empty without querying.
-        var empty = await executor.LoadEntitiesAsync(context, uow, typeof(SinglePkItem), []);
+        var empty = await executor.LoadEntitiesKeyedAsync(context, uow, typeof(SinglePkItem), []);
         empty.Should().BeEmpty();
         context.Database.CurrentTransaction.Should().BeNull();
 
         // Single PK with ValueConverter, custom column name, IgnoreQueryFilters, and AsNoTracking.
-        var loadedSingle = await executor.LoadEntitiesAsync(
+        var loadedSingle = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
             typeof(SinglePkItem),
-            [
-                [key3.Value],
-                [key1.Value],
-            ]
+            [("k3", [key3.Value]), ("k1", [key1.Value])]
         );
         context.Database.CurrentTransaction.Should().BeNull();
         context.ChangeTracker.Entries().Should().BeEmpty();
 
         loadedSingle.Should().HaveCount(2);
         loadedSingle
-            .Cast<SinglePkItem>()
+            .Select(x => (SinglePkItem)x.Entity)
             .Select(x => (x.Id, x.Label, x.IsHidden))
             .Should()
             .Equal((key1, "first", false), (key3, "third", true));
 
         // Composite PK with ValueConverter and custom column names: must not match cross-product.
-        var loadedComposite = await executor.LoadEntitiesAsync(
+        var loadedComposite = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
             typeof(CompositePkItem),
-            [
-                ["B", 2],
-                ["A", 1],
-            ]
+            [("B-2", ["B", 2]), ("A-1", ["A", 1])]
         );
         context.Database.CurrentTransaction.Should().BeNull();
 
         loadedComposite.Should().HaveCount(2);
         loadedComposite
-            .Cast<CompositePkItem>()
+            .Select(x => (CompositePkItem)x.Entity)
             .Select(x => (x.Partition.Value, x.Sequence, x.Note))
             .Should()
             .Equal(("A", 1, "A-1"), ("B", 2, "B-2"));
 
         // TPC concrete-table isolation: PK 42 exists in both TpcAlpha and TpcBeta.
-        var loadedAlpha = await executor.LoadEntitiesAsync(
+        var loadedAlpha = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
             typeof(TpcAlpha),
-            [
-                [42],
-            ]
+            [("alpha-42", [42])]
         );
         loadedAlpha.Should().ContainSingle();
-        loadedAlpha[0].Should().BeOfType<TpcAlpha>().Which.AlphaPayload.Should().Be("alpha-42");
+        loadedAlpha[0]
+            .Entity.Should()
+            .BeOfType<TpcAlpha>()
+            .Which.AlphaPayload.Should()
+            .Be("alpha-42");
 
         await uow.CommitAsync();
     }
@@ -288,7 +284,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
-    public async Task LoadEntitiesAsync_CompositePk_EmitsIdenticalParameterizedSqlAcrossBatchesWithoutCrossProduct()
+    public async Task LoadEntitiesKeyedAsync_CompositePk_EmitsIdenticalParameterizedSqlAcrossBatchesWithoutCrossProduct()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
@@ -370,33 +366,26 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
             TimeSpan.FromSeconds(5)
         );
 
-        var batch1 = await executor.LoadEntitiesAsync(
+        var batch1 = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
             typeof(CompositePkItem),
-            [
-                ["B", 2],
-                ["A", 1],
-            ]
+            [("B-2", ["B", 2]), ("A-1", ["A", 1])]
         );
         batch1
-            .Cast<CompositePkItem>()
+            .Select(x => (CompositePkItem)x.Entity)
             .Select(x => (x.Partition.Value, x.Sequence, x.Note))
             .Should()
             .Equal(("A", 1, "A-1"), ("B", 2, "B-2"));
 
-        var batch2 = await executor.LoadEntitiesAsync(
+        var batch2 = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
             typeof(CompositePkItem),
-            [
-                ["E", 30],
-                ["C", 10],
-                ["D", 20],
-            ]
+            [("E-30", ["E", 30]), ("C-10", ["C", 10]), ("D-20", ["D", 20])]
         );
         batch2
-            .Cast<CompositePkItem>()
+            .Select(x => (CompositePkItem)x.Entity)
             .Select(x => (x.Partition.Value, x.Sequence, x.Note))
             .Should()
             .Equal(("C", 10, "C-10"), ("D", 20, "D-20"), ("E", 30, "E-30"));
@@ -541,13 +530,11 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 uow.HasCallerTransaction.Should().BeTrue();
                 uow.Transaction.Should().BeNull();
 
-                var loaded = await executor.LoadEntitiesAsync(
+                var loaded = await executor.LoadEntitiesKeyedAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    [
-                        [key1.Value],
-                    ]
+                    [("k1", [key1.Value])]
                 );
                 loaded.Should().ContainSingle();
 
@@ -555,7 +542,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    loaded,
+                    loaded.Select(x => x.Entity).ToArray(),
                     stepContext
                 );
 
@@ -587,20 +574,18 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 )
             )
             {
-                var loaded = await executor.LoadEntitiesAsync(
+                var loaded = await executor.LoadEntitiesKeyedAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    [
-                        [key1.Value],
-                    ]
+                    [("k1", [key1.Value])]
                 );
 
                 await executor.ExecuteStepsAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    loaded,
+                    loaded.Select(x => x.Entity).ToArray(),
                     stepContext
                 );
 
@@ -624,20 +609,18 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 )
             )
             {
-                var loaded = await executor.LoadEntitiesAsync(
+                var loaded = await executor.LoadEntitiesKeyedAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    [
-                        [key1.Value],
-                    ]
+                    [("k1", [key1.Value])]
                 );
 
                 await executor.ExecuteStepsAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    loaded,
+                    loaded.Select(x => x.Entity).ToArray(),
                     stepContext
                 );
 
@@ -664,13 +647,11 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 )
             )
             {
-                var loaded = await failingExecutor.LoadEntitiesAsync(
+                var loaded = await failingExecutor.LoadEntitiesKeyedAsync(
                     context,
                     uow,
                     typeof(SinglePkItem),
-                    [
-                        [key1.Value],
-                    ]
+                    [("k1", [key1.Value])]
                 );
 
                 var act = () =>
@@ -678,7 +659,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                         context,
                         uow,
                         typeof(SinglePkItem),
-                        loaded,
+                        loaded.Select(x => x.Entity).ToArray(),
                         stepContext
                     );
                 await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("step boom");

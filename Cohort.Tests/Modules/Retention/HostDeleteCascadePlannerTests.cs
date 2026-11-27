@@ -472,7 +472,7 @@ public sealed class HostDeleteCascadePlannerTests
             ),
         };
 
-        var plans = HostDeleteCascadePlanner.Plan([entityA], registry, edges);
+        var plans = HostDeleteCascadePlanner.Plan([entityA, entityC], registry, edges);
 
         // Discovers B (1 hop), C (1 hop), A via B (2 hops), D via B (2 hops), D via C (2 hops),
         // and C via B -> A (3 hops), D via B -> A -> C (4 hops) — all finite with no infinite loop.
@@ -503,6 +503,155 @@ public sealed class HostDeleteCascadePlannerTests
                 && p.Hops[0].ChildTable == "table_c"
                 && p.Hops[1].ChildTable == "table_d"
             );
+
+        // Every path from entityA starts inside the {table_a, table_b} multi-table SCC and carries
+        // its sorted CycleEdges: (table_a -> table_b), then (table_b -> table_a).
+        foreach (var path in plans[_idA])
+        {
+            path.CycleEdges.Should().HaveCount(2);
+            path.CycleEdges[0].ParentSchema.Should().Be("public");
+            path.CycleEdges[0].ParentTable.Should().Be("table_a");
+            path.CycleEdges[0].ChildSchema.Should().Be("public");
+            path.CycleEdges[0].ChildTable.Should().Be("table_b");
+            path.CycleEdges[0].ChildColumns.Should().Equal("a_id");
+            path.CycleEdges[0].ParentColumns.Should().Equal("id");
+            path.CycleEdges[0].IsSelfReference.Should().BeFalse();
+
+            path.CycleEdges[1].ParentSchema.Should().Be("public");
+            path.CycleEdges[1].ParentTable.Should().Be("table_b");
+            path.CycleEdges[1].ChildSchema.Should().Be("public");
+            path.CycleEdges[1].ChildTable.Should().Be("table_a");
+            path.CycleEdges[1].ChildColumns.Should().Equal("b_id");
+            path.CycleEdges[1].ParentColumns.Should().Equal("id");
+            path.CycleEdges[1].IsSelfReference.Should().BeFalse();
+        }
+
+        // Acyclic planning from entityC produces entityC -> entityD with empty CycleEdges.
+        var acyclicPath = plans[_idC].Should().ContainSingle().Subject;
+        acyclicPath.DescendantEntity.EntityId.Should().Be(_idD);
+        acyclicPath.Hops.Select(h => h.ChildTable).Should().Equal("table_d");
+        acyclicPath.CycleEdges.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Planner_collects_deduplicated_sorted_cycle_edges_across_prefix_self_ref_and_multiple_sccs()
+    {
+        var root = PlainEntity(_idA, "root", "public", "root_table");
+        var leaf = PlainEntity(_idB, "leaf", "public", "scc2_y");
+        var registry = new FakeRetentionRegistry(root, leaf);
+
+        var edges = new[]
+        {
+            // Prefix into SCC1 {scc1_a, scc1_b}
+            Edge(
+                1,
+                "fk_scc1a_root",
+                "public",
+                "scc1_a",
+                ["root_id"],
+                "public",
+                "root_table",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            // SCC1 edges (including a duplicate constraint with same columns and a self-ref)
+            Edge(
+                2,
+                "fk_scc1b_scc1a_1",
+                "public",
+                "scc1_b",
+                ["a_id"],
+                "public",
+                "scc1_a",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_scc1b_scc1a_dup",
+                "public",
+                "scc1_b",
+                ["a_id"],
+                "public",
+                "scc1_a",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                4,
+                "fk_scc1a_scc1b",
+                "public",
+                "scc1_a",
+                ["b_id"],
+                "public",
+                "scc1_b",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                5,
+                "fk_scc1a_self",
+                "public",
+                "scc1_a",
+                ["parent_id"],
+                "public",
+                "scc1_a",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            // Bridge from SCC1 to SCC2 {scc2_x, scc2_y}
+            Edge(
+                6,
+                "fk_scc2x_scc1b",
+                "public",
+                "scc2_x",
+                ["b_id"],
+                "public",
+                "scc1_b",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            // SCC2 edges
+            Edge(
+                7,
+                "fk_scc2y_scc2x",
+                "public",
+                "scc2_y",
+                ["x_id"],
+                "public",
+                "scc2_x",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                8,
+                "fk_scc2x_scc2y",
+                "public",
+                "scc2_x",
+                ["y_id"],
+                "public",
+                "scc2_y",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([root], registry, edges);
+
+        plans[_idA].Should().NotBeEmpty();
+        foreach (var path in plans[_idA])
+        {
+            // Merged, deduplicated, and sorted by (ParentSchema, ParentTable, ChildSchema, ...)
+            path.CycleEdges.Select(e => (e.ParentTable, e.ChildTable, e.IsSelfReference))
+                .Should()
+                .Equal(
+                    ("scc1_a", "scc1_a", true),
+                    ("scc1_a", "scc1_b", false),
+                    ("scc1_b", "scc1_a", false),
+                    ("scc2_x", "scc2_y", false),
+                    ("scc2_y", "scc2_x", false)
+                );
+        }
     }
 
     [Fact]
@@ -545,16 +694,19 @@ public sealed class HostDeleteCascadePlannerTests
         directSelf.Hops[0].ChildTable.Should().Be("nodes");
         directSelf.Hops[0].ParentTable.Should().Be("nodes");
         directSelf.Hops[0].IsSelfReference.Should().BeTrue();
+        directSelf.CycleEdges.Should().BeEmpty();
 
         plans[_idA].Should().HaveCount(2);
         plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
         plans[_idA][0].Hops.Should().ContainSingle();
         plans[_idA][0].Hops[0].IsSelfReference.Should().BeFalse();
+        plans[_idA][0].CycleEdges.Should().BeEmpty();
 
         plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idB);
         plans[_idA][1].Hops.Should().HaveCount(2);
         plans[_idA][1].Hops[0].IsSelfReference.Should().BeFalse();
         plans[_idA][1].Hops[1].IsSelfReference.Should().BeTrue();
+        plans[_idA][1].CycleEdges.Should().BeEmpty();
     }
 
     // --- HostDeleteGuardService unit tests ---
@@ -576,7 +728,15 @@ public sealed class HostDeleteCascadePlannerTests
     public async Task Service_empty_rows_validates_tenancy_invokes_delete_once_and_skips_store_and_rules()
     {
         var entity = PlainEntity(_idA, "cat-a", "public", "items");
-        var singleHarness = CreateServiceWithoutRuleProvider(SingleTenantOptions(), [entity]);
+        var singleRuleProvider = new FakeRetentionRuleProvider(_ => new RetentionRule(
+            RetentionPeriod.Zero,
+            RetentionStrategy.Purge
+        ));
+        var singleHarness = CreateService(
+            SingleTenantOptions(),
+            [entity],
+            ruleProvider: singleRuleProvider
+        );
 
         var deleteRuns = 0;
         var outcome = await singleHarness.Service.ExecuteAsync([], _ =>
@@ -589,6 +749,7 @@ public sealed class HostDeleteCascadePlannerTests
         deleteRuns.Should().Be(1);
         singleHarness.Readiness.Calls.Should().Be(1);
         singleHarness.Store.Calls.Should().BeEmpty();
+        singleRuleProvider.ReceivedContexts.Should().BeEmpty();
 
         var invalidSingle = () =>
             singleHarness.Service.ExecuteAsync(
@@ -598,7 +759,15 @@ public sealed class HostDeleteCascadePlannerTests
             );
         await invalidSingle.Should().ThrowAsync<ArgumentException>();
 
-        var multiHarness = CreateServiceWithoutRuleProvider(MultiTenantOptions(), [entity]);
+        var multiRuleProvider = new FakeRetentionRuleProvider(_ => new RetentionRule(
+            RetentionPeriod.Zero,
+            RetentionStrategy.Purge
+        ));
+        var multiHarness = CreateService(
+            MultiTenantOptions(),
+            [entity],
+            ruleProvider: multiRuleProvider
+        );
         var invalidMulti = () =>
             multiHarness.Service.ExecuteAsync(
                 [],
@@ -619,6 +788,7 @@ public sealed class HostDeleteCascadePlannerTests
         );
         multiOutcome.Should().Be(HostDeleteOutcome.Executed);
         multiRuns.Should().Be(1);
+        multiRuleProvider.ReceivedContexts.Should().BeEmpty();
     }
 
     [Fact]
@@ -627,12 +797,20 @@ public sealed class HostDeleteCascadePlannerTests
         var entity = PlainEntity(_idA, "cat-a", "public", "items");
         var harness = CreateServiceWithoutRuleProvider(SingleTenantOptions(), [entity]);
 
-        var act = () =>
+        var actEmpty = () => harness.Service.ExecuteAsync([], _ => Task.CompletedTask);
+
+        await actEmpty
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*IRetentionRuleProvider*");
+
+        var actNonEmpty = () =>
             harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 1)], _ =>
                 Task.CompletedTask
             );
 
-        await act.Should()
+        await actNonEmpty
+            .Should()
             .ThrowAsync<InvalidOperationException>()
             .WithMessage("*IRetentionRuleProvider*");
     }
@@ -913,6 +1091,519 @@ public sealed class HostDeleteCascadePlannerTests
         ruleProvider.ReceivedContexts.Last().Tenant.Should().BeNull();
     }
 
+    [Fact]
+    public async Task Service_multi_tenant_tenantless_parent_cascading_to_tenanted_child_uses_cached_per_tenant_legal_min_callback()
+    {
+        var tenantlessParent = PlainEntity(_idA, "parent-cat", "public", "parents");
+        var tenantedChild = MultiTenantEntity(_idB, "child-cat", "public", "children");
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_parent",
+                "public",
+                "children",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "parent-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(5)
+                ),
+                "child-cat" when ctx.Tenant?.Id == _tenant1 => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                ),
+                "child-cat" when ctx.Tenant?.Id == _tenant2 => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.Zero
+                ),
+                _ => throw new InvalidOperationException(
+                    $"Unexpected rule resolution: category={ctx.Category}, tenant={ctx.Tenant?.Id}"
+                ),
+            }
+        );
+
+        var harness = CreateService(
+            MultiTenantOptions(timeZone: "Europe/London"),
+            [tenantlessParent, tenantedChild],
+            edges: edges,
+            ruleProvider: ruleProvider
+        );
+
+        await harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 1)], _ =>
+            Task.CompletedTask
+        );
+
+        // Tenanted descendant was NOT eagerly resolved with Tenant == null.
+        ruleProvider
+            .ReceivedContexts.Should()
+            .ContainSingle(c => c.Category == "parent-cat" && c.Tenant == null);
+        ruleProvider.ReceivedContexts.Should().NotContain(c => c.Category == "child-cat");
+
+        var call = harness.Store.Calls.Should().ContainSingle().Subject;
+        var target = call.Targets.Should().ContainSingle().Subject;
+        target.ResolveTenantLegalMinCutoff.Should().BeNull();
+
+        var cascadeTarget = target.CascadeTargets.Should().ContainSingle().Subject;
+        cascadeTarget.DescendantEntity.EntityId.Should().Be(_idB);
+        cascadeTarget.LegalMinCutoff.Should().BeNull();
+        cascadeTarget.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+
+        var londonTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+        var expectedTenant1Cutoff = new HostDeleteLegalMinCutoff(
+            CalendarCutoff.Compute(_fixedNow, RetentionPeriod.FromDays(30), londonTz),
+            CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(30), londonTz)
+        );
+
+        var cutoff1First = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        var cutoff1Second = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        var cutoff2First = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+            _tenant2,
+            CancellationToken.None
+        );
+        var cutoff2Second = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+            _tenant2,
+            CancellationToken.None
+        );
+
+        cutoff1First.Should().Be(expectedTenant1Cutoff);
+        cutoff1Second.Should().Be(expectedTenant1Cutoff);
+        cutoff2First.Should().BeNull();
+        cutoff2Second.Should().BeNull();
+
+        // Memoised per (EntityId, TenantId): each tenant was resolved exactly once.
+        ruleProvider
+            .ReceivedContexts.Where(c => c.Category == "child-cat")
+            .Select(c => c.Tenant!.Id)
+            .Should()
+            .Equal(_tenant1, _tenant2);
+    }
+
+    [Fact]
+    public async Task Service_populates_fallback_subtype_targets_for_dual_marked_tph_base_with_per_tenant_and_eager_cutoffs()
+    {
+        var tphBase = new RetainedEntityMetadata(
+            typeof(HierarchyBase),
+            _idA,
+            "tph-base-cat",
+            "tph_items",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table("public", "tph_items")],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: ["Base"]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        // Register derived subtypes in reverse EntityId order to verify deterministic sorting.
+        var tphDerivedTenanted = new RetainedEntityMetadata(
+            typeof(HierarchyDerivedTwo),
+            _idC,
+            "tph-derived-tenanted-cat",
+            "tph_items",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table("public", "tph_items", TenantColumn())],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: ["DerivedTwo"]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var tphDerivedTenantless = new RetainedEntityMetadata(
+            typeof(HierarchyDerivedOne),
+            _idB,
+            "tph-derived-tenantless-cat",
+            "tph_items",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table("public", "tph_items")],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: ["DerivedOne"]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var derivedChild = PlainEntity(_idD, "derived-child-cat", "public", "derived_children");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_tph",
+                "public",
+                "derived_children",
+                ["tph_id"],
+                "public",
+                "tph_items",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "tph-base-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(5)
+                ),
+                "tph-derived-tenantless-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(14)
+                ),
+                "tph-derived-tenanted-cat" when ctx.Tenant?.Id == _tenant1 => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(60)
+                ),
+                "derived-child-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(3)
+                ),
+                _ => throw new InvalidOperationException(
+                    $"Unexpected rule resolution: category={ctx.Category}, tenant={ctx.Tenant?.Id}"
+                ),
+            }
+        );
+
+        var harness = CreateService(
+            MultiTenantOptions(),
+            [tphBase, tphDerivedTenanted, tphDerivedTenantless, derivedChild],
+            edges: edges,
+            ruleProvider: ruleProvider
+        );
+
+        await harness.Service.ExecuteAsync([RetainedRow.ForKey(_idA, null, 77)], _ =>
+            Task.CompletedTask
+        );
+
+        // Tenanted derived subtype was not eagerly resolved with Tenant == null.
+        ruleProvider
+            .ReceivedContexts.Should()
+            .NotContain(c => c.Category == "tph-derived-tenanted-cat");
+
+        var target = harness
+            .Store.Calls.Should()
+            .ContainSingle()
+            .Subject.Targets.Should()
+            .ContainSingle()
+            .Subject;
+        target.FallbackSubtypeTargets.Should().NotBeNull();
+        target.FallbackSubtypeTargets!.Select(f => f.Entity.EntityId).Should().Equal(_idB, _idC);
+
+        // Tenantless derived subtype (_idB): eager cutoff, null TenantId, cascade targets planned.
+        var subTenantless = target.FallbackSubtypeTargets[0];
+        subTenantless.Row.EntityId.Should().Be(_idB);
+        subTenantless.Row.TenantId.Should().BeNull();
+        subTenantless.Row.KeyValues.Should().Equal(77);
+        subTenantless
+            .LegalMinCutoff.Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(14),
+                        TimeZoneInfo.Utc
+                    ),
+                    CalendarCutoff.ComputeDate(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(14),
+                        TimeZoneInfo.Utc
+                    )
+                )
+            );
+        subTenantless.ResolveTenantLegalMinCutoff.Should().BeNull();
+        subTenantless
+            .CascadeTargets.Should()
+            .ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+
+        // Tenanted derived subtype (_idC): deferred per-tenant callback, null cutoff and TenantId.
+        var subTenanted = target.FallbackSubtypeTargets[1];
+        subTenanted.Row.EntityId.Should().Be(_idC);
+        subTenanted.Row.TenantId.Should().BeNull();
+        subTenanted.Row.KeyValues.Should().Equal(77);
+        subTenanted.LegalMinCutoff.Should().BeNull();
+        subTenanted.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+        subTenanted.CascadeTargets.Should().ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+
+        var resolvedSubCutoff = await subTenanted.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        var resolvedSubCutoffAgain = await subTenanted.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        resolvedSubCutoff
+            .Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(60),
+                        TimeZoneInfo.Utc
+                    ),
+                    CalendarCutoff.ComputeDate(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(60),
+                        TimeZoneInfo.Utc
+                    )
+                )
+            );
+        resolvedSubCutoffAgain.Should().Be(resolvedSubCutoff);
+        ruleProvider
+            .ReceivedContexts.Count(c => c.Category == "tph-derived-tenanted-cat")
+            .Should()
+            .Be(1);
+    }
+
+    [Fact]
+    public async Task Service_populates_fallback_subtype_targets_for_dual_marked_tpt_base_with_effective_tenant_and_skips_non_dual_marked()
+    {
+        var baseTarget = Table("public", "tpt_base", TenantColumn());
+        var derivedTarget = Table("public", "tpt_derived", TenantColumn());
+        var derivedLink = new TptInheritanceLink(
+            "public",
+            "tpt_derived",
+            ["id"],
+            "public",
+            "tpt_base",
+            ["id"]
+        );
+
+        var tptBase = new RetainedEntityMetadata(
+            typeof(HierarchyBase),
+            _idA,
+            "tpt-base-cat",
+            "tpt_base",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Tpt,
+            PhysicalTables: [baseTarget],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [],
+                OwnedDescendantTables: [],
+                ExcludedSubtypeTables: [derivedTarget],
+                InheritanceLinks: [derivedLink],
+                AnchorTableIndex: -1,
+                TenantTableIndex: -1
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var tptDerived = new RetainedEntityMetadata(
+            typeof(HierarchyDerivedOne),
+            _idB,
+            "tpt-derived-cat",
+            "tpt_derived",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Tpt,
+            PhysicalTables: [derivedTarget, baseTarget],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [baseTarget],
+                OwnedDescendantTables: [],
+                ExcludedSubtypeTables: [],
+                InheritanceLinks: [derivedLink],
+                AnchorTableIndex: 0,
+                TenantTableIndex: 0
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var unrelatedTpt = new RetainedEntityMetadata(
+            typeof(EntityB),
+            _idC,
+            "unrelated-tpt-cat",
+            "tpt_unrelated",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Tpt,
+            PhysicalTables: [Table("public", "tpt_unrelated", TenantColumn())],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [],
+                OwnedDescendantTables: [],
+                ExcludedSubtypeTables: [],
+                InheritanceLinks: [],
+                AnchorTableIndex: -1,
+                TenantTableIndex: -1
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var derivedChild = MultiTenantEntity(
+            _idD,
+            "tpt-derived-child-cat",
+            "public",
+            "derived_children"
+        );
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_tpt_derived",
+                "public",
+                "derived_children",
+                ["derived_id"],
+                "public",
+                "tpt_derived",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "tpt-base-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(10)
+                ),
+                "tpt-derived-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(45)
+                ),
+                "tpt-derived-child-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(20)
+                ),
+                "unrelated-tpt-cat" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.Zero
+                ),
+                _ => null,
+            }
+        );
+
+        var harness = CreateService(
+            MultiTenantOptions(),
+            [tptBase, tptDerived, unrelatedTpt, derivedChild],
+            edges: edges,
+            ruleProvider: ruleProvider
+        );
+
+        await harness.Service.ExecuteAsync(
+            [RetainedRow.ForKey(_idA, _tenant1, 99), RetainedRow.ForKey(_idC, _tenant1, 100)],
+            _ => Task.CompletedTask
+        );
+
+        var targets = harness.Store.Calls.Should().ContainSingle().Subject.Targets;
+        targets.Should().HaveCount(2);
+
+        // Dual-marked TPT base gets its derived subtype fallback with eager cutoff and cascades.
+        var baseTargetRow = targets[0];
+        var fallback = baseTargetRow.FallbackSubtypeTargets.Should().ContainSingle().Subject;
+        fallback.Entity.EntityId.Should().Be(_idB);
+        fallback.Row.EntityId.Should().Be(_idB);
+        fallback.Row.TenantId.Should().Be(_tenant1);
+        fallback.Row.KeyValues.Should().Equal(99);
+        fallback
+            .LegalMinCutoff.Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(45),
+                        TimeZoneInfo.Utc
+                    ),
+                    CalendarCutoff.ComputeDate(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(45),
+                        TimeZoneInfo.Utc
+                    )
+                )
+            );
+        fallback.ResolveTenantLegalMinCutoff.Should().BeNull();
+        fallback.CascadeTargets.Should().ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+
+        // Non-dual-marked TPT entity has no FallbackSubtypeTargets.
+        targets[1].FallbackSubtypeTargets.Should().BeNull();
+    }
+
     // --- Helpers & hand-written fakes ---
 
     private sealed record ServiceHarness(
@@ -1141,6 +1832,12 @@ public sealed class HostDeleteCascadePlannerTests
     private sealed class EntityA;
 
     private sealed class EntityB;
+
+    private class HierarchyBase;
+
+    private sealed class HierarchyDerivedOne : HierarchyBase;
+
+    private sealed class HierarchyDerivedTwo : HierarchyBase;
 
     private sealed class FakeRetentionRegistry(IReadOnlyList<RetainedEntityMetadata> entities)
         : IRetentionRegistry

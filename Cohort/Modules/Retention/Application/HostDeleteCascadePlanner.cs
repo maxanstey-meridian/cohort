@@ -6,8 +6,12 @@ internal sealed record PlannedHostDeleteCascadePath(
     string TargetSchema,
     string TargetTable,
     IReadOnlyList<CascadePathHop> Hops,
-    RetainedEntityMetadata DescendantEntity
-);
+    RetainedEntityMetadata DescendantEntity,
+    IReadOnlyList<CascadePathHop>? CycleEdges = null
+)
+{
+    public IReadOnlyList<CascadePathHop> CycleEdges { get; init; } = CycleEdges ?? [];
+}
 
 internal static class HostDeleteCascadePlanner
 {
@@ -44,14 +48,19 @@ internal static class HostDeleteCascadePlanner
         return plans;
     }
 
-    private static Dictionary<TableKey, List<RetainedEntityMetadata>> BuildOwnedTableMap(
-        IReadOnlyList<RetainedEntityMetadata> entities
-    )
+    private static Dictionary<
+        (string Schema, string Table),
+        List<RetainedEntityMetadata>
+    > BuildOwnedTableMap(IReadOnlyList<RetainedEntityMetadata> entities)
     {
-        var map = new Dictionary<TableKey, List<RetainedEntityMetadata>>();
+        var map = new Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>>(
+            SchemaTableComparer.Instance
+        );
         foreach (var entity in entities)
         {
-            var seenForEntity = new HashSet<TableKey>();
+            var seenForEntity = new HashSet<(string Schema, string Table)>(
+                SchemaTableComparer.Instance
+            );
             foreach (var ownedTable in EnumerateOwnedTables(entity))
             {
                 if (!seenForEntity.Add(ownedTable))
@@ -83,18 +92,20 @@ internal static class HostDeleteCascadePlanner
         return map;
     }
 
-    private static IEnumerable<TableKey> EnumerateOwnedTables(RetainedEntityMetadata entity)
+    private static IEnumerable<(string Schema, string Table)> EnumerateOwnedTables(
+        RetainedEntityMetadata entity
+    )
     {
         if (entity.TptHierarchy is not null)
         {
             if (entity.Schema is not null && entity.TableName is not null)
             {
-                yield return new TableKey(entity.Schema, entity.TableName);
+                yield return (entity.Schema, entity.TableName);
             }
 
             foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
             {
-                yield return new TableKey(ownedDescendant.Schema, ownedDescendant.TableName);
+                yield return (ownedDescendant.Schema, ownedDescendant.TableName);
             }
 
             yield break;
@@ -102,15 +113,18 @@ internal static class HostDeleteCascadePlanner
 
         foreach (var physicalTable in entity.PhysicalTables)
         {
-            yield return new TableKey(physicalTable.Schema, physicalTable.TableName);
+            yield return (physicalTable.Schema, physicalTable.TableName);
         }
     }
 
-    private static Dictionary<TableKey, List<ForeignKeyEdge>> BuildIncomingCascadeEdgeIndex(
-        IReadOnlyList<ForeignKeyEdge> edges
-    )
+    private static Dictionary<
+        (string Schema, string Table),
+        List<ForeignKeyEdge>
+    > BuildIncomingCascadeEdgeIndex(IReadOnlyList<ForeignKeyEdge> edges)
     {
-        var index = new Dictionary<TableKey, List<ForeignKeyEdge>>();
+        var index = new Dictionary<(string Schema, string Table), List<ForeignKeyEdge>>(
+            SchemaTableComparer.Instance
+        );
         foreach (var edge in edges)
         {
             if (edge.DeleteAction != ForeignKeyDeleteAction.Cascade)
@@ -118,7 +132,7 @@ internal static class HostDeleteCascadePlanner
                 continue;
             }
 
-            var parentRoot = new TableKey(edge.ParentRootSchema, edge.ParentRootTable);
+            var parentRoot = (edge.ParentRootSchema, edge.ParentRootTable);
             if (!index.TryGetValue(parentRoot, out var list))
             {
                 list = [];
@@ -138,18 +152,20 @@ internal static class HostDeleteCascadePlanner
 
     private static List<PlannedHostDeleteCascadePath> PlanForEntity(
         RetainedEntityMetadata targetEntity,
-        Dictionary<TableKey, List<RetainedEntityMetadata>> ownedTableMap,
-        Dictionary<TableKey, List<ForeignKeyEdge>> incomingCascadeByParentRoot
+        Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>> ownedTableMap,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingCascadeByParentRoot
     )
     {
         var results = new List<PlannedHostDeleteCascadePath>();
-        var seenStartTables = new HashSet<TableKey>();
+        var seenStartTables = new HashSet<(string Schema, string Table)>(
+            SchemaTableComparer.Instance
+        );
         var selfOwnedTptTables = BuildSelfOwnedTptTableSet(targetEntity);
         var tptLinks = targetEntity.TptHierarchy?.InheritanceLinks ?? [];
 
         foreach (var physicalTable in targetEntity.PhysicalTables)
         {
-            var startKey = new TableKey(physicalTable.Schema, physicalTable.TableName);
+            var startKey = (physicalTable.Schema, physicalTable.TableName);
             if (!seenStartTables.Add(startKey))
             {
                 continue;
@@ -160,9 +176,21 @@ internal static class HostDeleteCascadePlanner
                 continue;
             }
 
-            var visitedTables = new HashSet<TableKey>();
-            var visitedSelfRefs = new HashSet<TableKey>();
+            var (nodeToMultiTableScc, sccCycleEdges) = ComputeMultiTableSccs(
+                startKey,
+                tptLinks,
+                selfOwnedTptTables,
+                incomingCascadeByParentRoot
+            );
+
+            var visitedTables = new HashSet<(string Schema, string Table)>(
+                SchemaTableComparer.Instance
+            );
+            var visitedSelfRefs = new HashSet<(string Schema, string Table)>(
+                SchemaTableComparer.Instance
+            );
             var currentHops = new List<CascadePathHop>();
+            var currentChildRoots = new List<(string Schema, string Table)>();
 
             foreach (var edge in directIncoming)
             {
@@ -178,9 +206,12 @@ internal static class HostDeleteCascadePlanner
                     selfOwnedTptTables,
                     ownedTableMap,
                     incomingCascadeByParentRoot,
+                    nodeToMultiTableScc,
+                    sccCycleEdges,
                     visitedTables,
                     visitedSelfRefs,
                     currentHops,
+                    currentChildRoots,
                     results
                 );
             }
@@ -190,9 +221,221 @@ internal static class HostDeleteCascadePlanner
         return results;
     }
 
-    private static HashSet<TableKey> BuildSelfOwnedTptTableSet(RetainedEntityMetadata entity)
+    private static (
+        Dictionary<(string Schema, string Table), int> NodeToScc,
+        IReadOnlyList<CascadePathHop[]> SccCycleEdges
+    ) ComputeMultiTableSccs(
+        (string Schema, string Table) startKey,
+        IReadOnlyList<TptInheritanceLink> tptLinks,
+        HashSet<(string Schema, string Table)> selfOwnedTptTables,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingCascadeByParentRoot
+    )
     {
-        var set = new HashSet<TableKey>();
+        var nextIndex = 0;
+        var indices = new Dictionary<(string Schema, string Table), int>(
+            SchemaTableComparer.Instance
+        );
+        var lowlinks = new Dictionary<(string Schema, string Table), int>(
+            SchemaTableComparer.Instance
+        );
+        var onStack = new HashSet<(string Schema, string Table)>(SchemaTableComparer.Instance);
+        var stack = new Stack<(string Schema, string Table)>();
+        var nodeToScc = new Dictionary<(string Schema, string Table), int>(
+            SchemaTableComparer.Instance
+        );
+        var multiTableSccs = new List<HashSet<(string Schema, string Table)>>();
+
+        void StrongConnect((string Schema, string Table) node)
+        {
+            indices[node] = nextIndex;
+            lowlinks[node] = nextIndex;
+            nextIndex++;
+            stack.Push(node);
+            onStack.Add(node);
+
+            if (incomingCascadeByParentRoot.TryGetValue(node, out var outgoing))
+            {
+                foreach (var edge in outgoing)
+                {
+                    if (IsSelfOwnedTptInheritanceLink(tptLinks, selfOwnedTptTables, edge))
+                    {
+                        continue;
+                    }
+
+                    var next = (edge.ChildRootSchema, edge.ChildRootTable);
+                    if (!indices.TryGetValue(next, out var nextNodeIndex))
+                    {
+                        StrongConnect(next);
+                        lowlinks[node] = Math.Min(lowlinks[node], lowlinks[next]);
+                    }
+                    else if (onStack.Contains(next))
+                    {
+                        lowlinks[node] = Math.Min(lowlinks[node], nextNodeIndex);
+                    }
+                }
+            }
+
+            if (lowlinks[node] != indices[node])
+            {
+                return;
+            }
+
+            var component = new List<(string Schema, string Table)>();
+            while (true)
+            {
+                var popped = stack.Pop();
+                onStack.Remove(popped);
+                component.Add(popped);
+                if (SchemaTableComparer.Instance.Equals(popped, node))
+                {
+                    break;
+                }
+            }
+
+            if (component.Count < 2)
+            {
+                return;
+            }
+
+            var sccId = multiTableSccs.Count;
+            var nodeSet = new HashSet<(string Schema, string Table)>(
+                component,
+                SchemaTableComparer.Instance
+            );
+            multiTableSccs.Add(nodeSet);
+            foreach (var member in nodeSet)
+            {
+                nodeToScc[member] = sccId;
+            }
+        }
+
+        StrongConnect(startKey);
+
+        if (multiTableSccs.Count == 0)
+        {
+            return (nodeToScc, []);
+        }
+
+        var sccCycleEdges = new CascadePathHop[multiTableSccs.Count][];
+        for (var sccId = 0; sccId < multiTableSccs.Count; sccId++)
+        {
+            var sccNodes = multiTableSccs[sccId];
+            var seenHops = new HashSet<CascadePathHop>(CascadePathHopComparer.Instance);
+            var cycleHops = new List<CascadePathHop>();
+
+            foreach (var parentNode in sccNodes)
+            {
+                if (!incomingCascadeByParentRoot.TryGetValue(parentNode, out var outgoing))
+                {
+                    continue;
+                }
+
+                foreach (var edge in outgoing)
+                {
+                    if (IsSelfOwnedTptInheritanceLink(tptLinks, selfOwnedTptTables, edge))
+                    {
+                        continue;
+                    }
+
+                    var childNode = (edge.ChildRootSchema, edge.ChildRootTable);
+                    if (!sccNodes.Contains(childNode))
+                    {
+                        continue;
+                    }
+
+                    var isSelfRef = SchemaTableComparer.Instance.Equals(childNode, parentNode);
+                    var hop = CreateHop(edge, isSelfRef);
+                    if (seenHops.Add(hop))
+                    {
+                        cycleHops.Add(hop);
+                    }
+                }
+            }
+
+            cycleHops.Sort(CompareCycleEdgeHops);
+            sccCycleEdges[sccId] = cycleHops.ToArray();
+        }
+
+        return (nodeToScc, sccCycleEdges);
+    }
+
+    private static CascadePathHop[] CollectCycleEdgesForPath(
+        (string Schema, string Table) startKey,
+        List<(string Schema, string Table)> currentChildRoots,
+        Dictionary<(string Schema, string Table), int> nodeToMultiTableScc,
+        IReadOnlyList<CascadePathHop[]> sccCycleEdges
+    )
+    {
+        if (nodeToMultiTableScc.Count == 0)
+        {
+            return [];
+        }
+
+        var singleSccId = -1;
+        HashSet<int>? multipleSccIds = null;
+
+        void RecordNode((string Schema, string Table) node)
+        {
+            if (!nodeToMultiTableScc.TryGetValue(node, out var sccId))
+            {
+                return;
+            }
+
+            if (singleSccId == -1)
+            {
+                singleSccId = sccId;
+                return;
+            }
+
+            if (multipleSccIds is null)
+            {
+                if (sccId == singleSccId)
+                {
+                    return;
+                }
+
+                multipleSccIds = [singleSccId, sccId];
+                return;
+            }
+
+            multipleSccIds.Add(sccId);
+        }
+
+        RecordNode(startKey);
+        for (var i = 0; i < currentChildRoots.Count; i++)
+        {
+            RecordNode(currentChildRoots[i]);
+        }
+
+        if (singleSccId == -1)
+        {
+            return [];
+        }
+
+        if (multipleSccIds is null)
+        {
+            return sccCycleEdges[singleSccId];
+        }
+
+        var merged = new HashSet<CascadePathHop>(CascadePathHopComparer.Instance);
+        foreach (var sccId in multipleSccIds)
+        {
+            foreach (var hop in sccCycleEdges[sccId])
+            {
+                merged.Add(hop);
+            }
+        }
+
+        var sorted = merged.ToList();
+        sorted.Sort(CompareCycleEdgeHops);
+        return sorted.ToArray();
+    }
+
+    private static HashSet<(string Schema, string Table)> BuildSelfOwnedTptTableSet(
+        RetainedEntityMetadata entity
+    )
+    {
+        var set = new HashSet<(string Schema, string Table)>(SchemaTableComparer.Instance);
         if (entity.TptHierarchy is null)
         {
             return set;
@@ -200,33 +443,36 @@ internal static class HostDeleteCascadePlanner
 
         if (entity.Schema is not null && entity.TableName is not null)
         {
-            set.Add(new TableKey(entity.Schema, entity.TableName));
+            set.Add((entity.Schema, entity.TableName));
         }
 
         foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
         {
-            set.Add(new TableKey(ownedDescendant.Schema, ownedDescendant.TableName));
+            set.Add((ownedDescendant.Schema, ownedDescendant.TableName));
         }
 
         return set;
     }
 
     private static void WalkCascadePath(
-        TableKey startKey,
+        (string Schema, string Table) startKey,
         ForeignKeyEdge edge,
         IReadOnlyList<TptInheritanceLink> tptLinks,
-        HashSet<TableKey> selfOwnedTptTables,
-        Dictionary<TableKey, List<RetainedEntityMetadata>> ownedTableMap,
-        Dictionary<TableKey, List<ForeignKeyEdge>> incomingCascadeByParentRoot,
-        HashSet<TableKey> visitedTables,
-        HashSet<TableKey> visitedSelfRefs,
+        HashSet<(string Schema, string Table)> selfOwnedTptTables,
+        Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>> ownedTableMap,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingCascadeByParentRoot,
+        Dictionary<(string Schema, string Table), int> nodeToMultiTableScc,
+        IReadOnlyList<CascadePathHop[]> sccCycleEdges,
+        HashSet<(string Schema, string Table)> visitedTables,
+        HashSet<(string Schema, string Table)> visitedSelfRefs,
         List<CascadePathHop> currentHops,
+        List<(string Schema, string Table)> currentChildRoots,
         List<PlannedHostDeleteCascadePath> results
     )
     {
-        var childRoot = new TableKey(edge.ChildRootSchema, edge.ChildRootTable);
-        var parentRoot = new TableKey(edge.ParentRootSchema, edge.ParentRootTable);
-        var isSelfRef = childRoot == parentRoot;
+        var childRoot = (edge.ChildRootSchema, edge.ChildRootTable);
+        var parentRoot = (edge.ParentRootSchema, edge.ParentRootTable);
+        var isSelfRef = SchemaTableComparer.Instance.Equals(childRoot, parentRoot);
 
         bool addedToVisitedTables;
         var addedToVisitedSelfRefs = false;
@@ -252,11 +498,18 @@ internal static class HostDeleteCascadePlanner
         }
 
         currentHops.Add(CreateHop(edge, isSelfRef));
+        currentChildRoots.Add(childRoot);
         try
         {
             if (ownedTableMap.TryGetValue(childRoot, out var owners))
             {
                 var hopSnapshot = currentHops.ToArray();
+                var cycleEdges = CollectCycleEdgesForPath(
+                    startKey,
+                    currentChildRoots,
+                    nodeToMultiTableScc,
+                    sccCycleEdges
+                );
                 foreach (var descendantEntity in owners)
                 {
                     results.Add(
@@ -264,7 +517,8 @@ internal static class HostDeleteCascadePlanner
                             startKey.Schema,
                             startKey.Table,
                             hopSnapshot,
-                            descendantEntity
+                            descendantEntity,
+                            cycleEdges
                         )
                     );
                 }
@@ -291,9 +545,12 @@ internal static class HostDeleteCascadePlanner
                     selfOwnedTptTables,
                     ownedTableMap,
                     incomingCascadeByParentRoot,
+                    nodeToMultiTableScc,
+                    sccCycleEdges,
                     visitedTables,
                     visitedSelfRefs,
                     currentHops,
+                    currentChildRoots,
                     results
                 );
             }
@@ -301,6 +558,7 @@ internal static class HostDeleteCascadePlanner
         finally
         {
             currentHops.RemoveAt(currentHops.Count - 1);
+            currentChildRoots.RemoveAt(currentChildRoots.Count - 1);
             if (addedToVisitedTables)
             {
                 visitedTables.Remove(childRoot);
@@ -326,7 +584,7 @@ internal static class HostDeleteCascadePlanner
 
     private static bool IsSelfOwnedTptInheritanceLink(
         IReadOnlyList<TptInheritanceLink> links,
-        HashSet<TableKey> selfOwnedTptTables,
+        HashSet<(string Schema, string Table)> selfOwnedTptTables,
         ForeignKeyEdge edge
     )
     {
@@ -335,7 +593,7 @@ internal static class HostDeleteCascadePlanner
             return false;
         }
 
-        var childRoot = new TableKey(edge.ChildRootSchema, edge.ChildRootTable);
+        var childRoot = (edge.ChildRootSchema, edge.ChildRootTable);
         if (!selfOwnedTptTables.Contains(childRoot))
         {
             return false;
@@ -345,10 +603,18 @@ internal static class HostDeleteCascadePlanner
         {
             var link = links[i];
             if (
-                string.Equals(edge.ChildSchema, link.ChildSchema, StringComparison.Ordinal)
-                && string.Equals(edge.ChildTable, link.ChildTable, StringComparison.Ordinal)
-                && string.Equals(edge.ParentSchema, link.ParentSchema, StringComparison.Ordinal)
-                && string.Equals(edge.ParentTable, link.ParentTable, StringComparison.Ordinal)
+                SchemaTableComparer.Equals(
+                    edge.ChildSchema,
+                    edge.ChildTable,
+                    link.ChildSchema,
+                    link.ChildTable
+                )
+                && SchemaTableComparer.Equals(
+                    edge.ParentSchema,
+                    edge.ParentTable,
+                    link.ParentSchema,
+                    link.ParentTable
+                )
                 && ColumnsEqual(edge.ChildColumns, link.ChildPkColumns)
                 && ColumnsEqual(edge.ParentColumns, link.ParentPkColumns)
             )
@@ -405,6 +671,47 @@ internal static class HostDeleteCascadePlanner
         }
 
         return left.ConstraintOid.CompareTo(right.ConstraintOid);
+    }
+
+    private static int CompareCycleEdgeHops(CascadePathHop left, CascadePathHop right)
+    {
+        var cmp = StringComparer.Ordinal.Compare(left.ParentSchema, right.ParentSchema);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = StringComparer.Ordinal.Compare(left.ParentTable, right.ParentTable);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = StringComparer.Ordinal.Compare(left.ChildSchema, right.ChildSchema);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = StringComparer.Ordinal.Compare(left.ChildTable, right.ChildTable);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = CompareStringLists(left.ChildColumns, right.ChildColumns);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = CompareStringLists(left.ParentColumns, right.ParentColumns);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        return left.IsSelfReference.CompareTo(right.IsSelfReference);
     }
 
     private static int ComparePlannedPaths(
@@ -499,28 +806,58 @@ internal static class HostDeleteCascadePlanner
         return left.Count.CompareTo(right.Count);
     }
 
-    private readonly struct TableKey(string schema, string table) : IEquatable<TableKey>
+    private sealed class CascadePathHopComparer : IEqualityComparer<CascadePathHop>
     {
-        public string Schema { get; } = schema;
+        public static readonly CascadePathHopComparer Instance = new();
 
-        public string Table { get; } = table;
-
-        public bool Equals(TableKey other) =>
-            string.Equals(Schema, other.Schema, StringComparison.Ordinal)
-            && string.Equals(Table, other.Table, StringComparison.Ordinal);
-
-        public override bool Equals(object? obj) => obj is TableKey other && Equals(other);
-
-        public override int GetHashCode()
+        public bool Equals(CascadePathHop? x, CascadePathHop? y)
         {
-            var hash = new HashCode();
-            hash.Add(Schema, StringComparer.Ordinal);
-            hash.Add(Table, StringComparer.Ordinal);
-            return hash.ToHashCode();
+            if (ReferenceEquals(x, y))
+            {
+                return true;
+            }
+
+            if (x is null || y is null)
+            {
+                return false;
+            }
+
+            return SchemaTableComparer.Equals(
+                    x.ChildSchema,
+                    x.ChildTable,
+                    y.ChildSchema,
+                    y.ChildTable
+                )
+                && SchemaTableComparer.Equals(
+                    x.ParentSchema,
+                    x.ParentTable,
+                    y.ParentSchema,
+                    y.ParentTable
+                )
+                && x.IsSelfReference == y.IsSelfReference
+                && ColumnsEqual(x.ChildColumns, y.ChildColumns)
+                && ColumnsEqual(x.ParentColumns, y.ParentColumns);
         }
 
-        public static bool operator ==(TableKey left, TableKey right) => left.Equals(right);
+        public int GetHashCode(CascadePathHop obj)
+        {
+            var hash = new HashCode();
+            hash.Add(obj.ChildSchema, StringComparer.Ordinal);
+            hash.Add(obj.ChildTable, StringComparer.Ordinal);
+            hash.Add(obj.ParentSchema, StringComparer.Ordinal);
+            hash.Add(obj.ParentTable, StringComparer.Ordinal);
+            hash.Add(obj.IsSelfReference);
+            foreach (var col in obj.ChildColumns)
+            {
+                hash.Add(col, StringComparer.Ordinal);
+            }
 
-        public static bool operator !=(TableKey left, TableKey right) => !left.Equals(right);
+            foreach (var col in obj.ParentColumns)
+            {
+                hash.Add(col, StringComparer.Ordinal);
+            }
+
+            return hash.ToHashCode();
+        }
     }
 }

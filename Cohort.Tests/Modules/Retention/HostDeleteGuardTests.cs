@@ -4,6 +4,8 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -67,6 +69,25 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     );
     private static readonly Guid _tptOwnedBaseEntityId = Guid.Parse(
         "6a000000-0000-0000-0000-000000000010"
+    );
+    private static readonly Guid _mtParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000012"
+    );
+    private static readonly Guid _cycAEntityId = Guid.Parse("6a000000-0000-0000-0000-000000000014");
+    private static readonly Guid _dualTphBaseEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000016"
+    );
+    private static readonly Guid _dualTptBaseEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000018"
+    );
+    private static readonly Guid _dualTptMtBaseEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000001a"
+    );
+    private static readonly Guid _orderParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000001c"
+    );
+    private static readonly Guid _cycTptAEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000001f"
     );
 
     [Fact]
@@ -1424,6 +1445,1071 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         (await scenario.Context.Set<TptOwnedChild>().AsNoTracking().CountAsync()).Should().Be(0);
     }
 
+    [Fact]
+    public async Task MultiTenant_tenantless_parent_cascading_to_tenanted_children_with_ValueConverter_enforces_per_tenant_LegalMin()
+    {
+        var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000101");
+        var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000102");
+        var received = new ConcurrentQueue<RetentionResolutionContext>();
+
+        var provider = new DelegateRuleProvider(ctx =>
+        {
+            received.Enqueue(ctx);
+            if (ctx.Category == "hd-mt-parent")
+            {
+                return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+            }
+
+            if (ctx.Category == "hd-mt-child")
+            {
+                if (ctx.Tenant?.Id == tenantA)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(30)
+                    );
+                }
+
+                if (ctx.Tenant?.Id == tenantB)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(90)
+                    );
+                }
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+        await using var scenario = await CreateFixedClockScenarioAsync<MtCascadeDbContext>(
+            provider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                var oldAnchor = _fixedNow.AddDays(-120);
+                // Parent 1: tenantA child inside 30d LegalMin (-10d), tenantB child past 90d
+                // (-100d) -> Protected
+                // Parent 2: tenantA child past 30d (-45d), tenantB child inside 90d (-45d) ->
+                // Protected
+                // Parent 3: tenantA child past 30d (-45d), tenantB child past 90d (-100d) ->
+                // Executed
+                ctx.Set<MtTenantlessParent>()
+                    .AddRange([
+                        new MtTenantlessParent { Id = 1, Anchor = oldAnchor },
+                        new MtTenantlessParent { Id = 2, Anchor = oldAnchor },
+                        new MtTenantlessParent { Id = 3, Anchor = oldAnchor },
+                    ]);
+                ctx.Set<MtTenantedChild>()
+                    .AddRange([
+                        new MtTenantedChild
+                        {
+                            Id = 1,
+                            ParentId = 1,
+                            TenantId = tenantA,
+                            Anchor = _fixedNow.AddDays(-10),
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 2,
+                            ParentId = 1,
+                            TenantId = tenantB,
+                            Anchor = _fixedNow.AddDays(-100),
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 3,
+                            ParentId = 2,
+                            TenantId = tenantA,
+                            Anchor = _fixedNow.AddDays(-45),
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 4,
+                            ParentId = 2,
+                            TenantId = tenantB,
+                            Anchor = _fixedNow.AddDays(-45),
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 5,
+                            ParentId = 3,
+                            TenantId = tenantA,
+                            Anchor = _fixedNow.AddDays(-45),
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 6,
+                            ParentId = 3,
+                            TenantId = tenantB,
+                            Anchor = _fixedNow.AddDays(-100),
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var runs1 = 0;
+        var outcome1 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtParentEntityId, null, 1)],
+            async _ => runs1++
+        );
+        outcome1.Should().Be(HostDeleteOutcome.Protected);
+        runs1.Should().Be(0);
+
+        var runs2 = 0;
+        var outcome2 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtParentEntityId, null, 2)],
+            async _ => runs2++
+        );
+        outcome2.Should().Be(HostDeleteOutcome.Protected);
+        runs2.Should().Be(0);
+
+        var runs3 = 0;
+        var outcome3 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_mtParentEntityId, null, 3)],
+            async ct =>
+            {
+                runs3++;
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_mt_parents WHERE "Id" = 3;""",
+                    ct
+                );
+            }
+        );
+        outcome3.Should().Be(HostDeleteOutcome.Executed);
+        runs3.Should().Be(1);
+
+        received.Where(c => c.Category == "hd-mt-child").Should().NotContain(c => c.Tenant == null);
+        received
+            .Should()
+            .Contain(c =>
+                c.Category == "hd-mt-child" && c.Tenant != null && c.Tenant.Id == tenantA
+            );
+        received
+            .Should()
+            .Contain(c =>
+                c.Category == "hd-mt-child" && c.Tenant != null && c.Tenant.Id == tenantB
+            );
+
+        var remainingParents = await scenario
+            .Context.Set<MtTenantlessParent>()
+            .AsNoTracking()
+            .OrderBy(p => p.Id)
+            .Select(p => p.Id)
+            .ToListAsync();
+        remainingParents.Should().Equal([1, 2]);
+    }
+
+    [Fact]
+    public async Task Multi_table_cascade_cycle_protects_held_and_LegalMin_descendants_beyond_depth_2_and_executes_when_unprotected()
+    {
+        var provider = new StaticRuleProvider(
+            (
+                "hd-cyc-a",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            (
+                "hd-cyc-b",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<CyclicCascadeDbContext>(
+            provider,
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                // Chain 1 (a1 -> b1 -> a2 -> b2 -> a3): a3 will be held at depth 4
+                // Chain 2 (a11 -> b11 -> a12 -> b12 -> a13): a13 inside LegalMin at depth 4
+                // Chain 3 (a21 -> b21 -> a22 -> b22 -> a23): unprotected -> Executed
+                // Chain 4 (a31 <-> b31): true data cycle, unprotected -> terminates and Executed
+                ctx.Set<CycNodeA>()
+                    .AddRange([
+                        new CycNodeA { Id = 1, Anchor = oldAnchor },
+                        new CycNodeA { Id = 11, Anchor = oldAnchor },
+                        new CycNodeA { Id = 21, Anchor = oldAnchor },
+                        new CycNodeA { Id = 31, Anchor = oldAnchor },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycNodeB>()
+                    .AddRange([
+                        new CycNodeB
+                        {
+                            Id = 1,
+                            AId = 1,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 11,
+                            AId = 11,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 21,
+                            AId = 21,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 31,
+                            AId = 31,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                await ExecuteSqlAsync(
+                    ctx,
+                    """UPDATE public.hd_cyc_a SET "BId" = 31 WHERE "Id" = 31;"""
+                );
+
+                ctx.Set<CycNodeA>()
+                    .AddRange([
+                        new CycNodeA
+                        {
+                            Id = 2,
+                            BId = 1,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeA
+                        {
+                            Id = 12,
+                            BId = 11,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeA
+                        {
+                            Id = 22,
+                            BId = 21,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycNodeB>()
+                    .AddRange([
+                        new CycNodeB
+                        {
+                            Id = 2,
+                            AId = 2,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 12,
+                            AId = 12,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 22,
+                            AId = 22,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycNodeA>()
+                    .AddRange([
+                        new CycNodeA
+                        {
+                            Id = 3,
+                            BId = 2,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeA
+                        {
+                            Id = 13,
+                            BId = 12,
+                            Anchor = recentAnchor,
+                        },
+                        new CycNodeA
+                        {
+                            Id = 23,
+                            BId = 22,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var hold = await scenario.PlaceHoldAsync(
+            RetainedRow.ForKey(_cycAEntityId, null, 3),
+            "held row at depth 4 of A->B->A cycle"
+        );
+        hold.Should().Be(PlaceHoldOutcome.Placed);
+
+        // Chain 1: held at a3 -> Protected
+        var runs1 = 0;
+        var outcome1 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 1)],
+            async _ => runs1++
+        );
+        outcome1.Should().Be(HostDeleteOutcome.Protected);
+        runs1.Should().Be(0);
+
+        // Chain 2: LegalMin at a13 -> Protected
+        var runs2 = 0;
+        var outcome2 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 11)],
+            async _ => runs2++
+        );
+        outcome2.Should().Be(HostDeleteOutcome.Protected);
+        runs2.Should().Be(0);
+
+        // Chain 3: unprotected 5-node chain -> Executed
+        var runs3 = 0;
+        var outcome3 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 21)],
+            async ct =>
+            {
+                runs3++;
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 21;""",
+                    ct
+                );
+            }
+        );
+        outcome3.Should().Be(HostDeleteOutcome.Executed);
+        runs3.Should().Be(1);
+
+        // Chain 4: true data cycle a31 <-> b31 -> terminates and Executed
+        var runs4 = 0;
+        var outcome4 = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 31)],
+            async ct =>
+            {
+                runs4++;
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 31;""",
+                    ct
+                );
+            }
+        );
+        outcome4.Should().Be(HostDeleteOutcome.Executed);
+        runs4.Should().Be(1);
+
+        var remainingA = await scenario
+            .Context.Set<CycNodeA>()
+            .AsNoTracking()
+            .OrderBy(a => a.Id)
+            .Select(a => a.Id)
+            .ToListAsync();
+        remainingA.Should().Equal([1, 2, 3, 11, 12, 13]);
+    }
+
+    [Fact]
+    public async Task Multi_table_cascade_cycle_locks_concurrently_updated_and_inserted_descendants_and_emits_ordered_FOR_UPDATE()
+    {
+        var provider = new StaticRuleProvider(
+            (
+                "hd-cyc-a",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            (
+                "hd-cyc-b",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var updatedOldAnchor = _fixedNow.AddDays(-59);
+        var recentAnchor = _fixedNow.AddDays(-1);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<CyclicCascadeDbContext>(
+            provider,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(10)),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<CycNodeA>()
+                    .AddRange([
+                        new CycNodeA { Id = 1, Anchor = oldAnchor },
+                        new CycNodeA { Id = 10, Anchor = oldAnchor },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycNodeB>()
+                    .AddRange([
+                        new CycNodeB
+                        {
+                            Id = 1,
+                            AId = 1,
+                            Anchor = oldAnchor,
+                        },
+                        new CycNodeB
+                        {
+                            Id = 10,
+                            AId = 10,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycNodeA>()
+                    .Add(
+                        new CycNodeA
+                        {
+                            Id = 11,
+                            BId = 10,
+                            Anchor = oldAnchor,
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        // Actor A updates b1 (moving its ctid on commit) and inserts a2 -> b2 under b1, holding its
+        // transaction open so Actor B's first cyclic findCmd sees only b1 at its old ctid and
+        // blocks in LockCyclicCascadeAsync waiting for Actor A.
+        await using var actorAConn = new NpgsqlConnection(
+            scenario.Database.MigratorConnectionString
+        );
+        await actorAConn.OpenAsync();
+        await using var actorATx = await actorAConn.BeginTransactionAsync();
+
+        await using (
+            var updateB1 = new NpgsqlCommand(
+                """UPDATE public.hd_cyc_b SET "Anchor" = @anchor WHERE "Id" = 1;""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            updateB1.Parameters.AddWithValue("anchor", updatedOldAnchor);
+            (await updateB1.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        await using (
+            var insertA2 = new NpgsqlCommand(
+                """INSERT INTO public.hd_cyc_a ("Id", "BId", "Anchor") VALUES (2, 1, @anchor);""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            insertA2.Parameters.AddWithValue("anchor", oldAnchor);
+            (await insertA2.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        await using (
+            var insertB2 = new NpgsqlCommand(
+                """INSERT INTO public.hd_cyc_b ("Id", "AId", "Anchor") VALUES (2, 2, @anchor);""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            insertB2.Parameters.AddWithValue("anchor", oldAnchor);
+            (await insertB2.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        var enteredDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseDeleteAction = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+
+        var guardTask = scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 1)],
+            async ct =>
+            {
+                enteredDeleteAction.SetResult();
+                await releaseDeleteAction.Task.WaitAsync(ct);
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 1;""",
+                    ct
+                );
+            }
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+        enteredDeleteAction.Task.IsCompleted.Should().BeFalse();
+
+        // Commit Actor A: b1's ctid has moved and a2 -> b2 are now visible. Actor B's fixpoint loop
+        // must re-discover and lock b1 (new ctid), a2, and b2 before Statement 2 and deleteAction.
+        await actorATx.CommitAsync();
+
+        await enteredDeleteAction.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While Actor B pauses inside deleteAction, Actors C, D, and E try to extend b1, a2, and b2
+        // into LegalMin. All three MUST block on Actor B's FOR UPDATE locks.
+        var updateB1Task = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_cyc_b SET "Anchor" = @anchor WHERE "Id" = 1;""",
+            recentAnchor
+        );
+        var updateA2Task = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_cyc_a SET "Anchor" = @anchor WHERE "Id" = 2;""",
+            recentAnchor
+        );
+        var updateB2Task = ExecuteUpdateAsync(
+            scenario.Database.MigratorConnectionString,
+            """UPDATE public.hd_cyc_b SET "Anchor" = @anchor WHERE "Id" = 2;""",
+            recentAnchor
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 3);
+
+        releaseDeleteAction.SetResult();
+
+        var guardOutcome = await guardTask;
+        var updatedB1Rows = await updateB1Task;
+        var updatedA2Rows = await updateA2Task;
+        var updatedB2Rows = await updateB2Task;
+
+        guardOutcome.Should().Be(HostDeleteOutcome.Executed);
+        updatedB1Rows.Should().Be(0);
+        updatedA2Rows.Should().Be(0);
+        updatedB2Rows.Should().Be(0);
+
+        // Also assert StatementLogCapture emits deterministic ORDER BY before FOR UPDATE on both
+        // cycle node tables in ascending node_id order (hd_cyc_a before hd_cyc_b).
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            scenario.Database.MigratorConnectionString
+        );
+
+        await using var sp = BuildServiceProvider<CyclicCascadeDbContext>(
+            capturedConnString,
+            provider,
+            o => o.SingleTenant()
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var capturedGuard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
+        var capturedDbContext = scope.ServiceProvider.GetRequiredService<CyclicCascadeDbContext>();
+
+        var capturedOutcome = await capturedGuard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycAEntityId, null, 10)],
+            ct =>
+                ExecuteSqlAsync(
+                    capturedDbContext,
+                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 10;""",
+                    ct
+                )
+        );
+        capturedOutcome.Should().Be(HostDeleteOutcome.Executed);
+
+        var statements = await capture.ReadStatementsAsync();
+        var lockAIndex = statements
+            .Select((s, i) => (s, i))
+            .FirstOrDefault(x =>
+                x.s.Contains("hd_cyc_a", StringComparison.Ordinal)
+                && x.s.Contains("ORDER BY lock_t.tableoid, lock_t.ctid", StringComparison.Ordinal)
+                && x.s.Contains("FOR UPDATE OF lock_t", StringComparison.Ordinal)
+            );
+        var lockBIndex = statements
+            .Select((s, i) => (s, i))
+            .FirstOrDefault(x =>
+                x.s.Contains("hd_cyc_b", StringComparison.Ordinal)
+                && x.s.Contains("ORDER BY lock_t.tableoid, lock_t.ctid", StringComparison.Ordinal)
+                && x.s.Contains("FOR UPDATE OF lock_t", StringComparison.Ordinal)
+            );
+
+        lockAIndex.s.Should().NotBeNull();
+        lockBIndex.s.Should().NotBeNull();
+        lockAIndex.i.Should().BeLessThan(lockBIndex.i);
+    }
+
+    [Fact]
+    public async Task Multi_table_cascade_cycle_with_TPT_descendant_locks_TPT_ancestor_against_concurrent_anchor_update()
+    {
+        var provider = new StaticRuleProvider(
+            (
+                "hd-cyc-tpt-a",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            (
+                "hd-cyc-tpt-b-leaf",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-1);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<CyclicTptCascadeDbContext>(
+            provider,
+            o => o.SingleTenant().LockTimeout(TimeSpan.FromSeconds(10)),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<CycTptNodeA>()
+                    .AddRange([
+                        new CycTptNodeA { Id = 1, Anchor = oldAnchor },
+                        new CycTptNodeA { Id = 2, Anchor = oldAnchor },
+                    ]);
+                await ctx.SaveChangesAsync();
+
+                ctx.Set<CycTptNodeBLeaf>()
+                    .AddRange([
+                        new CycTptNodeBLeaf
+                        {
+                            Id = 1,
+                            AId = 1,
+                            Anchor = oldAnchor,
+                            LeafNote = "row-1",
+                        },
+                        new CycTptNodeBLeaf
+                        {
+                            Id = 2,
+                            AId = 2,
+                            Anchor = oldAnchor,
+                            LeafNote = "row-2",
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        // Actor A updates the TPT ancestor table hd_cyc_tpt_b_base(1) to bring b1 inside LegalMin,
+        // holding its transaction open.
+        await using var actorAConn = new NpgsqlConnection(
+            scenario.Database.MigratorConnectionString
+        );
+        await actorAConn.OpenAsync();
+        await using var actorATx = await actorAConn.BeginTransactionAsync();
+
+        await using (
+            var updateAncestor = new NpgsqlCommand(
+                """UPDATE public.hd_cyc_tpt_b_base SET "Anchor" = @anchor WHERE "Id" = 1;""",
+                actorAConn,
+                actorATx
+            )
+        )
+        {
+            updateAncestor.Parameters.AddWithValue("anchor", recentAnchor);
+            (await updateAncestor.ExecuteNonQueryAsync()).Should().Be(1);
+        }
+
+        // Actor B runs IHostDeleteGuard on a1. LockCyclicCascadeAsync locks hd_cyc_tpt_b_leaf(1)
+        // and then MUST block in LockTptDescendantAncestorsAsync waiting on hd_cyc_tpt_b_base(1).
+        var deleteRuns = 0;
+        var guardTask = scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycTptAEntityId, null, 1)],
+            async ct =>
+            {
+                deleteRuns++;
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_cyc_tpt_a WHERE "Id" = 1;""",
+                    ct
+                );
+            }
+        );
+
+        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+        guardTask.IsCompleted.Should().BeFalse();
+        deleteRuns.Should().Be(0);
+
+        // Commit Actor A: Actor B unblocks, re-evaluates Statement 2 in a fresh READ COMMITTED
+        // snapshot, sees Anchor = recentAnchor on hd_cyc_tpt_b_base(1), and returns Protected.
+        await actorATx.CommitAsync();
+
+        var protectedOutcome = await guardTask;
+        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
+        deleteRuns.Should().Be(0);
+
+        // On unprotected pair a2 -> b2, verify StatementLogCapture records the ordered TPT ancestor
+        // lock query on hd_cyc_tpt_b_base.
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            scenario.Database.MigratorConnectionString
+        );
+
+        await using var sp = BuildServiceProvider<CyclicTptCascadeDbContext>(
+            capturedConnString,
+            provider,
+            o => o.SingleTenant()
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var capturedGuard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
+        var capturedDbContext =
+            scope.ServiceProvider.GetRequiredService<CyclicTptCascadeDbContext>();
+
+        var executedOutcome = await capturedGuard.ExecuteAsync(
+            [RetainedRow.ForKey(_cycTptAEntityId, null, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    capturedDbContext,
+                    """DELETE FROM public.hd_cyc_tpt_a WHERE "Id" = 2;""",
+                    ct
+                )
+        );
+        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+
+        var statements = await capture.ReadStatementsAsync();
+        statements
+            .Should()
+            .Contain(s =>
+                s.Contains("hd_cyc_tpt_b_leaf", StringComparison.Ordinal)
+                && s.Contains("hd_cyc_tpt_b_base", StringComparison.Ordinal)
+                && s.Contains(
+                    "ORDER BY lock_t.tableoid, lock_t.ctid FOR UPDATE OF da0",
+                    StringComparison.Ordinal
+                )
+            );
+    }
+
+    [Fact]
+    public async Task Dual_marked_TPH_and_TPT_base_keys_enforce_derived_subtype_LegalMin_including_tenantless_base_to_tenanted_subtype()
+    {
+        var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000201");
+        var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000202");
+
+        var singleTenantProvider = new StaticRuleProvider(
+            ("hd-dual-tph-base", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-dual-tph-derived",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            ("hd-dual-tpt-base", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-dual-tpt-derived",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<DualMarkedDbContext>(
+            singleTenantProvider,
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<DualTphDerived>()
+                    .AddRange([
+                        new DualTphDerived { Id = 1, Anchor = recentAnchor },
+                        new DualTphDerived { Id = 2, Anchor = oldAnchor },
+                    ]);
+                ctx.Set<DualTptDerived>()
+                    .AddRange([
+                        new DualTptDerived
+                        {
+                            Id = 1,
+                            Anchor = recentAnchor,
+                            DerivedNote = "recent",
+                        },
+                        new DualTptDerived
+                        {
+                            Id = 2,
+                            Anchor = oldAnchor,
+                            DerivedNote = "old",
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        // Dual-marked TPH: caller targets Base.EntityId, row is Derived
+        var tphProtectedRuns = 0;
+        var tphProtected = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTphBaseEntityId, null, 1)],
+            async _ => tphProtectedRuns++
+        );
+        tphProtected.Should().Be(HostDeleteOutcome.Protected);
+        tphProtectedRuns.Should().Be(0);
+
+        var tphExecuted = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTphBaseEntityId, null, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_dual_tph WHERE "Id" = 2;""",
+                    ct
+                )
+        );
+        tphExecuted.Should().Be(HostDeleteOutcome.Executed);
+
+        // Dual-marked TPT: caller targets Base.EntityId, row is Derived
+        var tptProtectedRuns = 0;
+        var tptProtected = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptBaseEntityId, null, 1)],
+            async _ => tptProtectedRuns++
+        );
+        tptProtected.Should().Be(HostDeleteOutcome.Protected);
+        tptProtectedRuns.Should().Be(0);
+
+        var tptExecuted = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptBaseEntityId, null, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_dual_tpt_base WHERE "Id" = 2;""",
+                    ct
+                )
+        );
+        tptExecuted.Should().Be(HostDeleteOutcome.Executed);
+
+        // MultiTenant tenantless dual-marked TPT base resolving to tenanted derived subtype
+        var mtProvider = new DelegateRuleProvider(ctx =>
+        {
+            if (ctx.Category == "hd-dual-tpt-mt-derived" && ctx.Tenant?.Id == tenantA)
+            {
+                return new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                );
+            }
+
+            if (ctx.Category == "hd-dual-tpt-mt-derived" && ctx.Tenant?.Id == tenantB)
+            {
+                return new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.Zero
+                );
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+        await using var mtScenario = await CreateFixedClockScenarioAsync<DualMarkedMtTptDbContext>(
+            mtProvider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<DualTptMtDerived>()
+                    .AddRange([
+                        new DualTptMtDerived
+                        {
+                            Id = 1,
+                            TenantId = tenantA,
+                            Anchor = recentAnchor,
+                        },
+                        new DualTptMtDerived
+                        {
+                            Id = 2,
+                            TenantId = tenantB,
+                            Anchor = recentAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var mtProtected = await mtScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        mtProtected.Should().Be(HostDeleteOutcome.Protected);
+
+        var mtExecuted = await mtScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    mtScenario.Context,
+                    """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 2;""",
+                    ct
+                )
+        );
+        mtExecuted.Should().Be(HostDeleteOutcome.Executed);
+    }
+
+    [Fact]
+    public async Task Flat_and_recursive_TPT_cascade_locks_emit_deterministic_ORDER_BY_before_FOR_UPDATE()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-order-parent", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-order-flat-child",
+                new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+            ),
+            ("hd-order-tpt-leaf", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<CascadeOrderLockDbContext>(
+            provider,
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<OrderLockParent>()
+                    .AddRange([
+                        new OrderLockParent
+                        {
+                            Id = 1,
+                            ParentId = null,
+                            Anchor = oldAnchor,
+                        },
+                        new OrderLockParent
+                        {
+                            Id = 2,
+                            ParentId = 1,
+                            Anchor = oldAnchor,
+                        },
+                    ]);
+                ctx.Set<OrderLockFlatChild>()
+                    .Add(
+                        new OrderLockFlatChild
+                        {
+                            Id = 1,
+                            ParentId = 1,
+                            Anchor = oldAnchor,
+                        }
+                    );
+                ctx.Set<OrderLockTptLeaf>()
+                    .Add(
+                        new OrderLockTptLeaf
+                        {
+                            Id = 1,
+                            ParentId = 2,
+                            Anchor = oldAnchor,
+                            LeafNote = "leaf",
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            scenario.Database.MigratorConnectionString
+        );
+
+        await using var sp = BuildServiceProvider<CascadeOrderLockDbContext>(
+            capturedConnString,
+            provider,
+            o => o.SingleTenant()
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var guard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<CascadeOrderLockDbContext>();
+
+        var outcome = await guard.ExecuteAsync(
+            [RetainedRow.ForKey(_orderParentEntityId, null, 1)],
+            ct =>
+                ExecuteSqlAsync(
+                    dbContext,
+                    """DELETE FROM public.hd_order_parents WHERE "Id" = 1;""",
+                    ct
+                )
+        );
+        outcome.Should().Be(HostDeleteOutcome.Executed);
+
+        var statements = await capture.ReadStatementsAsync();
+
+        // LockFlatCascadeDepthAsync on hd_order_flat_children must emit ORDER BY before
+        // FOR UPDATE OF h0.
+        statements
+            .Should()
+            .Contain(s =>
+                s.Contains("hd_order_flat_children", StringComparison.Ordinal)
+                && s.Contains(
+                    "ORDER BY h0.tableoid, h0.ctid FOR UPDATE OF h0",
+                    StringComparison.Ordinal
+                )
+            );
+
+        // LockRecursiveCascadeDepthAsync TPT ancestor lock on hd_order_tpt_leaf ->
+        // hd_order_tpt_base must emit ORDER BY lock_t.tableoid, lock_t.ctid FOR UPDATE OF da0.
+        statements
+            .Should()
+            .Contain(s =>
+                s.Contains("hd_order_tpt_leaf", StringComparison.Ordinal)
+                && s.Contains("hd_order_tpt_base", StringComparison.Ordinal)
+                && s.Contains(
+                    "ORDER BY lock_t.tableoid, lock_t.ctid FOR UPDATE OF da0",
+                    StringComparison.Ordinal
+                )
+            );
+    }
+
+    [Fact]
+    public void ResolveOwningPhysicalTable_and_ResolvePhysicalTable_throw_when_table_is_unmapped()
+    {
+        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
+        var anchorCol = new ColumnMetadata("Anchor", typeof(DateTimeOffset), "timestamptz", null);
+        var mappedTable = new PhysicalTableTarget(
+            "public",
+            "existing_table",
+            [pkCol],
+            anchorCol,
+            null
+        );
+
+        var entity = new RetainedEntityMetadata(
+            EntityType: typeof(SimpleRow),
+            EntityId: _simpleRowEntityId,
+            Category: "hd-simple",
+            TableName: "missing_owning_table",
+            Schema: "public",
+            PrimaryKeyColumns: [pkCol],
+            AnchorColumn: anchorCol,
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            MappingKind: EntityMappingKind.Plain,
+            PhysicalTables: [mappedTable],
+            TphFilter: null,
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        Action resolveOwning = () =>
+            PostgresHostDeleteGuardStore.ResolveOwningPhysicalTable(entity);
+        resolveOwning
+            .Should()
+            .Throw<InvalidOperationException>()
+            .WithMessage("*missing_owning_table*");
+
+        Action resolvePhysical = () =>
+            PostgresHostDeleteGuardStore.ResolvePhysicalTable(entity, "public", "unmapped_table");
+        resolvePhysical.Should().Throw<InvalidOperationException>().WithMessage("*unmapped_table*");
+    }
+
     // --- Shared helpers ---
 
     private Task<OracleScenario<TContext>> CreateFixedClockScenarioAsync<TContext>(
@@ -1986,6 +3072,331 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                 e.HasOne<TptOwnedLeaf>()
                     .WithMany()
                     .HasForeignKey(r => r.LeafId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000012")]
+    [Retain("hd-mt-parent", "Anchor")]
+    [RetentionTenantless]
+    private sealed class MtTenantlessParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000013")]
+    [Retain("hd-mt-child", "Anchor")]
+    private sealed class MtTenantedChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class MtCascadeDbContext(DbContextOptions<MtCascadeDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<MtTenantlessParent>(e =>
+            {
+                e.ToTable("hd_mt_parents");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<MtTenantedChild>(e =>
+            {
+                e.ToTable("hd_mt_children");
+                e.HasKey(r => r.Id);
+                e.Property(r => r.TenantId)
+                    .HasConversion(g => g.ToString("D"), s => Guid.Parse(s))
+                    .HasColumnType("text");
+                e.HasOne<MtTenantlessParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000014")]
+    [Retain("hd-cyc-a", "Anchor")]
+    private sealed class CycNodeA
+    {
+        public int Id { get; set; }
+
+        public int? BId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000015")]
+    [Retain("hd-cyc-b", "Anchor")]
+    private sealed class CycNodeB
+    {
+        public int Id { get; set; }
+
+        public int? AId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class CyclicCascadeDbContext(DbContextOptions<CyclicCascadeDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<CycNodeA>(e =>
+            {
+                e.ToTable("hd_cyc_a");
+                e.HasKey(r => r.Id);
+                e.HasOne<CycNodeB>()
+                    .WithMany()
+                    .HasForeignKey(r => r.BId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<CycNodeB>(e =>
+            {
+                e.ToTable("hd_cyc_b");
+                e.HasKey(r => r.Id);
+                e.HasOne<CycNodeA>()
+                    .WithMany()
+                    .HasForeignKey(r => r.AId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000016")]
+    [Retain("hd-dual-tph-base", "Anchor")]
+    private class DualTphBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000017")]
+    [Retain("hd-dual-tph-derived", "Anchor")]
+    private sealed class DualTphDerived : DualTphBase;
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000018")]
+    [Retain("hd-dual-tpt-base", "Anchor")]
+    private class DualTptBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000019")]
+    [Retain("hd-dual-tpt-derived", "Anchor")]
+    private sealed class DualTptDerived : DualTptBase
+    {
+        public string? DerivedNote { get; set; }
+    }
+
+    private sealed class DualMarkedDbContext(DbContextOptions<DualMarkedDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<DualTphBase>(e =>
+            {
+                e.ToTable("hd_dual_tph");
+                e.HasKey(r => r.Id);
+                e.HasDiscriminator<string>("Kind")
+                    .HasValue<DualTphBase>("base")
+                    .HasValue<DualTphDerived>("derived");
+            });
+
+            modelBuilder.Entity<DualTptBase>(e =>
+            {
+                e.ToTable("hd_dual_tpt_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<DualTptDerived>(e => e.ToTable("hd_dual_tpt_derived"));
+
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001a")]
+    [Retain("hd-dual-tpt-mt-base", "Anchor")]
+    [RetentionTenantless]
+    private class DualTptMtBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001b")]
+    [Retain("hd-dual-tpt-mt-derived", "Anchor")]
+    private sealed class DualTptMtDerived : DualTptMtBase
+    {
+        public Guid TenantId { get; set; }
+    }
+
+    private sealed class DualMarkedMtTptDbContext(
+        DbContextOptions<DualMarkedMtTptDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<DualTptMtBase>(e =>
+            {
+                e.ToTable("hd_dual_tpt_mt_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<DualTptMtDerived>(e => e.ToTable("hd_dual_tpt_mt_derived"));
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001c")]
+    [Retain("hd-order-parent", "Anchor")]
+    private sealed class OrderLockParent
+    {
+        public int Id { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001d")]
+    [Retain("hd-order-flat-child", "Anchor")]
+    private sealed class OrderLockFlatChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [ExemptFromRetention("base TPT for recursive lock ordering test")]
+    private abstract class OrderLockTptBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001e")]
+    [Retain("hd-order-tpt-leaf", "Anchor")]
+    private sealed class OrderLockTptLeaf : OrderLockTptBase
+    {
+        public int ParentId { get; set; }
+
+        public string? LeafNote { get; set; }
+    }
+
+    private sealed class CascadeOrderLockDbContext(
+        DbContextOptions<CascadeOrderLockDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<OrderLockParent>(e =>
+            {
+                e.ToTable("hd_order_parents");
+                e.HasKey(r => r.Id);
+                e.HasOne<OrderLockParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<OrderLockFlatChild>(e =>
+            {
+                e.ToTable("hd_order_flat_children");
+                e.HasKey(r => r.Id);
+                e.HasOne<OrderLockParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<OrderLockTptBase>(e =>
+            {
+                e.ToTable("hd_order_tpt_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<OrderLockTptLeaf>(e =>
+            {
+                e.ToTable("hd_order_tpt_leaf");
+                e.HasOne<OrderLockParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000001f")]
+    [Retain("hd-cyc-tpt-a", "Anchor")]
+    private sealed class CycTptNodeA
+    {
+        public int Id { get; set; }
+
+        public int? BId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [ExemptFromRetention("base TPT for cyclic cascade TPT ancestor lock test")]
+    private abstract class CycTptNodeBBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000020")]
+    [Retain("hd-cyc-tpt-b-leaf", "Anchor")]
+    private sealed class CycTptNodeBLeaf : CycTptNodeBBase
+    {
+        public int? AId { get; set; }
+
+        public string? LeafNote { get; set; }
+    }
+
+    private sealed class CyclicTptCascadeDbContext(
+        DbContextOptions<CyclicTptCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<CycTptNodeA>(e =>
+            {
+                e.ToTable("hd_cyc_tpt_a");
+                e.HasKey(r => r.Id);
+                e.HasOne<CycTptNodeBLeaf>()
+                    .WithMany()
+                    .HasForeignKey(r => r.BId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<CycTptNodeBBase>(e =>
+            {
+                e.ToTable("hd_cyc_tpt_b_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<CycTptNodeBLeaf>(e =>
+            {
+                e.ToTable("hd_cyc_tpt_b_leaf");
+                e.HasOne<CycTptNodeA>()
+                    .WithMany()
+                    .HasForeignKey(r => r.AId)
                     .OnDelete(DeleteBehavior.Cascade);
             });
             modelBuilder.ConfigureCohortTables();

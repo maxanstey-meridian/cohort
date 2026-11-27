@@ -98,7 +98,7 @@ internal static class ForeignKeyBlockingSql
                 );
 
                 if (
-                    !SchemaTableEquals(
+                    !SchemaTableComparer.Equals(
                         hop.ParentSchema,
                         hop.ParentTable,
                         prevHop.ChildSchema,
@@ -138,7 +138,7 @@ internal static class ForeignKeyBlockingSql
             );
 
             if (
-                !SchemaTableEquals(
+                !SchemaTableComparer.Equals(
                     hop0.ParentSchema,
                     hop0.ParentTable,
                     path.TargetSchema,
@@ -312,7 +312,7 @@ internal static class ForeignKeyBlockingSql
                     var expectedParentTable =
                         h == 0 ? path.TargetTable : path.Hops[h - 1].ChildTable;
                     if (
-                        !SchemaTableEquals(
+                        !SchemaTableComparer.Equals(
                             hop.ParentSchema,
                             hop.ParentTable,
                             expectedParentSchema,
@@ -342,8 +342,13 @@ internal static class ForeignKeyBlockingSql
                     }
                 }
 
-                sql.Append(" FOR UPDATE OF h");
-                sql.Append(depth.ToString(CultureInfo.InvariantCulture));
+                var depthText = depth.ToString(CultureInfo.InvariantCulture);
+                sql.Append(" ORDER BY h");
+                sql.Append(depthText);
+                sql.Append(".tableoid, h");
+                sql.Append(depthText);
+                sql.Append(".ctid FOR UPDATE OF h");
+                sql.Append(depthText);
                 sql.Append(';');
 
                 var statement = sql.ToString();
@@ -399,15 +404,6 @@ internal static class ForeignKeyBlockingSql
             builder.Append(CohortHoldGuardSql.QuoteIdentifier(parentColumns[c]));
         }
     }
-
-    private static bool SchemaTableEquals(
-        string schemaA,
-        string tableA,
-        string schemaB,
-        string tableB
-    ) =>
-        string.Equals(schemaA, schemaB, StringComparison.Ordinal)
-        && string.Equals(tableA, tableB, StringComparison.Ordinal);
 
     internal static void AppendPartitionSubtreeFilter(
         StringBuilder builder,

@@ -11,14 +11,20 @@ internal sealed record HostDeleteCascadeTarget(
     string TargetTable,
     IReadOnlyList<CascadePathHop> Hops,
     RetainedEntityMetadata DescendantEntity,
-    HostDeleteLegalMinCutoff? LegalMinCutoff
+    HostDeleteLegalMinCutoff? LegalMinCutoff,
+    Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff =
+        null,
+    IReadOnlyList<CascadePathHop>? CycleEdges = null
 );
 
 internal sealed record HostDeleteTargetRow(
     RetainedEntityMetadata Entity,
     RetainedRow Row,
     HostDeleteLegalMinCutoff? LegalMinCutoff,
-    IReadOnlyList<HostDeleteCascadeTarget> CascadeTargets
+    IReadOnlyList<HostDeleteCascadeTarget> CascadeTargets,
+    IReadOnlyList<HostDeleteTargetRow>? FallbackSubtypeTargets = null,
+    Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff =
+        null
 );
 
 internal interface IHostDeleteGuardStore

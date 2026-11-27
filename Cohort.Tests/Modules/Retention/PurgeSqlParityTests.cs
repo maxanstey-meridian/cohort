@@ -4678,6 +4678,90 @@ public sealed class PurgeSqlParityTests(
         var act = () =>
             TptSqlPlanBuilder.ResolveTptTableAlias(entity, hierarchy, "public", "unrelated_table");
         act.Should().Throw<InvalidOperationException>();
+
+        var owningBinding = TptSqlPlanBuilder.ResolveTptTargetBinding(
+            entity,
+            entity.Schema!,
+            entity.TableName!,
+            entity.Schema!,
+            entity.TableName!
+        );
+        owningBinding.Should().Be(("p", string.Empty));
+
+        var ancestorBinding = TptSqlPlanBuilder.ResolveTptTargetBinding(
+            entity,
+            entity.Schema!,
+            entity.TableName!,
+            hierarchy.AncestorTables[0].Schema,
+            hierarchy.AncestorTables[0].TableName
+        );
+        ancestorBinding.Should().NotBeNull();
+        ancestorBinding!.Value.Alias.Should().Be("tgt");
+        ancestorBinding.Value.JoinClause.Should().Contain(hierarchy.AncestorTables[0].TableName);
+
+        TptSqlPlanBuilder
+            .ResolveTptTargetBinding(
+                entity,
+                entity.Schema!,
+                entity.TableName!,
+                "public",
+                "unrelated_table"
+            )
+            .Should()
+            .BeNull();
+    }
+
+    [Fact]
+    public void ForeignKeyBlockingSql_BuildIntermediateLockStatements_emits_deterministic_order_by_before_for_update()
+    {
+        var path = new BlockingForeignKeyPath(
+            TargetSchema: "public",
+            TargetTable: "parents",
+            TriggeringAction: ForeignKeyDeleteAction.Restrict,
+            Hops:
+            [
+                new CascadePathHop(
+                    ChildSchema: "public",
+                    ChildTable: "middles",
+                    ChildColumns: ["parent_id"],
+                    ParentSchema: "public",
+                    ParentTable: "parents",
+                    ParentColumns: ["id"],
+                    IsSelfReference: false
+                ),
+                new CascadePathHop(
+                    ChildSchema: "public",
+                    ChildTable: "sub_middles",
+                    ChildColumns: ["middle_id"],
+                    ParentSchema: "public",
+                    ParentTable: "middles",
+                    ParentColumns: ["id"],
+                    IsSelfReference: false
+                ),
+                new CascadePathHop(
+                    ChildSchema: "public",
+                    ChildTable: "leaves",
+                    ChildColumns: ["sub_middle_id"],
+                    ParentSchema: "public",
+                    ParentTable: "sub_middles",
+                    ParentColumns: ["id"],
+                    IsSelfReference: false
+                ),
+            ],
+            LeafMatchesAllRows: true,
+            LeafRetainedTphFilters: []
+        );
+
+        var statements = ForeignKeyBlockingSql.BuildIntermediateLockStatements(
+            [path],
+            "\"public\".\"parents\"",
+            "lockedTableOids",
+            "lockedCtids"
+        );
+
+        statements.Should().HaveCount(2);
+        statements[0].Should().EndWith("ORDER BY h0.tableoid, h0.ctid FOR UPDATE OF h0;");
+        statements[1].Should().EndWith("ORDER BY h1.tableoid, h1.ctid FOR UPDATE OF h1;");
     }
 
     private static bool IsHoldActive(HoldKind hold) =>

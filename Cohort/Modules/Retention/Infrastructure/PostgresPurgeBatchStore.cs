@@ -611,7 +611,7 @@ internal sealed class PostgresPurgeBatchStore(
                 // pre-classify FOR UPDATE locking must include every intermediate unmarked
                 // owned descendant between the owning table and any targeted descendant, and
                 // acquire locks root-to-leaf (ascending inheritance depth).
-                var descendantsToLock = ExpandOwnedDescendantsToLock(
+                var descendantsToLock = TptSqlPlanBuilder.ExpandOwnedDescendantsToLock(
                     hierarchy,
                     referencedDescendants
                 );
@@ -638,69 +638,19 @@ internal sealed class PostgresPurgeBatchStore(
                 }
             }
 
-            var quotedPkOnP = new string[pkCount];
-            for (var k = 0; k < pkCount; k++)
-            {
-                quotedPkOnP[k] = $"p.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[k].ColumnName)}";
-            }
-
             var intermediateLockSqls = ForeignKeyBlockingSql.BuildIntermediateLockStatements(
                 item.BlockingPaths,
                 plan.QualifiedOwningTable,
                 "lockedTableOids",
                 "lockedCtids",
                 (schema, table) =>
-                {
-                    if (
-                        string.Equals(schema, entity.Schema, StringComparison.Ordinal)
-                        && string.Equals(table, entity.TableName, StringComparison.Ordinal)
+                    TptSqlPlanBuilder.ResolveTptTargetBinding(
+                        entity,
+                        entity.Schema,
+                        entity.TableName,
+                        schema,
+                        table
                     )
-                    {
-                        return ("p", string.Empty);
-                    }
-
-                    for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
-                    {
-                        var anc = hierarchy.AncestorTables[i];
-                        if (
-                            string.Equals(schema, anc.Schema, StringComparison.Ordinal)
-                            && string.Equals(table, anc.TableName, StringComparison.Ordinal)
-                        )
-                        {
-                            var ancJoin = TptSqlPlanBuilder.BuildTptPkJoin(
-                                "tgt",
-                                anc.PrimaryKeyColumns,
-                                quotedPkOnP
-                            );
-                            return (
-                                "tgt",
-                                $"JOIN {PostgresBatchSweepEngine.QualifyTable(anc.Schema, anc.TableName)} tgt ON {ancJoin}"
-                            );
-                        }
-                    }
-
-                    for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
-                    {
-                        var desc = hierarchy.OwnedDescendantTables[j];
-                        if (
-                            string.Equals(schema, desc.Schema, StringComparison.Ordinal)
-                            && string.Equals(table, desc.TableName, StringComparison.Ordinal)
-                        )
-                        {
-                            var descJoin = TptSqlPlanBuilder.BuildTptPkJoin(
-                                "tgt",
-                                desc.PrimaryKeyColumns,
-                                quotedPkOnP
-                            );
-                            return (
-                                "tgt",
-                                $"JOIN {PostgresBatchSweepEngine.QualifyTable(desc.Schema, desc.TableName)} tgt ON {descJoin}"
-                            );
-                        }
-                    }
-
-                    return null;
-                }
             );
             preClassifyLockSqls.AddRange(intermediateLockSqls);
         }
@@ -1056,58 +1006,5 @@ internal sealed class PostgresPurgeBatchStore(
             );
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-    }
-
-    private static SortedSet<int> ExpandOwnedDescendantsToLock(
-        TptHierarchyMetadata hierarchy,
-        SortedSet<int> referencedDescendants
-    )
-    {
-        var result = new SortedSet<int>(referencedDescendants);
-        var queue = new Queue<(string Schema, string Table)>();
-        foreach (var idx in referencedDescendants)
-        {
-            var desc = hierarchy.OwnedDescendantTables[idx];
-            queue.Enqueue((desc.Schema, desc.TableName));
-        }
-
-        while (queue.Count > 0)
-        {
-            var (childSchema, childTable) = queue.Dequeue();
-            for (var i = 0; i < hierarchy.InheritanceLinks.Count; i++)
-            {
-                var link = hierarchy.InheritanceLinks[i];
-                if (
-                    !string.Equals(link.ChildSchema, childSchema, StringComparison.Ordinal)
-                    || !string.Equals(link.ChildTable, childTable, StringComparison.Ordinal)
-                )
-                {
-                    continue;
-                }
-
-                for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
-                {
-                    var candidate = hierarchy.OwnedDescendantTables[j];
-                    if (
-                        string.Equals(candidate.Schema, link.ParentSchema, StringComparison.Ordinal)
-                        && string.Equals(
-                            candidate.TableName,
-                            link.ParentTable,
-                            StringComparison.Ordinal
-                        )
-                    )
-                    {
-                        if (result.Add(j))
-                        {
-                            queue.Enqueue((candidate.Schema, candidate.TableName));
-                        }
-
-                        break;
-                    }
-                }
-            }
-        }
-
-        return result;
     }
 }

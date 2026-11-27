@@ -31,12 +31,6 @@ internal sealed class HostDeleteGuardService(
 
         ValidateTenantArgument(tenant);
 
-        if (rows.Count == 0)
-        {
-            await deleteAction(cancellationToken).ConfigureAwait(false);
-            return HostDeleteOutcome.Executed;
-        }
-
         if (ruleProvider is null)
         {
             throw new InvalidOperationException(
@@ -44,8 +38,19 @@ internal sealed class HostDeleteGuardService(
             );
         }
 
+        if (rows.Count == 0)
+        {
+            await deleteAction(cancellationToken).ConfigureAwait(false);
+            return HostDeleteOutcome.Executed;
+        }
+
         var (validatedRows, distinctTargetEntities, executionContext, effectiveTenantContext) =
             ValidateRowsAndResolveContext(rows, tenant, registry);
+
+        var (fallbackSubtypesByEntityId, allPlanEntities) = DiscoverFallbackSubtypes(
+            distinctTargetEntities,
+            registry
+        );
 
         var outcome = HostDeleteOutcome.Protected;
 
@@ -63,21 +68,60 @@ internal sealed class HostDeleteGuardService(
                         .ConfigureAwait(false);
 
                     var cascadePlans = HostDeleteCascadePlanner.Plan(
-                        distinctTargetEntities,
+                        allPlanEntities,
                         registry,
                         fkGraph.Edges
                     );
 
-                    var involvedEntities = CollectInvolvedEntities(
-                        distinctTargetEntities,
-                        cascadePlans
-                    );
+                    var involvedEntities = CollectInvolvedEntities(allPlanEntities, cascadePlans);
                     var cutoffsByEntityId = new Dictionary<Guid, HostDeleteLegalMinCutoff?>(
                         involvedEntities.Count
                     );
+                    var perTenantResolversByEntityId =
+                        new Dictionary<
+                            Guid,
+                            Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>
+                        >();
+                    var perTenantCutoffCache =
+                        new Dictionary<(Guid EntityId, Guid TenantId), HostDeleteLegalMinCutoff?>();
+
+                    async Task<HostDeleteLegalMinCutoff?> ResolveTenantCutoffAsync(
+                        RetainedEntityMetadata targetEntity,
+                        Guid rowTenantId,
+                        CancellationToken ct
+                    )
+                    {
+                        var cacheKey = (targetEntity.EntityId, rowTenantId);
+                        if (perTenantCutoffCache.TryGetValue(cacheKey, out var cached))
+                        {
+                            return cached;
+                        }
+
+                        var resolutionContext = new RetentionResolutionContext(
+                            targetEntity.Category,
+                            new TenantContext(rowTenantId),
+                            asOf
+                        );
+                        var rule = await ruleProvider
+                            .ResolveAsync(resolutionContext, ct)
+                            .ConfigureAwait(false);
+
+                        var computed = ComputeLegalMinCutoff(rule, asOf, timeZone);
+                        perTenantCutoffCache[cacheKey] = computed;
+                        return computed;
+                    }
 
                     foreach (var entity in involvedEntities)
                     {
+                        if (NeedsPerTenantLegalMin(entity, effectiveTenantContext))
+                        {
+                            cutoffsByEntityId[entity.EntityId] = null;
+                            var capturedEntity = entity;
+                            perTenantResolversByEntityId[entity.EntityId] = (rowTenantId, ct) =>
+                                ResolveTenantCutoffAsync(capturedEntity, rowTenantId, ct);
+                            continue;
+                        }
+
                         var resolutionContext = new RetentionResolutionContext(
                             entity.Category,
                             entity.IsTenantless ? null : effectiveTenantContext,
@@ -87,37 +131,63 @@ internal sealed class HostDeleteGuardService(
                             .ResolveAsync(resolutionContext, cancellationToken)
                             .ConfigureAwait(false);
 
-                        if (rule?.LegalMin is { } legalMin && legalMin != RetentionPeriod.Zero)
-                        {
-                            cutoffsByEntityId[entity.EntityId] = new HostDeleteLegalMinCutoff(
-                                CalendarCutoff.Compute(asOf, legalMin, timeZone),
-                                CalendarCutoff.ComputeDate(asOf, legalMin, timeZone)
-                            );
-                        }
-                        else
-                        {
-                            cutoffsByEntityId[entity.EntityId] = null;
-                        }
+                        cutoffsByEntityId[entity.EntityId] = ComputeLegalMinCutoff(
+                            rule,
+                            asOf,
+                            timeZone
+                        );
                     }
 
                     var targets = new List<HostDeleteTargetRow>(validatedRows.Count);
                     foreach (var (entity, row) in validatedRows)
                     {
-                        var plannedPaths = cascadePlans.TryGetValue(entity.EntityId, out var paths)
-                            ? paths
-                            : [];
-                        var cascadeTargets = new List<HostDeleteCascadeTarget>(plannedPaths.Count);
-                        foreach (var path in plannedPaths)
+                        var cascadeTargets = BuildCascadeTargets(
+                            entity.EntityId,
+                            cascadePlans,
+                            cutoffsByEntityId,
+                            perTenantResolversByEntityId
+                        );
+
+                        IReadOnlyList<HostDeleteTargetRow>? fallbackTargets = null;
+                        if (
+                            fallbackSubtypesByEntityId.TryGetValue(
+                                entity.EntityId,
+                                out var derivedSubtypes
+                            )
+                            && derivedSubtypes.Count > 0
+                        )
                         {
-                            cascadeTargets.Add(
-                                new HostDeleteCascadeTarget(
-                                    path.TargetSchema,
-                                    path.TargetTable,
-                                    path.Hops,
-                                    path.DescendantEntity,
-                                    cutoffsByEntityId[path.DescendantEntity.EntityId]
-                                )
-                            );
+                            var subTargets = new List<HostDeleteTargetRow>(derivedSubtypes.Count);
+                            foreach (var sub in derivedSubtypes)
+                            {
+                                var subTenantId = sub.IsTenantless
+                                    ? null
+                                    : effectiveTenantContext?.Id;
+                                var subRow = RetainedRow.ForKey(
+                                    sub.EntityId,
+                                    subTenantId,
+                                    [.. row.KeyValues]
+                                );
+                                subTargets.Add(
+                                    new HostDeleteTargetRow(
+                                        sub,
+                                        subRow,
+                                        cutoffsByEntityId[sub.EntityId],
+                                        BuildCascadeTargets(
+                                            sub.EntityId,
+                                            cascadePlans,
+                                            cutoffsByEntityId,
+                                            perTenantResolversByEntityId
+                                        ),
+                                        FallbackSubtypeTargets: null,
+                                        ResolveTenantLegalMinCutoff: perTenantResolversByEntityId.GetValueOrDefault(
+                                            sub.EntityId
+                                        )
+                                    )
+                                );
+                            }
+
+                            fallbackTargets = subTargets;
                         }
 
                         targets.Add(
@@ -125,7 +195,9 @@ internal sealed class HostDeleteGuardService(
                                 entity,
                                 row,
                                 cutoffsByEntityId[entity.EntityId],
-                                cascadeTargets
+                                cascadeTargets,
+                                fallbackTargets,
+                                perTenantResolversByEntityId.GetValueOrDefault(entity.EntityId)
                             )
                         );
                     }
@@ -146,6 +218,124 @@ internal sealed class HostDeleteGuardService(
 
         return outcome;
     }
+
+    private bool NeedsPerTenantLegalMin(
+        RetainedEntityMetadata entity,
+        TenantContext? effectiveTenantContext
+    ) =>
+        options.TenancyMode == TenancyMode.MultiTenant
+        && !entity.IsTenantless
+        && effectiveTenantContext is null;
+
+    private static HostDeleteLegalMinCutoff? ComputeLegalMinCutoff(
+        RetentionRule? rule,
+        DateTimeOffset asOf,
+        TimeZoneInfo timeZone
+    ) =>
+        rule?.LegalMin is { } legalMin && legalMin != RetentionPeriod.Zero
+            ? new HostDeleteLegalMinCutoff(
+                CalendarCutoff.Compute(asOf, legalMin, timeZone),
+                CalendarCutoff.ComputeDate(asOf, legalMin, timeZone)
+            )
+            : null;
+
+    private static List<HostDeleteCascadeTarget> BuildCascadeTargets(
+        Guid entityId,
+        IReadOnlyDictionary<Guid, IReadOnlyList<PlannedHostDeleteCascadePath>> cascadePlans,
+        Dictionary<Guid, HostDeleteLegalMinCutoff?> cutoffsByEntityId,
+        Dictionary<
+            Guid,
+            Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>
+        > perTenantResolversByEntityId
+    )
+    {
+        var plannedPaths = cascadePlans.TryGetValue(entityId, out var paths) ? paths : [];
+        var cascadeTargets = new List<HostDeleteCascadeTarget>(plannedPaths.Count);
+        foreach (var path in plannedPaths)
+        {
+            cascadeTargets.Add(
+                new HostDeleteCascadeTarget(
+                    path.TargetSchema,
+                    path.TargetTable,
+                    path.Hops,
+                    path.DescendantEntity,
+                    cutoffsByEntityId[path.DescendantEntity.EntityId],
+                    perTenantResolversByEntityId.GetValueOrDefault(path.DescendantEntity.EntityId),
+                    path.CycleEdges
+                )
+            );
+        }
+
+        return cascadeTargets;
+    }
+
+    private static (
+        Dictionary<Guid, IReadOnlyList<RetainedEntityMetadata>> FallbackSubtypesByEntityId,
+        List<RetainedEntityMetadata> AllPlanEntities
+    ) DiscoverFallbackSubtypes(
+        List<RetainedEntityMetadata> distinctTargetEntities,
+        IRetentionRegistry registry
+    )
+    {
+        var fallbackByEntityId = new Dictionary<Guid, IReadOnlyList<RetainedEntityMetadata>>();
+        var allPlanEntities = new List<RetainedEntityMetadata>(distinctTargetEntities);
+        var seenPlanIds = new HashSet<Guid>(distinctTargetEntities.Select(e => e.EntityId));
+
+        foreach (var entity in distinctTargetEntities)
+        {
+            if (!IsDualMarkedBase(entity))
+            {
+                continue;
+            }
+
+            var derived = new List<RetainedEntityMetadata>();
+            foreach (var other in registry.Entities)
+            {
+                if (
+                    other.EntityId != entity.EntityId
+                    && other.MappingKind == entity.MappingKind
+                    && entity.EntityType.IsAssignableFrom(other.EntityType)
+                )
+                {
+                    derived.Add(other);
+                }
+            }
+
+            if (derived.Count == 0)
+            {
+                continue;
+            }
+
+            derived.Sort(
+                static (left, right) =>
+                    StringComparer.Ordinal.Compare(
+                        left.EntityId.ToString("D"),
+                        right.EntityId.ToString("D")
+                    )
+            );
+            fallbackByEntityId[entity.EntityId] = derived;
+
+            foreach (var sub in derived)
+            {
+                if (seenPlanIds.Add(sub.EntityId))
+                {
+                    allPlanEntities.Add(sub);
+                }
+            }
+        }
+
+        return (fallbackByEntityId, allPlanEntities);
+    }
+
+    private static bool IsDualMarkedBase(RetainedEntityMetadata entity) =>
+        (
+            entity.MappingKind == EntityMappingKind.Tph
+            && entity.TphFilter is { MatchesAllRows: false }
+        )
+        || (
+            entity.MappingKind == EntityMappingKind.Tpt
+            && entity.TptHierarchy is { ExcludedSubtypeTables.Count: > 0 }
+        );
 
     private void ValidateTenantArgument(TenantContext? tenant)
     {

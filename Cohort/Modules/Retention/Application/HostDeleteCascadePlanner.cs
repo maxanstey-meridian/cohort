@@ -1,4 +1,5 @@
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application.Ports;
 
 namespace Cohort.Modules.Retention.Application;
 
@@ -7,10 +8,16 @@ internal sealed record PlannedHostDeleteCascadePath(
     string TargetTable,
     IReadOnlyList<CascadePathHop> Hops,
     RetainedEntityMetadata DescendantEntity,
-    IReadOnlyList<CascadePathHop>? CycleEdges = null
+    IReadOnlyList<CascadePathHop>? CycleEdges = null,
+    IReadOnlyList<CascadeEdgeRoots>? HopRoots = null,
+    IReadOnlyList<CascadeEdgeRoots>? CycleEdgeRoots = null
 )
 {
     public IReadOnlyList<CascadePathHop> CycleEdges { get; init; } = CycleEdges ?? [];
+
+    public IReadOnlyList<CascadeEdgeRoots> HopRoots { get; init; } = HopRoots ?? [];
+
+    public IReadOnlyList<CascadeEdgeRoots> CycleEdgeRoots { get; init; } = CycleEdgeRoots ?? [];
 }
 
 internal static class HostDeleteCascadePlanner
@@ -190,6 +197,7 @@ internal static class HostDeleteCascadePlanner
                 SchemaTableComparer.Instance
             );
             var currentHops = new List<CascadePathHop>();
+            var currentHopRoots = new List<CascadeEdgeRoots>();
             var currentChildRoots = new List<(string Schema, string Table)>();
 
             foreach (var edge in directIncoming)
@@ -211,6 +219,7 @@ internal static class HostDeleteCascadePlanner
                     visitedTables,
                     visitedSelfRefs,
                     currentHops,
+                    currentHopRoots,
                     currentChildRoots,
                     results
                 );
@@ -223,7 +232,7 @@ internal static class HostDeleteCascadePlanner
 
     private static (
         Dictionary<(string Schema, string Table), int> NodeToScc,
-        IReadOnlyList<CascadePathHop[]> SccCycleEdges
+        IReadOnlyList<(CascadePathHop[] Hops, CascadeEdgeRoots[] Roots)> SccCycleEdges
     ) ComputeMultiTableSccs(
         (string Schema, string Table) startKey,
         IReadOnlyList<TptInheritanceLink> tptLinks,
@@ -316,12 +325,14 @@ internal static class HostDeleteCascadePlanner
             return (nodeToScc, []);
         }
 
-        var sccCycleEdges = new CascadePathHop[multiTableSccs.Count][];
+        var sccCycleEdges = new (CascadePathHop[] Hops, CascadeEdgeRoots[] Roots)[
+            multiTableSccs.Count
+        ];
         for (var sccId = 0; sccId < multiTableSccs.Count; sccId++)
         {
             var sccNodes = multiTableSccs[sccId];
             var seenHops = new HashSet<CascadePathHop>(CascadePathHopComparer.Instance);
-            var cycleHops = new List<CascadePathHop>();
+            var cycleHops = new List<(CascadePathHop Hop, CascadeEdgeRoots Roots)>();
 
             foreach (var parentNode in sccNodes)
             {
@@ -347,28 +358,39 @@ internal static class HostDeleteCascadePlanner
                     var hop = CreateHop(edge, isSelfRef);
                     if (seenHops.Add(hop))
                     {
-                        cycleHops.Add(hop);
+                        cycleHops.Add((hop, CreateEdgeRoots(edge)));
                     }
                 }
             }
 
-            cycleHops.Sort(CompareCycleEdgeHops);
-            sccCycleEdges[sccId] = cycleHops.ToArray();
+            cycleHops.Sort(static (left, right) => CompareCycleEdgeHops(left.Hop, right.Hop));
+            var hopsArr = new CascadePathHop[cycleHops.Count];
+            var rootsArr = new CascadeEdgeRoots[cycleHops.Count];
+            for (var i = 0; i < cycleHops.Count; i++)
+            {
+                hopsArr[i] = cycleHops[i].Hop;
+                rootsArr[i] = cycleHops[i].Roots;
+            }
+
+            sccCycleEdges[sccId] = (hopsArr, rootsArr);
         }
 
         return (nodeToScc, sccCycleEdges);
     }
 
-    private static CascadePathHop[] CollectCycleEdgesForPath(
+    private static (
+        CascadePathHop[] CycleEdges,
+        CascadeEdgeRoots[] CycleEdgeRoots
+    ) CollectCycleEdgesForPath(
         (string Schema, string Table) startKey,
         List<(string Schema, string Table)> currentChildRoots,
         Dictionary<(string Schema, string Table), int> nodeToMultiTableScc,
-        IReadOnlyList<CascadePathHop[]> sccCycleEdges
+        IReadOnlyList<(CascadePathHop[] Hops, CascadeEdgeRoots[] Roots)> sccCycleEdges
     )
     {
         if (nodeToMultiTableScc.Count == 0)
         {
-            return [];
+            return ([], []);
         }
 
         var singleSccId = -1;
@@ -409,7 +431,7 @@ internal static class HostDeleteCascadePlanner
 
         if (singleSccId == -1)
         {
-            return [];
+            return ([], []);
         }
 
         if (multipleSccIds is null)
@@ -417,18 +439,30 @@ internal static class HostDeleteCascadePlanner
             return sccCycleEdges[singleSccId];
         }
 
-        var merged = new HashSet<CascadePathHop>(CascadePathHopComparer.Instance);
+        var seen = new HashSet<CascadePathHop>(CascadePathHopComparer.Instance);
+        var merged = new List<(CascadePathHop Hop, CascadeEdgeRoots Roots)>();
         foreach (var sccId in multipleSccIds)
         {
-            foreach (var hop in sccCycleEdges[sccId])
+            var (hops, roots) = sccCycleEdges[sccId];
+            for (var i = 0; i < hops.Length; i++)
             {
-                merged.Add(hop);
+                if (seen.Add(hops[i]))
+                {
+                    merged.Add((hops[i], roots[i]));
+                }
             }
         }
 
-        var sorted = merged.ToList();
-        sorted.Sort(CompareCycleEdgeHops);
-        return sorted.ToArray();
+        merged.Sort(static (left, right) => CompareCycleEdgeHops(left.Hop, right.Hop));
+        var mergedHops = new CascadePathHop[merged.Count];
+        var mergedRoots = new CascadeEdgeRoots[merged.Count];
+        for (var i = 0; i < merged.Count; i++)
+        {
+            mergedHops[i] = merged[i].Hop;
+            mergedRoots[i] = merged[i].Roots;
+        }
+
+        return (mergedHops, mergedRoots);
     }
 
     private static HashSet<(string Schema, string Table)> BuildSelfOwnedTptTableSet(
@@ -462,10 +496,11 @@ internal static class HostDeleteCascadePlanner
         Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>> ownedTableMap,
         Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingCascadeByParentRoot,
         Dictionary<(string Schema, string Table), int> nodeToMultiTableScc,
-        IReadOnlyList<CascadePathHop[]> sccCycleEdges,
+        IReadOnlyList<(CascadePathHop[] Hops, CascadeEdgeRoots[] Roots)> sccCycleEdges,
         HashSet<(string Schema, string Table)> visitedTables,
         HashSet<(string Schema, string Table)> visitedSelfRefs,
         List<CascadePathHop> currentHops,
+        List<CascadeEdgeRoots> currentHopRoots,
         List<(string Schema, string Table)> currentChildRoots,
         List<PlannedHostDeleteCascadePath> results
     )
@@ -498,13 +533,15 @@ internal static class HostDeleteCascadePlanner
         }
 
         currentHops.Add(CreateHop(edge, isSelfRef));
+        currentHopRoots.Add(CreateEdgeRoots(edge));
         currentChildRoots.Add(childRoot);
         try
         {
             if (ownedTableMap.TryGetValue(childRoot, out var owners))
             {
                 var hopSnapshot = currentHops.ToArray();
-                var cycleEdges = CollectCycleEdgesForPath(
+                var hopRootsSnapshot = currentHopRoots.ToArray();
+                var (cycleEdges, cycleEdgeRoots) = CollectCycleEdgesForPath(
                     startKey,
                     currentChildRoots,
                     nodeToMultiTableScc,
@@ -518,7 +555,9 @@ internal static class HostDeleteCascadePlanner
                             startKey.Table,
                             hopSnapshot,
                             descendantEntity,
-                            cycleEdges
+                            cycleEdges,
+                            hopRootsSnapshot,
+                            cycleEdgeRoots
                         )
                     );
                 }
@@ -550,6 +589,7 @@ internal static class HostDeleteCascadePlanner
                     visitedTables,
                     visitedSelfRefs,
                     currentHops,
+                    currentHopRoots,
                     currentChildRoots,
                     results
                 );
@@ -558,6 +598,7 @@ internal static class HostDeleteCascadePlanner
         finally
         {
             currentHops.RemoveAt(currentHops.Count - 1);
+            currentHopRoots.RemoveAt(currentHopRoots.Count - 1);
             currentChildRoots.RemoveAt(currentChildRoots.Count - 1);
             if (addedToVisitedTables)
             {
@@ -570,6 +611,9 @@ internal static class HostDeleteCascadePlanner
             }
         }
     }
+
+    private static CascadeEdgeRoots CreateEdgeRoots(ForeignKeyEdge edge) =>
+        new(edge.ParentRootSchema, edge.ParentRootTable, edge.ChildRootSchema, edge.ChildRootTable);
 
     private static CascadePathHop CreateHop(ForeignKeyEdge edge, bool isSelfRef) =>
         new(

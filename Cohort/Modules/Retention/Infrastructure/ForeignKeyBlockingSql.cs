@@ -3,6 +3,7 @@ using System.Text;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
 using Npgsql;
 
 namespace Cohort.Modules.Retention.Infrastructure;

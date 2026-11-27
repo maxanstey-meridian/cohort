@@ -6,6 +6,7 @@ using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;

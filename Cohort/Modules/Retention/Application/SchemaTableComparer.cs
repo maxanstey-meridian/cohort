@@ -1,6 +1,6 @@
-namespace Cohort.Modules.Registry.Contracts;
+namespace Cohort.Modules.Retention.Application;
 
-internal sealed record SchemaTableComparer : IEqualityComparer<(string Schema, string Table)>
+internal sealed class SchemaTableComparer : IEqualityComparer<(string Schema, string Table)>
 {
     public static readonly SchemaTableComparer Instance = new();
 

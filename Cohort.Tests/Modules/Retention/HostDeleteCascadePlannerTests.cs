@@ -1604,6 +1604,305 @@ public sealed class HostDeleteCascadePlannerTests
         targets[1].FallbackSubtypeTargets.Should().BeNull();
     }
 
+    [Fact]
+    public async Task Service_uses_per_tenant_LegalMin_for_explicit_tenant_mixed_batch_and_tenantless_intermediate_and_preserves_caller_TenantContext_verbatim()
+    {
+        var tenantlessParent = PlainEntity(_idA, "tenantless-parent-cat", "public", "tl_parents");
+        var tenantedParent = MultiTenantEntity(_idB, "tenanted-parent-cat", "public", "mt_parents");
+        var tenantedChild = MultiTenantEntity(_idC, "tenanted-child-cat", "public", "mt_children");
+        var tenantlessMid = PlainEntity(_idD, "tenantless-mid-cat", "public", "tl_mid");
+
+        var tphIdBase = Guid.Parse("51000000-0000-0000-0000-000000000005");
+        var tphIdDerived = Guid.Parse("51000000-0000-0000-0000-000000000006");
+        var tphBase = new RetainedEntityMetadata(
+            typeof(HierarchyBase),
+            tphIdBase,
+            "tph-tl-base-cat",
+            "tph_tl_items",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table("public", "tph_tl_items")],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: ["Base"]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+        var tphDerived = new RetainedEntityMetadata(
+            typeof(HierarchyDerivedOne),
+            tphIdDerived,
+            "tph-mt-derived-cat",
+            "tph_tl_items",
+            "public",
+            [IntColumn("id")],
+            AnchorColumn(),
+            IsAnchorNullable: false,
+            TenantColumn: TenantColumn(),
+            IsTenantNullable: false,
+            IsTenantless: false,
+            EntityMappingKind.Tph,
+            PhysicalTables: [Table("public", "tph_tl_items", TenantColumn())],
+            TphFilter: new TphFilterMetadata(
+                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
+                MatchesAllRows: false,
+                IncludedDiscriminatorValues: ["DerivedOne"]
+            ),
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null
+        );
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_child_tl_parent",
+                "public",
+                "mt_children",
+                ["tl_parent_id"],
+                "public",
+                "tl_parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_child_mt_parent",
+                "public",
+                "mt_children",
+                ["mt_parent_id"],
+                "public",
+                "mt_parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_mid_mt_parent",
+                "public",
+                "tl_mid",
+                ["mt_parent_id"],
+                "public",
+                "mt_parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                4,
+                "fk_child_tl_mid",
+                "public",
+                "mt_children",
+                ["tl_mid_id"],
+                "public",
+                "tl_mid",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var ukTenant = new TenantContext(
+            _tenant1,
+            "UK",
+            new Dictionary<string, string> { ["tier"] = "regulated" }
+        );
+
+        var ruleProvider = new FakeRetentionRuleProvider(ctx =>
+            ctx.Tenant?.Jurisdiction == "UK"
+                ? new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(90)
+                )
+                : new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+        );
+
+        var harness = CreateService(
+            MultiTenantOptions(),
+            [tenantlessParent, tenantedParent, tenantedChild, tenantlessMid, tphBase, tphDerived],
+            edges: edges,
+            ruleProvider: ruleProvider
+        );
+
+        // Mixed batch with explicit TenantContext: tenantless parent + tenanted parent +
+        // dual-marked tenantless TPH base.
+        await harness.Service.ExecuteAsync(
+            [
+                RetainedRow.ForKey(_idA, null, 1),
+                RetainedRow.ForKey(_idB, _tenant1, 2),
+                RetainedRow.ForKey(tphIdBase, null, 3),
+            ],
+            _ => Task.CompletedTask,
+            ukTenant
+        );
+
+        var targets = harness.Store.Calls.Should().ContainSingle().Subject.Targets;
+        targets.Should().HaveCount(3);
+
+        // 1) Tenantless parent cascading to tenanted child uses per-tenant resolver even with
+        // explicit ukTenant, and preserves ukTenant verbatim when called for _tenant1.
+        var tlCascade = targets[0]
+            .CascadeTargets.Should()
+            .ContainSingle(c => c.DescendantEntity.EntityId == _idC)
+            .Subject;
+        tlCascade.LegalMinCutoff.Should().BeNull();
+        tlCascade.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+
+        var ukCutoff = await tlCascade.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        ukCutoff
+            .Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(90),
+                        TimeZoneInfo.Utc
+                    ),
+                    CalendarCutoff.ComputeDate(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(90),
+                        TimeZoneInfo.Utc
+                    )
+                )
+            );
+        ruleProvider
+            .ReceivedContexts.Should()
+            .Contain(c =>
+                c.Category == "tenanted-child-cat" && ReferenceEquals(c.Tenant, ukTenant)
+            );
+
+        var t2Cutoff = await tlCascade.ResolveTenantLegalMinCutoff!(
+            _tenant2,
+            CancellationToken.None
+        );
+        t2Cutoff
+            .Should()
+            .Be(
+                new HostDeleteLegalMinCutoff(
+                    CalendarCutoff.Compute(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(30),
+                        TimeZoneInfo.Utc
+                    ),
+                    CalendarCutoff.ComputeDate(
+                        _fixedNow,
+                        RetentionPeriod.FromDays(30),
+                        TimeZoneInfo.Utc
+                    )
+                )
+            );
+
+        // 2) Tenanted parent: direct cascade to tenanted child uses fast-path eager cutoff,
+        // while transitive cascade through tenantless intermediate uses per-tenant resolver.
+        var directMtCascade = targets[1]
+            .CascadeTargets.Should()
+            .ContainSingle(c => c.DescendantEntity.EntityId == _idC && c.Hops.Count == 1)
+            .Subject;
+        directMtCascade.LegalMinCutoff.Should().NotBeNull();
+        directMtCascade.ResolveTenantLegalMinCutoff.Should().BeNull();
+
+        var viaMidCascade = targets[1]
+            .CascadeTargets.Should()
+            .ContainSingle(c => c.DescendantEntity.EntityId == _idC && c.Hops.Count == 2)
+            .Subject;
+        viaMidCascade.LegalMinCutoff.Should().BeNull();
+        viaMidCascade.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+
+        // 3) Tenantless dual-marked TPH base with explicit ukTenant: tenanted derived subtype
+        // must leave subRow.TenantId null and attach per-tenant LegalMin resolver.
+        var fallback = targets[2].FallbackSubtypeTargets.Should().ContainSingle().Subject;
+        fallback.Entity.EntityId.Should().Be(tphIdDerived);
+        fallback.Row.TenantId.Should().BeNull();
+        fallback.LegalMinCutoff.Should().BeNull();
+        fallback.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Planner_records_partition_root_endpoints_on_hop_roots_and_cycle_edge_roots_for_leaf_partition_cascades()
+    {
+        var entityA = PlainEntity(_idA, "a", "public", "part_a");
+        var entityB = PlainEntity(_idB, "b", "public", "part_b");
+        var registry = new FakeRetentionRegistry(entityA, entityB);
+
+        var edges = new[]
+        {
+            new ForeignKeyEdge(
+                1,
+                "fk_b_leaf_a",
+                ChildSchema: "public",
+                ChildTable: "part_b_2025",
+                ChildRootSchema: "public",
+                ChildRootTable: "part_b",
+                ChildColumns: ["a_id"],
+                ParentSchema: "public",
+                ParentTable: "part_a",
+                ParentRootSchema: "public",
+                ParentRootTable: "part_a",
+                ParentColumns: ["id"],
+                ForeignKeyDeleteAction.Cascade,
+                IsDeferrable: false,
+                InitiallyDeferred: false,
+                SetNullColumns: null
+            ),
+            new ForeignKeyEdge(
+                2,
+                "fk_a_b_leaf",
+                ChildSchema: "public",
+                ChildTable: "part_a",
+                ChildRootSchema: "public",
+                ChildRootTable: "part_a",
+                ChildColumns: ["b_id"],
+                ParentSchema: "public",
+                ParentTable: "part_b_2025",
+                ParentRootSchema: "public",
+                ParentRootTable: "part_b",
+                ParentColumns: ["id"],
+                ForeignKeyDeleteAction.Cascade,
+                IsDeferrable: false,
+                InitiallyDeferred: false,
+                SetNullColumns: null
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([entityA], registry, edges);
+
+        var pathToB = plans[_idA]
+            .Should()
+            .ContainSingle(p => p.DescendantEntity.EntityId == _idB)
+            .Subject;
+        pathToB.Hops.Should().ContainSingle().Which.ChildTable.Should().Be("part_b_2025");
+        pathToB
+            .HopRoots.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new CascadeEdgeRoots("public", "part_a", "public", "part_b"));
+        pathToB.CycleEdges.Should().HaveCount(2);
+        pathToB.CycleEdgeRoots.Should().HaveCount(2);
+        pathToB
+            .CycleEdgeRoots.Should()
+            .Contain(new CascadeEdgeRoots("public", "part_a", "public", "part_b"));
+        pathToB
+            .CycleEdgeRoots.Should()
+            .Contain(new CascadeEdgeRoots("public", "part_b", "public", "part_a"));
+    }
+
     // --- Helpers & hand-written fakes ---
 
     private sealed record ServiceHarness(

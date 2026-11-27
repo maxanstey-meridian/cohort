@@ -74,6 +74,7 @@ internal sealed class HostDeleteGuardService(
                     );
 
                     var involvedEntities = CollectInvolvedEntities(allPlanEntities, cascadePlans);
+                    var ownedTableTenancy = BuildOwnedTableTenancyMap(registry.Entities);
                     var cutoffsByEntityId = new Dictionary<Guid, HostDeleteLegalMinCutoff?>(
                         involvedEntities.Count
                     );
@@ -97,9 +98,14 @@ internal sealed class HostDeleteGuardService(
                             return cached;
                         }
 
+                        var tenantContext =
+                            effectiveTenantContext is not null
+                            && rowTenantId == effectiveTenantContext.Id
+                                ? effectiveTenantContext
+                                : new TenantContext(rowTenantId);
                         var resolutionContext = new RetentionResolutionContext(
                             targetEntity.Category,
-                            new TenantContext(rowTenantId),
+                            tenantContext,
                             asOf
                         );
                         var rule = await ruleProvider
@@ -111,14 +117,40 @@ internal sealed class HostDeleteGuardService(
                         return computed;
                     }
 
+                    Func<
+                        Guid,
+                        CancellationToken,
+                        Task<HostDeleteLegalMinCutoff?>
+                    > GetPerTenantResolver(RetainedEntityMetadata targetEntity)
+                    {
+                        if (
+                            !perTenantResolversByEntityId.TryGetValue(
+                                targetEntity.EntityId,
+                                out var resolver
+                            )
+                        )
+                        {
+                            var capturedEntity = targetEntity;
+                            resolver = (rowTenantId, ct) =>
+                                ResolveTenantCutoffAsync(capturedEntity, rowTenantId, ct);
+                            perTenantResolversByEntityId[targetEntity.EntityId] = resolver;
+                        }
+
+                        return resolver;
+                    }
+
+                    var eagerEntityIds = CollectEagerResolutionEntityIds(
+                        distinctTargetEntities,
+                        fallbackSubtypesByEntityId,
+                        cascadePlans,
+                        ownedTableTenancy,
+                        effectiveTenantContext
+                    );
+
                     foreach (var entity in involvedEntities)
                     {
-                        if (NeedsPerTenantLegalMin(entity, effectiveTenantContext))
+                        if (!eagerEntityIds.Contains(entity.EntityId))
                         {
-                            cutoffsByEntityId[entity.EntityId] = null;
-                            var capturedEntity = entity;
-                            perTenantResolversByEntityId[entity.EntityId] = (rowTenantId, ct) =>
-                                ResolveTenantCutoffAsync(capturedEntity, rowTenantId, ct);
                             continue;
                         }
 
@@ -142,10 +174,13 @@ internal sealed class HostDeleteGuardService(
                     foreach (var (entity, row) in validatedRows)
                     {
                         var cascadeTargets = BuildCascadeTargets(
-                            entity.EntityId,
+                            entity,
+                            forcePerTenantFromStart: entity.IsTenantless,
                             cascadePlans,
+                            ownedTableTenancy,
+                            effectiveTenantContext,
                             cutoffsByEntityId,
-                            perTenantResolversByEntityId
+                            GetPerTenantResolver
                         );
 
                         IReadOnlyList<HostDeleteTargetRow>? fallbackTargets = null;
@@ -160,9 +195,12 @@ internal sealed class HostDeleteGuardService(
                             var subTargets = new List<HostDeleteTargetRow>(derivedSubtypes.Count);
                             foreach (var sub in derivedSubtypes)
                             {
-                                var subTenantId = sub.IsTenantless
-                                    ? null
-                                    : effectiveTenantContext?.Id;
+                                var subTenantId =
+                                    entity.IsTenantless || sub.IsTenantless ? null : row.TenantId;
+                                var subNeedsPerTenant =
+                                    options.TenancyMode == TenancyMode.MultiTenant
+                                    && !sub.IsTenantless
+                                    && (effectiveTenantContext is null || entity.IsTenantless);
                                 var subRow = RetainedRow.ForKey(
                                     sub.EntityId,
                                     subTenantId,
@@ -172,17 +210,23 @@ internal sealed class HostDeleteGuardService(
                                     new HostDeleteTargetRow(
                                         sub,
                                         subRow,
-                                        cutoffsByEntityId[sub.EntityId],
+                                        subNeedsPerTenant
+                                            ? null
+                                            : cutoffsByEntityId.GetValueOrDefault(sub.EntityId),
                                         BuildCascadeTargets(
-                                            sub.EntityId,
+                                            sub,
+                                            forcePerTenantFromStart: entity.IsTenantless
+                                                || sub.IsTenantless,
                                             cascadePlans,
+                                            ownedTableTenancy,
+                                            effectiveTenantContext,
                                             cutoffsByEntityId,
-                                            perTenantResolversByEntityId
+                                            GetPerTenantResolver
                                         ),
                                         FallbackSubtypeTargets: null,
-                                        ResolveTenantLegalMinCutoff: perTenantResolversByEntityId.GetValueOrDefault(
-                                            sub.EntityId
-                                        )
+                                        ResolveTenantLegalMinCutoff: subNeedsPerTenant
+                                            ? GetPerTenantResolver(sub)
+                                            : null
                                     )
                                 );
                             }
@@ -194,10 +238,10 @@ internal sealed class HostDeleteGuardService(
                             new HostDeleteTargetRow(
                                 entity,
                                 row,
-                                cutoffsByEntityId[entity.EntityId],
+                                cutoffsByEntityId.GetValueOrDefault(entity.EntityId),
                                 cascadeTargets,
                                 fallbackTargets,
-                                perTenantResolversByEntityId.GetValueOrDefault(entity.EntityId)
+                                ResolveTenantLegalMinCutoff: null
                             )
                         );
                     }
@@ -219,13 +263,192 @@ internal sealed class HostDeleteGuardService(
         return outcome;
     }
 
-    private bool NeedsPerTenantLegalMin(
-        RetainedEntityMetadata entity,
+    private bool CascadeNeedsPerTenantLegalMin(
+        PlannedHostDeleteCascadePath path,
+        bool forcePerTenantFromStart,
+        Dictionary<(string Schema, string Table), bool> ownedTableTenancy,
         TenantContext? effectiveTenantContext
     ) =>
         options.TenancyMode == TenancyMode.MultiTenant
-        && !entity.IsTenantless
-        && effectiveTenantContext is null;
+        && !path.DescendantEntity.IsTenantless
+        && (
+            effectiveTenantContext is null
+            || forcePerTenantFromStart
+            || PathTouchesTenantlessTable(path, ownedTableTenancy)
+        );
+
+    private static bool PathTouchesTenantlessTable(
+        PlannedHostDeleteCascadePath path,
+        Dictionary<(string Schema, string Table), bool> ownedTableTenancy
+    )
+    {
+        for (var i = 0; i < path.Hops.Count - 1; i++)
+        {
+            var childRoot =
+                i < path.HopRoots.Count
+                    ? (path.HopRoots[i].ChildRootSchema, path.HopRoots[i].ChildRootTable)
+                    : (path.Hops[i].ChildSchema, path.Hops[i].ChildTable);
+            if (!IsTableAlwaysTenanted(childRoot, ownedTableTenancy))
+            {
+                return true;
+            }
+        }
+
+        for (var i = 0; i < path.CycleEdges.Count; i++)
+        {
+            var (parentRoot, childRoot) =
+                i < path.CycleEdgeRoots.Count
+                    ? (
+                        (
+                            path.CycleEdgeRoots[i].ParentRootSchema,
+                            path.CycleEdgeRoots[i].ParentRootTable
+                        ),
+                        (
+                            path.CycleEdgeRoots[i].ChildRootSchema,
+                            path.CycleEdgeRoots[i].ChildRootTable
+                        )
+                    )
+                    : (
+                        (path.CycleEdges[i].ParentSchema, path.CycleEdges[i].ParentTable),
+                        (path.CycleEdges[i].ChildSchema, path.CycleEdges[i].ChildTable)
+                    );
+            if (
+                !IsTableAlwaysTenanted(parentRoot, ownedTableTenancy)
+                || !IsTableAlwaysTenanted(childRoot, ownedTableTenancy)
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsTableAlwaysTenanted(
+        (string Schema, string Table) rootTable,
+        Dictionary<(string Schema, string Table), bool> ownedTableTenancy
+    ) => ownedTableTenancy.TryGetValue(rootTable, out var alwaysTenanted) && alwaysTenanted;
+
+    private static Dictionary<(string Schema, string Table), bool> BuildOwnedTableTenancyMap(
+        IReadOnlyList<RetainedEntityMetadata> entities
+    )
+    {
+        var map = new Dictionary<(string Schema, string Table), bool>(SchemaTableComparer.Instance);
+        foreach (var entity in entities)
+        {
+            var isTenanted = !entity.IsTenantless;
+            if (entity.TptHierarchy is not null)
+            {
+                if (entity.Schema is not null && entity.TableName is not null)
+                {
+                    RecordTableTenancy(map, (entity.Schema, entity.TableName), isTenanted);
+                }
+
+                foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
+                {
+                    RecordTableTenancy(
+                        map,
+                        (ownedDescendant.Schema, ownedDescendant.TableName),
+                        isTenanted
+                    );
+                }
+
+                continue;
+            }
+
+            foreach (var physicalTable in entity.PhysicalTables)
+            {
+                RecordTableTenancy(
+                    map,
+                    (physicalTable.Schema, physicalTable.TableName),
+                    isTenanted
+                );
+            }
+        }
+
+        return map;
+    }
+
+    private static void RecordTableTenancy(
+        Dictionary<(string Schema, string Table), bool> map,
+        (string Schema, string Table) key,
+        bool isTenanted
+    )
+    {
+        if (map.TryGetValue(key, out var existing))
+        {
+            map[key] = existing && isTenanted;
+        }
+        else
+        {
+            map[key] = isTenanted;
+        }
+    }
+
+    private HashSet<Guid> CollectEagerResolutionEntityIds(
+        List<RetainedEntityMetadata> distinctTargetEntities,
+        Dictionary<Guid, IReadOnlyList<RetainedEntityMetadata>> fallbackSubtypesByEntityId,
+        IReadOnlyDictionary<Guid, IReadOnlyList<PlannedHostDeleteCascadePath>> cascadePlans,
+        Dictionary<(string Schema, string Table), bool> ownedTableTenancy,
+        TenantContext? effectiveTenantContext
+    )
+    {
+        var eagerIds = new HashSet<Guid>();
+
+        void RecordCascadeEager(Guid startEntityId, bool forcePerTenantFromStart)
+        {
+            if (!cascadePlans.TryGetValue(startEntityId, out var paths))
+            {
+                return;
+            }
+
+            foreach (var path in paths)
+            {
+                if (
+                    !CascadeNeedsPerTenantLegalMin(
+                        path,
+                        forcePerTenantFromStart,
+                        ownedTableTenancy,
+                        effectiveTenantContext
+                    )
+                )
+                {
+                    eagerIds.Add(path.DescendantEntity.EntityId);
+                }
+            }
+        }
+
+        foreach (var entity in distinctTargetEntities)
+        {
+            eagerIds.Add(entity.EntityId);
+            RecordCascadeEager(entity.EntityId, forcePerTenantFromStart: entity.IsTenantless);
+
+            if (
+                fallbackSubtypesByEntityId.TryGetValue(entity.EntityId, out var derivedSubtypes)
+                && derivedSubtypes.Count > 0
+            )
+            {
+                foreach (var sub in derivedSubtypes)
+                {
+                    var subNeedsPerTenant =
+                        options.TenancyMode == TenancyMode.MultiTenant
+                        && !sub.IsTenantless
+                        && (effectiveTenantContext is null || entity.IsTenantless);
+                    if (!subNeedsPerTenant)
+                    {
+                        eagerIds.Add(sub.EntityId);
+                    }
+
+                    RecordCascadeEager(
+                        sub.EntityId,
+                        forcePerTenantFromStart: entity.IsTenantless || sub.IsTenantless
+                    );
+                }
+            }
+        }
+
+        return eagerIds;
+    }
 
     private static HostDeleteLegalMinCutoff? ComputeLegalMinCutoff(
         RetentionRule? rule,
@@ -239,29 +462,44 @@ internal sealed class HostDeleteGuardService(
             )
             : null;
 
-    private static List<HostDeleteCascadeTarget> BuildCascadeTargets(
-        Guid entityId,
+    private List<HostDeleteCascadeTarget> BuildCascadeTargets(
+        RetainedEntityMetadata startEntity,
+        bool forcePerTenantFromStart,
         IReadOnlyDictionary<Guid, IReadOnlyList<PlannedHostDeleteCascadePath>> cascadePlans,
+        Dictionary<(string Schema, string Table), bool> ownedTableTenancy,
+        TenantContext? effectiveTenantContext,
         Dictionary<Guid, HostDeleteLegalMinCutoff?> cutoffsByEntityId,
-        Dictionary<
-            Guid,
+        Func<
+            RetainedEntityMetadata,
             Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>
-        > perTenantResolversByEntityId
+        > getPerTenantResolver
     )
     {
-        var plannedPaths = cascadePlans.TryGetValue(entityId, out var paths) ? paths : [];
+        var plannedPaths = cascadePlans.TryGetValue(startEntity.EntityId, out var paths)
+            ? paths
+            : [];
         var cascadeTargets = new List<HostDeleteCascadeTarget>(plannedPaths.Count);
         foreach (var path in plannedPaths)
         {
+            var needsPerTenant = CascadeNeedsPerTenantLegalMin(
+                path,
+                forcePerTenantFromStart,
+                ownedTableTenancy,
+                effectiveTenantContext
+            );
             cascadeTargets.Add(
                 new HostDeleteCascadeTarget(
                     path.TargetSchema,
                     path.TargetTable,
                     path.Hops,
                     path.DescendantEntity,
-                    cutoffsByEntityId[path.DescendantEntity.EntityId],
-                    perTenantResolversByEntityId.GetValueOrDefault(path.DescendantEntity.EntityId),
-                    path.CycleEdges
+                    needsPerTenant
+                        ? null
+                        : cutoffsByEntityId.GetValueOrDefault(path.DescendantEntity.EntityId),
+                    needsPerTenant ? getPerTenantResolver(path.DescendantEntity) : null,
+                    path.CycleEdges,
+                    path.HopRoots,
+                    path.CycleEdgeRoots
                 )
             );
         }

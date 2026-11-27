@@ -2648,6 +2648,263 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         resolvePhysical.Should().Throw<InvalidOperationException>().WithMessage("*unmapped_table*");
     }
 
+    [Fact]
+    public async Task MultiTenant_explicit_tenant_mixed_batch_and_tenantless_intermediate_enforce_per_tenant_LegalMin()
+    {
+        var ukTenantId = Guid.Parse("77000000-0000-0000-0000-000000000201");
+        var usTenantId = Guid.Parse("77000000-0000-0000-0000-000000000202");
+        var ukTenant = new TenantContext(
+            ukTenantId,
+            "UK",
+            new Dictionary<string, string> { ["tier"] = "regulated" }
+        );
+
+        var provider = new DelegateRuleProvider(ctx =>
+        {
+            if (ctx.Category == "hd-f1-child")
+            {
+                var legalMin =
+                    ctx.Tenant?.Id == usTenantId
+                        ? RetentionPeriod.FromDays(60)
+                        : RetentionPeriod.FromDays(5);
+                return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge, legalMin);
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+        var oldAnchor = _fixedNow.AddDays(-90);
+        var midAnchor = _fixedNow.AddDays(-20);
+
+        await using var scenario =
+            await CreateFixedClockScenarioAsync<MultiTenantIntermediateDbContext>(
+                provider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    ctx.Set<F1TenantlessParent>()
+                        .Add(new F1TenantlessParent { Id = 1, Anchor = oldAnchor });
+                    ctx.Set<F1TenantedParent>()
+                        .Add(
+                            new F1TenantedParent
+                            {
+                                Id = 1,
+                                TenantId = ukTenantId,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    ctx.Set<F1TenantlessMid>()
+                        .Add(
+                            new F1TenantlessMid
+                            {
+                                Id = 1,
+                                TenantedParentId = 1,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    ctx.Set<F1TenantedChild>()
+                        .AddRange([
+                            new F1TenantedChild
+                            {
+                                Id = 1,
+                                TenantId = usTenantId,
+                                TenantlessParentId = 1,
+                                Anchor = midAnchor,
+                            },
+                            new F1TenantedChild
+                            {
+                                Id = 2,
+                                TenantId = usTenantId,
+                                TenantlessMidId = 1,
+                                Anchor = midAnchor,
+                            },
+                        ]);
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        // 1) Explicit ukTenant passed alongside tenantless parent: US child (20 days old < 60d US
+        // LegalMin) must protect the delete even though UK LegalMin is only 5 days.
+        var explicitOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_f1TlParentEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run"),
+            ukTenant
+        );
+        explicitOutcome.Should().Be(HostDeleteOutcome.Protected);
+
+        // 2) Tenanted UK parent cascading through tenantless intermediate to US grandchild:
+        // US grandchild (20 days old < 60d US LegalMin) must protect the delete.
+        var midOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_f1MtParentEntityId, ukTenantId, 1)],
+            _ => throw new InvalidOperationException("must not run"),
+            ukTenant
+        );
+        midOutcome.Should().Be(HostDeleteOutcome.Protected);
+
+        // Move both US children past 60d LegalMin -> both deletes now execute.
+        await scenario.Context.Database.ExecuteSqlRawAsync(
+            """UPDATE public.hd_f1_children SET "Anchor" = @anchor;""",
+            new NpgsqlParameter("anchor", oldAnchor)
+        );
+
+        var executedOutcome = await scenario.Guard.ExecuteAsync(
+            [
+                RetainedRow.ForKey(_f1TlParentEntityId, null, 1),
+                RetainedRow.ForKey(_f1MtParentEntityId, ukTenantId, 1),
+            ],
+            async ct =>
+            {
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_f1_tl_parents WHERE "Id" = 1;""",
+                    ct
+                );
+                await ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_f1_mt_parents WHERE "Id" = 1;""",
+                    ct
+                );
+            },
+            ukTenant
+        );
+        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+
+        // 3) Dual-marked tenantless TPT base with explicit ukTenant targeting a US derived row:
+        // must lock without filtering by ukTenantId and protect under US LegalMin.
+        var tptProvider = new DelegateRuleProvider(ctx =>
+        {
+            if (ctx.Category == "hd-dual-tpt-mt-derived")
+            {
+                var legalMin =
+                    ctx.Tenant?.Id == usTenantId
+                        ? RetentionPeriod.FromDays(60)
+                        : RetentionPeriod.FromDays(5);
+                return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge, legalMin);
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+        await using var tptScenario = await CreateFixedClockScenarioAsync<DualMarkedMtTptDbContext>(
+            tptProvider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<DualTptMtDerived>()
+                    .Add(
+                        new DualTptMtDerived
+                        {
+                            Id = 1,
+                            TenantId = usTenantId,
+                            Anchor = midAnchor,
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var tptProtected = await tptScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run"),
+            ukTenant
+        );
+        tptProtected.Should().Be(HostDeleteOutcome.Protected);
+    }
+
+    [Fact]
+    public async Task Leaf_partition_attached_ON_DELETE_CASCADE_and_multi_table_cycle_enforce_LegalMin_without_throwing()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-part-a", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-part-b",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario =
+            await CreateFixedClockScenarioAsync<LeafPartitionCascadeDbContext>(provider, o =>
+                o.SingleTenant()
+            );
+
+        // Replace EF-created plain tables with a partitioned hd_part_b (leaf hd_part_b_p1) and
+        // leaf-partition-attached ON DELETE CASCADE cycle: hd_part_b_p1 <-> hd_part_a.
+        await ExecuteSqlAsync(
+            scenario.Context,
+            """
+            DROP TABLE IF EXISTS public.hd_part_b CASCADE;
+            DROP TABLE IF EXISTS public.hd_part_a CASCADE;
+
+            CREATE TABLE public.hd_part_a (
+                "Id" integer NOT NULL PRIMARY KEY,
+                "BId" integer NULL,
+                "Anchor" timestamptz NOT NULL
+            );
+
+            CREATE TABLE public.hd_part_b (
+                "Id" integer NOT NULL,
+                "AId" integer NULL,
+                "Anchor" timestamptz NOT NULL,
+                PRIMARY KEY ("Id")
+            ) PARTITION BY RANGE ("Id");
+
+            CREATE TABLE public.hd_part_b_p1 PARTITION OF public.hd_part_b
+                FOR VALUES FROM (1) TO (1000);
+
+            ALTER TABLE public.hd_part_b_p1
+                ADD CONSTRAINT fk_part_b_p1_a
+                FOREIGN KEY ("AId") REFERENCES public.hd_part_a ("Id") ON DELETE CASCADE;
+
+            ALTER TABLE public.hd_part_a
+                ADD CONSTRAINT fk_part_a_b_p1
+                FOREIGN KEY ("BId") REFERENCES public.hd_part_b_p1 ("Id") ON DELETE CASCADE;
+            """,
+            CancellationToken.None
+        );
+
+        // Seed depth-3 cycle across the leaf partition: a1 -> b1 -> a2 -> b2 (inside LegalMin).
+        await scenario.Context.Database.ExecuteSqlRawAsync(
+            """
+            INSERT INTO public.hd_part_a ("Id", "BId", "Anchor") VALUES (1, NULL, @old);
+            INSERT INTO public.hd_part_b ("Id", "AId", "Anchor") VALUES (1, 1, @old);
+            INSERT INTO public.hd_part_a ("Id", "BId", "Anchor") VALUES (2, 1, @old);
+            INSERT INTO public.hd_part_b ("Id", "AId", "Anchor") VALUES (2, 2, @recent);
+            """,
+            new NpgsqlParameter("old", oldAnchor),
+            new NpgsqlParameter("recent", recentAnchor)
+        );
+
+        var protectedOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_partAEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
+
+        // Move b2 past LegalMin -> delete now executes cleanly across the cycle.
+        await scenario.Context.Database.ExecuteSqlRawAsync(
+            """UPDATE public.hd_part_b SET "Anchor" = @old WHERE "Id" = 2;""",
+            new NpgsqlParameter("old", oldAnchor)
+        );
+
+        var executedOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_partAEntityId, null, 1)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_part_a WHERE "Id" = 1;""",
+                    ct
+                )
+        );
+        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+    }
+
     // --- Shared helpers ---
 
     private Task<OracleScenario<TContext>> CreateFixedClockScenarioAsync<TContext>(
@@ -3586,6 +3843,148 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                     .WithMany()
                     .HasForeignKey(r => r.AId)
                     .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private static readonly Guid _f1TlParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000021"
+    );
+    private static readonly Guid _f1MtParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000022"
+    );
+    private static readonly Guid _partAEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000025"
+    );
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000021")]
+    [Retain("hd-f1-tl-parent", "Anchor")]
+    [RetentionTenantless]
+    private sealed class F1TenantlessParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000022")]
+    [Retain("hd-f1-mt-parent", "Anchor")]
+    private sealed class F1TenantedParent
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000023")]
+    [Retain("hd-f1-tl-mid", "Anchor")]
+    [RetentionTenantless]
+    private sealed class F1TenantlessMid
+    {
+        public int Id { get; set; }
+
+        public int TenantedParentId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000024")]
+    [Retain("hd-f1-child", "Anchor")]
+    private sealed class F1TenantedChild
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public int? TenantlessParentId { get; set; }
+
+        public int? TenantlessMidId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class MultiTenantIntermediateDbContext(
+        DbContextOptions<MultiTenantIntermediateDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<F1TenantlessParent>(e =>
+            {
+                e.ToTable("hd_f1_tl_parents");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<F1TenantedParent>(e =>
+            {
+                e.ToTable("hd_f1_mt_parents");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<F1TenantlessMid>(e =>
+            {
+                e.ToTable("hd_f1_tl_mid");
+                e.HasKey(r => r.Id);
+                e.HasOne<F1TenantedParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.TenantedParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<F1TenantedChild>(e =>
+            {
+                e.ToTable("hd_f1_children");
+                e.HasKey(r => r.Id);
+                e.HasOne<F1TenantlessParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.TenantlessParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                e.HasOne<F1TenantlessMid>()
+                    .WithMany()
+                    .HasForeignKey(r => r.TenantlessMidId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000025")]
+    [Retain("hd-part-a", "Anchor")]
+    private sealed class PartNodeA
+    {
+        public int Id { get; set; }
+
+        public int? BId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000026")]
+    [Retain("hd-part-b", "Anchor")]
+    private sealed class PartNodeB
+    {
+        public int Id { get; set; }
+
+        public int? AId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class LeafPartitionCascadeDbContext(
+        DbContextOptions<LeafPartitionCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PartNodeA>(e =>
+            {
+                e.ToTable("hd_part_a");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<PartNodeB>(e =>
+            {
+                e.ToTable("hd_part_b");
+                e.HasKey(r => r.Id);
             });
             modelBuilder.ConfigureCohortTables();
         }

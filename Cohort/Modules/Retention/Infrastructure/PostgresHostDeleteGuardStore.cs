@@ -7,6 +7,7 @@ using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Npgsql;
 using NpgsqlTypes;
@@ -703,12 +704,12 @@ internal sealed class PostgresHostDeleteGuardStore(
         var lockTargets = new List<string> { leafAlias };
         if (descendantForLock is { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt)
         {
-            var leafHop = cascadeTarget.Hops[depth];
+            var leafRoots = GetHopRoots(cascadeTarget, depth);
             AppendTptDescendantLockJoins(
                 sql,
                 leafAlias,
-                leafHop.ChildSchema,
-                leafHop.ChildTable,
+                leafRoots.ChildRootSchema,
+                leafRoots.ChildRootTable,
                 tpt,
                 lockTargets
             );
@@ -839,11 +840,12 @@ internal sealed class PostgresHostDeleteGuardStore(
                 is { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt
         )
         {
+            var leafRoots = GetHopRoots(cascadeTarget, depth);
             await LockTptDescendantAncestorsAsync(
                     unitOfWork,
                     qualifiedLeaf,
-                    leafHop.ChildSchema,
-                    leafHop.ChildTable,
+                    leafRoots.ChildRootSchema,
+                    leafRoots.ChildRootTable,
                     tpt,
                     lockedTuples,
                     cancellationToken
@@ -974,16 +976,16 @@ internal sealed class PostgresHostDeleteGuardStore(
             return;
         }
 
-        var leafHop = cascadeTarget.Hops[^1];
+        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
         var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            leafHop.ChildSchema,
-            leafHop.ChildTable
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable
         );
         await LockTptDescendantAncestorsAsync(
                 unitOfWork,
                 qualifiedLeaf,
-                leafHop.ChildSchema,
-                leafHop.ChildTable,
+                leafRoots.ChildRootSchema,
+                leafRoots.ChildRootTable,
                 tpt,
                 leafTuples,
                 cancellationToken
@@ -1396,8 +1398,12 @@ internal sealed class PostgresHostDeleteGuardStore(
     )
     {
         var lastIndex = cascadeTarget.Hops.Count - 1;
-        var lastHop = cascadeTarget.Hops[lastIndex];
-        var isTptOwningLeaf = IsTptOwningLeaf(cascadeTarget.DescendantEntity, lastHop);
+        var leafRoots = GetHopRoots(cascadeTarget, lastIndex);
+        var isTptOwningLeaf = IsTptOwningLeaf(
+            cascadeTarget.DescendantEntity,
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable
+        );
         var leafAlias = isTptOwningLeaf
             ? "t"
             : $"h{lastIndex.ToString(CultureInfo.InvariantCulture)}";
@@ -1465,7 +1471,12 @@ internal sealed class PostgresHostDeleteGuardStore(
     {
         var lastIndex = cascadeTarget.Hops.Count - 1;
         var lastHop = cascadeTarget.Hops[lastIndex];
-        var isTptOwningLeaf = IsTptOwningLeaf(cascadeTarget.DescendantEntity, lastHop);
+        var leafRoots = GetHopRoots(cascadeTarget, lastIndex);
+        var isTptOwningLeaf = IsTptOwningLeaf(
+            cascadeTarget.DescendantEntity,
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable
+        );
         var leafAlias = isTptOwningLeaf ? "t" : "leaf";
 
         var cteSql = BuildRecursiveCascadeCtes(
@@ -1511,14 +1522,18 @@ internal sealed class PostgresHostDeleteGuardStore(
     )
     {
         var cyclicPlan = BuildCyclicCascadePlan(cascadeTarget);
-        var lastHop = cascadeTarget.Hops[^1];
-        var isTptOwningLeaf = IsTptOwningLeaf(cascadeTarget.DescendantEntity, lastHop);
+        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
+        var isTptOwningLeaf = IsTptOwningLeaf(
+            cascadeTarget.DescendantEntity,
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable
+        );
         var leafAlias = isTptOwningLeaf ? "t" : "leaf";
 
         var cteSql = BuildCyclicCascadeCte(qualifiedOwning, targetBinding, cyclicPlan);
         var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            lastHop.ChildSchema,
-            lastHop.ChildTable
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable
         );
         var fromAndJoins =
             $"cascade_walk leaf_ref JOIN {qualifiedLeaf} {leafAlias} ON {leafAlias}.tableoid = leaf_ref.row_tableoid AND {leafAlias}.ctid = leaf_ref.row_ctid";
@@ -1557,12 +1572,12 @@ internal sealed class PostgresHostDeleteGuardStore(
     )
     {
         var descendant = cascadeTarget.DescendantEntity;
-        var lastHop = cascadeTarget.Hops[^1];
+        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
         var clause = BuildDescendantProtectionClause(
             cohortSchema,
             descendant,
-            lastHop.ChildSchema,
-            lastHop.ChildTable,
+            leafRoots.ChildRootSchema,
+            leafRoots.ChildRootTable,
             leafAlias,
             isTptOwningLeaf,
             needTenant: cascadeTarget.ResolveTenantLegalMinCutoff is not null
@@ -1991,22 +2006,18 @@ internal sealed class PostgresHostDeleteGuardStore(
 
         for (var i = 0; i < cascadeTarget.Hops.Count; i++)
         {
-            var hop = cascadeTarget.Hops[i];
-            var expectedParent =
-                i == 0
-                    ? (cascadeTarget.TargetSchema, cascadeTarget.TargetTable)
-                    : (cascadeTarget.Hops[i - 1].ChildSchema, cascadeTarget.Hops[i - 1].ChildTable);
-            nodeSet.Add(expectedParent);
-            nodeSet.Add((hop.ChildSchema, hop.ChildTable));
+            var roots = GetHopRoots(cascadeTarget, i);
+            nodeSet.Add((roots.ParentRootSchema, roots.ParentRootTable));
+            nodeSet.Add((roots.ChildRootSchema, roots.ChildRootTable));
         }
 
         if (cascadeTarget.CycleEdges is { Count: > 0 } cycleEdges)
         {
             for (var i = 0; i < cycleEdges.Count; i++)
             {
-                var edge = cycleEdges[i];
-                nodeSet.Add((edge.ParentSchema, edge.ParentTable));
-                nodeSet.Add((edge.ChildSchema, edge.ChildTable));
+                var roots = GetCycleEdgeRoots(cascadeTarget, i);
+                nodeSet.Add((roots.ParentRootSchema, roots.ParentRootTable));
+                nodeSet.Add((roots.ChildRootSchema, roots.ChildRootTable));
             }
         }
 
@@ -2029,8 +2040,8 @@ internal sealed class PostgresHostDeleteGuardStore(
         }
 
         var targetNodeId = nodeIdByTable[(cascadeTarget.TargetSchema, cascadeTarget.TargetTable)];
-        var lastHop = cascadeTarget.Hops[^1];
-        var leafNodeId = nodeIdByTable[(lastHop.ChildSchema, lastHop.ChildTable)];
+        var lastHopRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
+        var leafNodeId = nodeIdByTable[(lastHopRoots.ChildRootSchema, lastHopRoots.ChildRootTable)];
 
         var seenEdges = new HashSet<CyclicCascadeEdge>(CyclicCascadeEdgeComparer.Instance);
         var edges = new List<CyclicCascadeEdge>();
@@ -2051,11 +2062,12 @@ internal sealed class PostgresHostDeleteGuardStore(
         for (var i = 0; i < cascadeTarget.Hops.Count; i++)
         {
             var hop = cascadeTarget.Hops[i];
-            var fromNode =
-                i == 0
-                    ? (cascadeTarget.TargetSchema, cascadeTarget.TargetTable)
-                    : (cascadeTarget.Hops[i - 1].ChildSchema, cascadeTarget.Hops[i - 1].ChildTable);
-            AddEdge(fromNode, (hop.ChildSchema, hop.ChildTable), hop);
+            var roots = GetHopRoots(cascadeTarget, i);
+            AddEdge(
+                (roots.ParentRootSchema, roots.ParentRootTable),
+                (roots.ChildRootSchema, roots.ChildRootTable),
+                hop
+            );
         }
 
         if (cascadeTarget.CycleEdges is { Count: > 0 } extraEdges)
@@ -2063,9 +2075,10 @@ internal sealed class PostgresHostDeleteGuardStore(
             for (var i = 0; i < extraEdges.Count; i++)
             {
                 var edge = extraEdges[i];
+                var roots = GetCycleEdgeRoots(cascadeTarget, i);
                 AddEdge(
-                    (edge.ParentSchema, edge.ParentTable),
-                    (edge.ChildSchema, edge.ChildTable),
+                    (roots.ParentRootSchema, roots.ParentRootTable),
+                    (roots.ChildRootSchema, roots.ChildRootTable),
                     edge
                 );
             }
@@ -2349,16 +2362,52 @@ internal sealed class PostgresHostDeleteGuardStore(
         };
     }
 
+    private static CascadeEdgeRoots GetHopRoots(HostDeleteCascadeTarget cascadeTarget, int index)
+    {
+        if (cascadeTarget.HopRoots is { Count: > 0 } hopRoots && index < hopRoots.Count)
+        {
+            return hopRoots[index];
+        }
+
+        var hop = cascadeTarget.Hops[index];
+        return new CascadeEdgeRoots(
+            hop.ParentSchema,
+            hop.ParentTable,
+            hop.ChildSchema,
+            hop.ChildTable
+        );
+    }
+
+    private static CascadeEdgeRoots GetCycleEdgeRoots(
+        HostDeleteCascadeTarget cascadeTarget,
+        int index
+    )
+    {
+        if (cascadeTarget.CycleEdgeRoots is { Count: > 0 } cycleRoots && index < cycleRoots.Count)
+        {
+            return cycleRoots[index];
+        }
+
+        var edge = cascadeTarget.CycleEdges![index];
+        return new CascadeEdgeRoots(
+            edge.ParentSchema,
+            edge.ParentTable,
+            edge.ChildSchema,
+            edge.ChildTable
+        );
+    }
+
     private static bool IsTptOwningLeaf(
         RetainedEntityMetadata descendant,
-        CascadePathHop lastHop
+        string leafRootSchema,
+        string leafRootTable
     ) =>
         descendant.MappingKind == EntityMappingKind.Tpt
         && descendant.Schema is not null
         && descendant.TableName is not null
         && SchemaTableComparer.Equals(
-            lastHop.ChildSchema,
-            lastHop.ChildTable,
+            leafRootSchema,
+            leafRootTable,
             descendant.Schema,
             descendant.TableName
         );

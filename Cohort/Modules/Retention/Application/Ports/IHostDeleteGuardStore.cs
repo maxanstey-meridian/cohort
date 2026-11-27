@@ -6,6 +6,13 @@ namespace Cohort.Modules.Retention.Application.Ports;
 
 internal sealed record HostDeleteLegalMinCutoff(DateTimeOffset CutoffUtc, DateOnly CutoffDate);
 
+internal sealed record CascadeEdgeRoots(
+    string ParentRootSchema,
+    string ParentRootTable,
+    string ChildRootSchema,
+    string ChildRootTable
+);
+
 internal sealed record HostDeleteCascadeTarget(
     string TargetSchema,
     string TargetTable,
@@ -14,7 +21,9 @@ internal sealed record HostDeleteCascadeTarget(
     HostDeleteLegalMinCutoff? LegalMinCutoff,
     Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff =
         null,
-    IReadOnlyList<CascadePathHop>? CycleEdges = null
+    IReadOnlyList<CascadePathHop>? CycleEdges = null,
+    IReadOnlyList<CascadeEdgeRoots>? HopRoots = null,
+    IReadOnlyList<CascadeEdgeRoots>? CycleEdgeRoots = null
 );
 
 internal sealed record HostDeleteTargetRow(

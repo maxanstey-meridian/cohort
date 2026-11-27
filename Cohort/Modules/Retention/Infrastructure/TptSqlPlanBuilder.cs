@@ -1,6 +1,7 @@
 using System.Globalization;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 

@@ -56,6 +56,8 @@ internal sealed record BatchMutationResult(long Affected, long Held, long Blocke
 
 internal static class PostgresBatchSweepEngine
 {
+    private const int MaxParametersPerValuesMutationStatement = 30000;
+
     internal static async Task<EntitySweepCount> ExecuteEntityAsync(
         ICohortDbContextAccessor dbContextAccessor,
         RetainedEntityMetadata entity,
@@ -143,7 +145,7 @@ internal static class PostgresBatchSweepEngine
         }
     }
 
-    internal static async Task<TableSweepTotals> ExecuteSingleTableAsync(
+    internal static Task<TableSweepTotals> ExecuteSingleTableAsync(
         DbContext dbContext,
         CohortConnectionLease lease,
         CohortOptions options,
@@ -171,40 +173,26 @@ internal static class PostgresBatchSweepEngine
             : null;
         var batchSize = batchSizeOverride ?? options.BatchSize;
 
-        var nonDue = await CountSingleTableNonDueRowsAsync(
-                dbContext,
-                lease,
-                options,
-                target,
-                anchorColumn,
-                tenantColumn,
-                tphFilter,
-                effectiveCutoffUtc,
-                effectiveCutoffDate,
-                scopedTenantId,
-                eligibility,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        if (nonDue.Deferred)
-        {
-            return new TableSweepTotals(0, 0, 0, 0, 0, 0, Deferred: 1);
-        }
-
-        long totalAffected = 0;
-        long totalHeld = 0;
-        long totalBlocked = 0;
-        long totalSkipped = 0;
-        long totalDeferred = 0;
-        object[]? lastPkValues = null;
-
-        while (true)
-        {
-            var batch = await ExecuteSingleTableBatchAsync(
-                    dbContext,
-                    lease,
-                    options,
+        return ExecuteTableSweepLoopAsync(
+            dbContext,
+            lease,
+            options,
+            batchSize,
+            createNonDueCommand: unitOfWork =>
+                CreateSingleTableNonDueCommand(
+                    unitOfWork,
+                    target,
+                    anchorColumn,
+                    tenantColumn,
+                    tphFilter,
+                    effectiveCutoffUtc,
+                    effectiveCutoffDate,
+                    scopedTenantId,
+                    eligibility
+                ),
+            executeStatement1Async: (unitOfWork, lastPkValues, ct) =>
+                ExecuteSingleTableStatement1Async(
+                    unitOfWork,
                     cohortSchema,
                     target,
                     anchorColumn,
@@ -216,33 +204,10 @@ internal static class PostgresBatchSweepEngine
                     batchSize,
                     eligibility,
                     lastPkValues,
-                    executeStatement2Async,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            totalAffected += batch.Affected;
-            totalHeld += batch.Held;
-            totalBlocked += batch.Blocked;
-            totalSkipped += batch.Skipped;
-            totalDeferred += batch.Deferred;
-
-            if (batch.BreakLoop)
-            {
-                break;
-            }
-
-            lastPkValues = batch.LastPkValues;
-        }
-
-        return new TableSweepTotals(
-            totalAffected,
-            totalHeld,
-            totalBlocked,
-            totalSkipped,
-            nonDue.NullAnchorCount,
-            nonDue.RetainedCount,
-            totalDeferred
+                    ct
+                ),
+            executeStatement2Async,
+            cancellationToken
         );
     }
 
@@ -270,84 +235,40 @@ internal static class PostgresBatchSweepEngine
     {
         var batchSize = batchSizeOverride ?? options.BatchSize;
 
-        var nonDue = await CountTptNonDueRowsAsync(
+        var totals = await ExecuteTableSweepLoopAsync(
                 dbContext,
                 lease,
                 options,
-                plan,
-                effectiveCutoffUtc,
-                effectiveCutoffDate,
-                scopedTenantId,
-                eligibility,
+                batchSize,
+                createNonDueCommand: unitOfWork =>
+                    CreateTptNonDueCommand(
+                        unitOfWork,
+                        plan,
+                        effectiveCutoffUtc,
+                        effectiveCutoffDate,
+                        scopedTenantId,
+                        eligibility
+                    ),
+                executeStatement1Async: (unitOfWork, lastPkValues, ct) =>
+                    ExecuteTptStatement1Async(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.PrimaryKeyColumns,
+                        plan,
+                        scopedTenantId,
+                        effectiveCutoffUtc,
+                        effectiveCutoffDate,
+                        batchSize,
+                        eligibility,
+                        lastPkValues,
+                        ct
+                    ),
+                executeStatement2Async,
                 cancellationToken
             )
             .ConfigureAwait(false);
 
-        if (nonDue.Deferred)
-        {
-            return ToEntitySweepCount(
-                entity,
-                strategy,
-                scopedTenantId,
-                new TableSweepTotals(0, 0, 0, 0, 0, 0, Deferred: 1)
-            );
-        }
-
-        long totalAffected = 0;
-        long totalHeld = 0;
-        long totalBlocked = 0;
-        long totalSkipped = 0;
-        long totalDeferred = 0;
-        object[]? lastPkValues = null;
-
-        while (true)
-        {
-            var batch = await ExecuteTptBatchAsync(
-                    dbContext,
-                    lease,
-                    options,
-                    cohortSchema,
-                    entity,
-                    plan,
-                    scopedTenantId,
-                    effectiveCutoffUtc,
-                    effectiveCutoffDate,
-                    batchSize,
-                    eligibility,
-                    lastPkValues,
-                    executeStatement2Async,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            totalAffected += batch.Affected;
-            totalHeld += batch.Held;
-            totalBlocked += batch.Blocked;
-            totalSkipped += batch.Skipped;
-            totalDeferred += batch.Deferred;
-
-            if (batch.BreakLoop)
-            {
-                break;
-            }
-
-            lastPkValues = batch.LastPkValues;
-        }
-
-        return ToEntitySweepCount(
-            entity,
-            strategy,
-            scopedTenantId,
-            new TableSweepTotals(
-                totalAffected,
-                totalHeld,
-                totalBlocked,
-                totalSkipped,
-                nonDue.NullAnchorCount,
-                nonDue.RetainedCount,
-                totalDeferred
-            )
-        );
+        return ToEntitySweepCount(entity, strategy, scopedTenantId, totals);
     }
 
     internal static async Task<Statement1Batch?> ExecuteSingleTableStatement1Async(
@@ -799,6 +720,268 @@ internal static class PostgresBatchSweepEngine
         await logCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    internal static Task<IReadOnlyList<LoadedRetentionEntity>> LoadPreMutationStepEntitiesAsync(
+        RetentionStepBatchExecutor stepExecutor,
+        DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
+        Type entityClrType,
+        bool hasSteps,
+        IReadOnlyList<(string RecordKey, object[] PkValues)> keyedPkRows,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!hasSteps || keyedPkRows.Count == 0)
+        {
+            return Task.FromResult<IReadOnlyList<LoadedRetentionEntity>>([]);
+        }
+
+        return stepExecutor.LoadEntitiesKeyedAsync(
+            dbContext,
+            unitOfWork,
+            entityClrType,
+            keyedPkRows,
+            cancellationToken
+        );
+    }
+
+    internal static Task<
+        IReadOnlyList<LoadedRetentionEntity>
+    > LoadPreMutationStepEntitiesAsync<TRow>(
+        RetentionStepBatchExecutor stepExecutor,
+        DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
+        Type entityClrType,
+        bool hasSteps,
+        IReadOnlyList<TRow> rows,
+        Func<TRow, (string RecordKey, object[] PkValues)> keySelector,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!hasSteps || rows.Count == 0)
+        {
+            return Task.FromResult<IReadOnlyList<LoadedRetentionEntity>>([]);
+        }
+
+        var keyedPkRows = new (string RecordKey, object[] PkValues)[rows.Count];
+        for (var i = 0; i < rows.Count; i++)
+        {
+            keyedPkRows[i] = keySelector(rows[i]);
+        }
+
+        return stepExecutor.LoadEntitiesKeyedAsync(
+            dbContext,
+            unitOfWork,
+            entityClrType,
+            keyedPkRows,
+            cancellationToken
+        );
+    }
+
+    internal static async Task ExecuteConfirmedStepsAsync(
+        RetentionStepBatchExecutor stepExecutor,
+        DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
+        RetainedEntityMetadata entity,
+        RetentionStrategy strategy,
+        Guid runId,
+        Guid? scopedTenantId,
+        DateTimeOffset asOf,
+        IReadOnlyList<LoadedRetentionEntity> loadedEntities,
+        string[] confirmedKeys,
+        CancellationToken cancellationToken
+    )
+    {
+        if (confirmedKeys.Length == 0 || loadedEntities.Count == 0)
+        {
+            return;
+        }
+
+        var confirmedKeySet = new HashSet<string>(confirmedKeys, StringComparer.Ordinal);
+        var confirmedEntities = FilterConfirmedEntities(loadedEntities, confirmedKeySet);
+        if (confirmedEntities.Count == 0)
+        {
+            return;
+        }
+
+        await stepExecutor
+            .ExecuteStepsAsync(
+                dbContext,
+                unitOfWork,
+                entity.EntityType,
+                confirmedEntities,
+                new RetirementStepContext(runId, entity.Category, strategy, scopedTenantId, asOf),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+    }
+
+    internal static async Task LogConfirmedRowsAndExecuteStepsAsync<TRow>(
+        RetentionStepBatchExecutor stepExecutor,
+        DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
+        string cohortSchema,
+        RetainedEntityMetadata entity,
+        RetentionStrategy strategy,
+        Guid runId,
+        Guid? scopedTenantId,
+        DateTimeOffset asOf,
+        IReadOnlyList<TRow> confirmedRows,
+        Func<TRow, string> getRecordKey,
+        IReadOnlyList<LoadedRetentionEntity> loadedEntities,
+        CancellationToken cancellationToken
+    )
+    {
+        if (confirmedRows.Count == 0)
+        {
+            return;
+        }
+
+        var confirmedKeys = new string[confirmedRows.Count];
+        for (var i = 0; i < confirmedRows.Count; i++)
+        {
+            confirmedKeys[i] = getRecordKey(confirmedRows[i]);
+        }
+
+        await InsertRetentionRunRowsAsync(
+                unitOfWork.Connection,
+                unitOfWork.Transaction,
+                cohortSchema,
+                runId,
+                entity.EntityId,
+                confirmedKeys,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        await ExecuteConfirmedStepsAsync(
+                stepExecutor,
+                dbContext,
+                unitOfWork,
+                entity,
+                strategy,
+                runId,
+                scopedTenantId,
+                asOf,
+                loadedEntities,
+                confirmedKeys,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+    }
+
+    internal static async Task<HashSet<string>> ExecuteChunkedPrimaryKeyValuesMutationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        PhysicalTableTarget target,
+        IReadOnlyList<TptUnheldRow> rows,
+        string valuesTableAlias,
+        Func<string, string, string, string, string> buildChunkSql,
+        IReadOnlyList<NpgsqlParameter>? extraParameters,
+        Func<NpgsqlDataReader, string?>? readConfirmedKey,
+        CancellationToken cancellationToken
+    )
+    {
+        var pkColumns = target.PrimaryKeyColumns;
+        var pkCount = pkColumns.Count;
+        var qualifiedTable = QualifyTable(target.Schema, target.TableName);
+
+        var valueColAliases = new string[pkCount];
+        var joinParts = new string[pkCount];
+        for (var c = 0; c < pkCount; c++)
+        {
+            var alias = $"k{c.ToString(CultureInfo.InvariantCulture)}";
+            valueColAliases[c] = alias;
+            joinParts[c] =
+                $"t.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[c].ColumnName)} = {valuesTableAlias}.{alias}";
+        }
+
+        var valuesAliasList = string.Join(", ", valueColAliases);
+        var whereClause = string.Join(" AND ", joinParts);
+        var extraParamCount = extraParameters?.Count ?? 0;
+        var maxRowsPerChunk = Math.Max(
+            1,
+            (MaxParametersPerValuesMutationStatement - extraParamCount) / (pkCount + 1)
+        );
+
+        var confirmedKeys = new HashSet<string>(rows.Count, StringComparer.Ordinal);
+        for (var offset = 0; offset < rows.Count; offset += maxRowsPerChunk)
+        {
+            var chunkSize = Math.Min(maxRowsPerChunk, rows.Count - offset);
+            var rowTuples = new string[chunkSize];
+
+            await using var cmd = new NpgsqlCommand
+            {
+                Connection = connection,
+                Transaction = transaction,
+            };
+
+            if (extraParameters is { Count: > 0 })
+            {
+                AddClonedParameters(cmd, extraParameters);
+            }
+
+            for (var r = 0; r < chunkSize; r++)
+            {
+                var row = rows[offset + r];
+                var paramNames = new string[pkCount + 1];
+                for (var c = 0; c < pkCount; c++)
+                {
+                    var paramName =
+                        $"p{r.ToString(CultureInfo.InvariantCulture)}_{c.ToString(CultureInfo.InvariantCulture)}";
+                    paramNames[c] = $"@{paramName}";
+                    cmd.Parameters.Add(
+                        PostgresParameterBinder.CreateProviderParameter(
+                            pkColumns[c],
+                            paramName,
+                            row.PkValues[c]
+                        )
+                    );
+                }
+
+                var keyParamName = $"p{r.ToString(CultureInfo.InvariantCulture)}_k";
+                paramNames[pkCount] = $"@{keyParamName}";
+                cmd.Parameters.Add(
+                    new NpgsqlParameter(keyParamName, NpgsqlDbType.Text) { Value = row.RecordKey }
+                );
+
+                rowTuples[r] = $"({string.Join(", ", paramNames)})";
+            }
+
+            cmd.CommandText = buildChunkSql(
+                qualifiedTable,
+                string.Join(", ", rowTuples),
+                valuesAliasList,
+                whereClause
+            );
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var confirmedKey = readConfirmedKey is not null
+                    ? readConfirmedKey(reader)
+                    : reader.GetString(0);
+                if (confirmedKey is not null)
+                {
+                    confirmedKeys.Add(confirmedKey);
+                }
+            }
+        }
+
+        return confirmedKeys;
+    }
+
+    internal static void AddClonedParameters(
+        NpgsqlCommand cmd,
+        IReadOnlyList<NpgsqlParameter> parameters
+    )
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            cmd.Parameters.Add(parameters[i].Clone());
+        }
+    }
+
     internal static IReadOnlyList<object> FilterConfirmedEntities(
         IReadOnlyList<LoadedRetentionEntity> loadedEntities,
         IReadOnlySet<string> confirmedKeys
@@ -1108,10 +1291,89 @@ internal static class PostgresBatchSweepEngine
         );
     }
 
-    private static async Task<NonDueCountsOutcome> CountSingleTableNonDueRowsAsync(
+    private static async Task<TableSweepTotals> ExecuteTableSweepLoopAsync(
         DbContext dbContext,
         CohortConnectionLease lease,
         CohortOptions options,
+        int batchSize,
+        Func<PostgresUnitOfWork, NpgsqlCommand> createNonDueCommand,
+        Func<
+            PostgresUnitOfWork,
+            object[]?,
+            CancellationToken,
+            Task<Statement1Batch?>
+        > executeStatement1Async,
+        Func<
+            PostgresUnitOfWork,
+            Statement1Batch,
+            CancellationToken,
+            Task<BatchMutationResult>
+        > executeStatement2Async,
+        CancellationToken cancellationToken
+    )
+    {
+        var nonDue = await CountNonDueRowsAsync(
+                dbContext,
+                lease,
+                options,
+                createNonDueCommand,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        if (nonDue.Deferred)
+        {
+            return new TableSweepTotals(0, 0, 0, 0, 0, 0, Deferred: 1);
+        }
+
+        long totalAffected = 0;
+        long totalHeld = 0;
+        long totalBlocked = 0;
+        long totalSkipped = 0;
+        long totalDeferred = 0;
+        object[]? lastPkValues = null;
+
+        while (true)
+        {
+            var batch = await ExecuteBatchAsync(
+                    dbContext,
+                    lease,
+                    options,
+                    batchSize,
+                    lastPkValues,
+                    executeStatement1Async,
+                    executeStatement2Async,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+
+            totalAffected += batch.Affected;
+            totalHeld += batch.Held;
+            totalBlocked += batch.Blocked;
+            totalSkipped += batch.Skipped;
+            totalDeferred += batch.Deferred;
+
+            if (batch.BreakLoop)
+            {
+                break;
+            }
+
+            lastPkValues = batch.LastPkValues;
+        }
+
+        return new TableSweepTotals(
+            totalAffected,
+            totalHeld,
+            totalBlocked,
+            totalSkipped,
+            nonDue.NullAnchorCount,
+            nonDue.RetainedCount,
+            totalDeferred
+        );
+    }
+
+    private static NpgsqlCommand CreateSingleTableNonDueCommand(
+        PostgresUnitOfWork unitOfWork,
         PhysicalTableTarget target,
         ColumnMetadata anchorColumn,
         ColumnMetadata? tenantColumn,
@@ -1119,8 +1381,7 @@ internal static class PostgresBatchSweepEngine
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? tenantId,
-        EligibilityPredicate? eligibility,
-        CancellationToken cancellationToken
+        EligibilityPredicate? eligibility
     )
     {
         var qualifiedTable = QualifyTable(target.Schema, target.TableName);
@@ -1147,79 +1408,45 @@ internal static class PostgresBatchSweepEngine
         var whereClause =
             predicates.Count > 0 ? $"WHERE {string.Join(" AND ", predicates)}" : string.Empty;
 
-        await using var unitOfWork = await PostgresUnitOfWork
-            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
-            .ConfigureAwait(false);
-
-        try
-        {
-            long nullAnchorCount = 0;
-            long retainedCount = 0;
-
-            await using (
-                var cmd = new NpgsqlCommand(
-                    $"""
-                    SELECT
-                        COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL),
-                        COUNT(*) FILTER (WHERE {quotedAnchor} IS NOT NULL AND {quotedAnchor} > @cutoff)
-                    FROM {qualifiedTable}
-                    {whereClause};
-                    """,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                )
+        var cmd = new NpgsqlCommand(
+            $"""
+            SELECT
+                COUNT(*) FILTER (WHERE {quotedAnchor} IS NULL),
+                COUNT(*) FILTER (WHERE {quotedAnchor} IS NOT NULL AND {quotedAnchor} > @cutoff)
+            FROM {qualifiedTable}
+            {whereClause};
+            """,
+            unitOfWork.Connection,
+            unitOfWork.Transaction
+        );
+        cmd.Parameters.Add(
+            PostgresParameterBinder.CreateCutoffParameter(
+                anchorColumn,
+                effectiveCutoffUtc,
+                effectiveCutoffDate
             )
-            {
-                cmd.Parameters.Add(
-                    PostgresParameterBinder.CreateCutoffParameter(
-                        anchorColumn,
-                        effectiveCutoffUtc,
-                        effectiveCutoffDate
-                    )
-                );
-                if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
-                {
-                    cmd.Parameters.Add(eligibilityParam);
-                }
-
-                if (tenantId is { } tid && tenantColumn is not null)
-                {
-                    cmd.Parameters.Add(
-                        PostgresParameterBinder.CreateTenantParameter(tenantColumn, tid)
-                    );
-                }
-
-                AddTphDiscriminatorParameters(cmd, tphFilter);
-
-                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    nullAnchorCount = reader.GetInt64(0);
-                    retainedCount = reader.GetInt64(1);
-                }
-            }
-
-            await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new NonDueCountsOutcome(Deferred: false, nullAnchorCount, retainedCount);
-        }
-        catch (PostgresException ex) when (IsDeferrableLockOrSerializationError(ex))
+        );
+        if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
         {
-            await RollbackAndVerifyCallerTransactionAsync(unitOfWork, ex).ConfigureAwait(false);
-            return new NonDueCountsOutcome(Deferred: true, 0, 0);
+            cmd.Parameters.Add(eligibilityParam);
         }
+
+        if (tenantId is { } tid && tenantColumn is not null)
+        {
+            cmd.Parameters.Add(PostgresParameterBinder.CreateTenantParameter(tenantColumn, tid));
+        }
+
+        AddTphDiscriminatorParameters(cmd, tphFilter);
+        return cmd;
     }
 
-    private static async Task<NonDueCountsOutcome> CountTptNonDueRowsAsync(
-        DbContext dbContext,
-        CohortConnectionLease lease,
-        CohortOptions options,
+    private static NpgsqlCommand CreateTptNonDueCommand(
+        PostgresUnitOfWork unitOfWork,
         TptSqlPlan plan,
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? tenantId,
-        EligibilityPredicate? eligibility,
-        CancellationToken cancellationToken
+        EligibilityPredicate? eligibility
     )
     {
         var predicates = new List<string>(2 + plan.ExcludedPredicates.Count);
@@ -1238,6 +1465,48 @@ internal static class PostgresBatchSweepEngine
         var whereClause =
             predicates.Count > 0 ? $"WHERE {string.Join(" AND ", predicates)}" : string.Empty;
 
+        var cmd = new NpgsqlCommand(
+            $"""
+            SELECT
+                COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NULL),
+                COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NOT NULL AND {plan.AnchorExpr} > @cutoff)
+            FROM {plan.QualifiedOwningTable} t
+            {plan.AncestorJoinClause}
+            {whereClause};
+            """,
+            unitOfWork.Connection,
+            unitOfWork.Transaction
+        );
+        cmd.Parameters.Add(
+            PostgresParameterBinder.CreateCutoffParameter(
+                plan.AnchorColumn,
+                effectiveCutoffUtc,
+                effectiveCutoffDate
+            )
+        );
+        if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
+        {
+            cmd.Parameters.Add(eligibilityParam);
+        }
+
+        if (tenantId is { } tid && plan.TenantColumn is not null)
+        {
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateTenantParameter(plan.TenantColumn, tid)
+            );
+        }
+
+        return cmd;
+    }
+
+    private static async Task<NonDueCountsOutcome> CountNonDueRowsAsync(
+        DbContext dbContext,
+        CohortConnectionLease lease,
+        CohortOptions options,
+        Func<PostgresUnitOfWork, NpgsqlCommand> createCommand,
+        CancellationToken cancellationToken
+    )
+    {
         await using var unitOfWork = await PostgresUnitOfWork
             .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
             .ConfigureAwait(false);
@@ -1247,40 +1516,8 @@ internal static class PostgresBatchSweepEngine
             long nullAnchorCount = 0;
             long retainedCount = 0;
 
-            await using (
-                var cmd = new NpgsqlCommand(
-                    $"""
-                    SELECT
-                        COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NULL),
-                        COUNT(*) FILTER (WHERE {plan.AnchorExpr} IS NOT NULL AND {plan.AnchorExpr} > @cutoff)
-                    FROM {plan.QualifiedOwningTable} t
-                    {plan.AncestorJoinClause}
-                    {whereClause};
-                    """,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                )
-            )
+            await using (var cmd = createCommand(unitOfWork))
             {
-                cmd.Parameters.Add(
-                    PostgresParameterBinder.CreateCutoffParameter(
-                        plan.AnchorColumn,
-                        effectiveCutoffUtc,
-                        effectiveCutoffDate
-                    )
-                );
-                if (eligibility?.CreateParameter?.Invoke() is { } eligibilityParam)
-                {
-                    cmd.Parameters.Add(eligibilityParam);
-                }
-
-                if (tenantId is { } tid && plan.TenantColumn is not null)
-                {
-                    cmd.Parameters.Add(
-                        PostgresParameterBinder.CreateTenantParameter(plan.TenantColumn, tid)
-                    );
-                }
-
                 await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
                     .ConfigureAwait(false);
                 if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -1300,21 +1537,18 @@ internal static class PostgresBatchSweepEngine
         }
     }
 
-    private static async Task<BatchOutcome> ExecuteSingleTableBatchAsync(
+    private static async Task<BatchOutcome> ExecuteBatchAsync(
         DbContext dbContext,
         CohortConnectionLease lease,
         CohortOptions options,
-        string cohortSchema,
-        PhysicalTableTarget target,
-        ColumnMetadata anchorColumn,
-        ColumnMetadata? tenantColumn,
-        TphFilterMetadata? tphFilter,
-        Guid? tenantId,
-        DateTimeOffset effectiveCutoffUtc,
-        DateOnly effectiveCutoffDate,
         int batchSize,
-        EligibilityPredicate? eligibility,
         object[]? lastPkValues,
+        Func<
+            PostgresUnitOfWork,
+            object[]?,
+            CancellationToken,
+            Task<Statement1Batch?>
+        > executeStatement1Async,
         Func<
             PostgresUnitOfWork,
             Statement1Batch,
@@ -1331,119 +1565,7 @@ internal static class PostgresBatchSweepEngine
         Statement1Batch? s1 = null;
         try
         {
-            s1 = await ExecuteSingleTableStatement1Async(
-                    unitOfWork,
-                    cohortSchema,
-                    target,
-                    anchorColumn,
-                    tenantColumn,
-                    tphFilter,
-                    tenantId,
-                    effectiveCutoffUtc,
-                    effectiveCutoffDate,
-                    batchSize,
-                    eligibility,
-                    lastPkValues,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            if (s1 is null)
-            {
-                await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
-                return BatchOutcome.Empty;
-            }
-
-            var skipped = s1.WindowCount - s1.LockedCtids.Length;
-            var mutation =
-                s1.LockedCtids.Length > 0
-                    ? await executeStatement2Async(unitOfWork, s1, cancellationToken)
-                        .ConfigureAwait(false)
-                    : new BatchMutationResult(0, 0, 0);
-
-            await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-            return new BatchOutcome(
-                Affected: mutation.Affected,
-                Held: mutation.Held,
-                Blocked: mutation.Blocked,
-                Skipped: skipped,
-                Deferred: 0,
-                LastPkValues: s1.NextPk,
-                BreakLoop: s1.WindowCount < batchSize
-            );
-        }
-        catch (PostgresException ex) when (IsDeferrableLockOrSerializationError(ex))
-        {
-            await RollbackAndVerifyCallerTransactionAsync(unitOfWork, ex).ConfigureAwait(false);
-
-            if (s1 is null)
-            {
-                return new BatchOutcome(
-                    Affected: 0,
-                    Held: 0,
-                    Blocked: 0,
-                    Skipped: 0,
-                    Deferred: 1,
-                    LastPkValues: null,
-                    BreakLoop: true
-                );
-            }
-
-            return new BatchOutcome(
-                Affected: 0,
-                Held: 0,
-                Blocked: 0,
-                Skipped: s1.WindowCount - s1.LockedCtids.Length,
-                Deferred: s1.LockedCtids.Length,
-                LastPkValues: s1.NextPk,
-                BreakLoop: s1.WindowCount < batchSize
-            );
-        }
-    }
-
-    private static async Task<BatchOutcome> ExecuteTptBatchAsync(
-        DbContext dbContext,
-        CohortConnectionLease lease,
-        CohortOptions options,
-        string cohortSchema,
-        RetainedEntityMetadata entity,
-        TptSqlPlan plan,
-        Guid? tenantId,
-        DateTimeOffset effectiveCutoffUtc,
-        DateOnly effectiveCutoffDate,
-        int batchSize,
-        EligibilityPredicate? eligibility,
-        object[]? lastPkValues,
-        Func<
-            PostgresUnitOfWork,
-            Statement1Batch,
-            CancellationToken,
-            Task<BatchMutationResult>
-        > executeStatement2Async,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var unitOfWork = await PostgresUnitOfWork
-            .BeginAsync(dbContext, lease, options.LockTimeout, cancellationToken)
-            .ConfigureAwait(false);
-
-        Statement1Batch? s1 = null;
-        try
-        {
-            s1 = await ExecuteTptStatement1Async(
-                    unitOfWork,
-                    cohortSchema,
-                    entity.PrimaryKeyColumns,
-                    plan,
-                    tenantId,
-                    effectiveCutoffUtc,
-                    effectiveCutoffDate,
-                    batchSize,
-                    eligibility,
-                    lastPkValues,
-                    cancellationToken
-                )
+            s1 = await executeStatement1Async(unitOfWork, lastPkValues, cancellationToken)
                 .ConfigureAwait(false);
 
             if (s1 is null)

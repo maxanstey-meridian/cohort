@@ -382,25 +382,18 @@ internal sealed class PostgresAnonymiseBatchStore(
                     return new BatchMutationResult(0, held);
                 }
 
-                IReadOnlyList<LoadedRetentionEntity>? loadedEntities = null;
-                if (hasSteps)
-                {
-                    var keyedPkRows = new (string RecordKey, object[] PkValues)[unheldRows.Count];
-                    for (var i = 0; i < unheldRows.Count; i++)
-                    {
-                        keyedPkRows[i] = (unheldRows[i].RecordKey, unheldRows[i].PkValues);
-                    }
-
-                    loadedEntities = await stepExecutor
-                        .LoadEntitiesKeyedAsync(
-                            dbContext,
-                            unitOfWork,
-                            target.ConcreteClrType ?? entity.EntityType,
-                            keyedPkRows,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-                }
+                var loadedEntities = await PostgresBatchSweepEngine
+                    .LoadPreMutationStepEntitiesAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        target.ConcreteClrType ?? entity.EntityType,
+                        hasSteps,
+                        unheldRows,
+                        static row => (row.RecordKey, row.PkValues),
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 var resolvedStaticAssignments = ResolveTableStaticAssignments(
                     entity.EntityType,
@@ -447,36 +440,21 @@ internal sealed class PostgresAnonymiseBatchStore(
                         .ConfigureAwait(false);
                 }
 
-                if (hasSteps && confirmedKeys.Length > 0 && loadedEntities is { Count: > 0 })
-                {
-                    var confirmedKeySet = new HashSet<string>(
-                        confirmedKeys,
-                        StringComparer.Ordinal
-                    );
-                    var confirmedEntities = PostgresBatchSweepEngine.FilterConfirmedEntities(
+                await PostgresBatchSweepEngine
+                    .ExecuteConfirmedStepsAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        entity,
+                        RetentionStrategy.Anonymise,
+                        runId,
+                        scopedTenantId,
+                        asOf,
                         loadedEntities,
-                        confirmedKeySet
-                    );
-                    if (confirmedEntities.Count > 0)
-                    {
-                        await stepExecutor
-                            .ExecuteStepsAsync(
-                                dbContext,
-                                unitOfWork,
-                                entity.EntityType,
-                                confirmedEntities,
-                                new RetirementStepContext(
-                                    runId,
-                                    entity.Category,
-                                    RetentionStrategy.Anonymise,
-                                    scopedTenantId,
-                                    asOf
-                                ),
-                                ct
-                            )
-                            .ConfigureAwait(false);
-                    }
-                }
+                        confirmedKeys,
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedKeys.Length, held);
             },
@@ -706,25 +684,18 @@ internal sealed class PostgresAnonymiseBatchStore(
                     return new BatchMutationResult(0, held);
                 }
 
-                IReadOnlyList<LoadedRetentionEntity>? loadedEntities = null;
-                if (hasSteps)
-                {
-                    var keyedPkRows = new (string RecordKey, object[] PkValues)[unheldRows.Count];
-                    for (var i = 0; i < unheldRows.Count; i++)
-                    {
-                        keyedPkRows[i] = (unheldRows[i].RecordKey, unheldRows[i].PkValues);
-                    }
-
-                    loadedEntities = await stepExecutor
-                        .LoadEntitiesKeyedAsync(
-                            dbContext,
-                            unitOfWork,
-                            entity.EntityType,
-                            keyedPkRows,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-                }
+                var loadedEntities = await PostgresBatchSweepEngine
+                    .LoadPreMutationStepEntitiesAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        entity.EntityType,
+                        hasSteps,
+                        unheldRows,
+                        static row => (row.RecordKey, row.PkValues),
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 // Invoke surviving static factories once per batch, per table plan.
                 var resolvedStaticByTable = new IReadOnlyList<(
@@ -805,57 +776,23 @@ internal sealed class PostgresAnonymiseBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                if (confirmedRows.Count > 0)
-                {
-                    var confirmedKeys = new string[confirmedRows.Count];
-                    for (var i = 0; i < confirmedRows.Count; i++)
-                    {
-                        confirmedKeys[i] = confirmedRows[i].RecordKey;
-                    }
-
-                    await PostgresBatchSweepEngine
-                        .InsertRetentionRunRowsAsync(
-                            unitOfWork.Connection,
-                            unitOfWork.Transaction,
-                            cohortSchema,
-                            runId,
-                            entity.EntityId,
-                            confirmedKeys,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-
-                    if (hasSteps && loadedEntities is { Count: > 0 })
-                    {
-                        var confirmedKeySet = new HashSet<string>(
-                            confirmedKeys,
-                            StringComparer.Ordinal
-                        );
-                        var confirmedEntities = PostgresBatchSweepEngine.FilterConfirmedEntities(
-                            loadedEntities,
-                            confirmedKeySet
-                        );
-                        if (confirmedEntities.Count > 0)
-                        {
-                            await stepExecutor
-                                .ExecuteStepsAsync(
-                                    dbContext,
-                                    unitOfWork,
-                                    entity.EntityType,
-                                    confirmedEntities,
-                                    new RetirementStepContext(
-                                        runId,
-                                        entity.Category,
-                                        RetentionStrategy.Anonymise,
-                                        scopedTenantId,
-                                        asOf
-                                    ),
-                                    ct
-                                )
-                                .ConfigureAwait(false);
-                        }
-                    }
-                }
+                await PostgresBatchSweepEngine
+                    .LogConfirmedRowsAndExecuteStepsAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        cohortSchema,
+                        entity,
+                        RetentionStrategy.Anonymise,
+                        runId,
+                        scopedTenantId,
+                        asOf,
+                        confirmedRows,
+                        static row => row.RecordKey,
+                        loadedEntities,
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedRows.Count, held);
             },

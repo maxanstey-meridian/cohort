@@ -98,7 +98,17 @@ internal static class PostgresParameterBinder
             ?? converter.ModelClrType;
         if (TryCoerceTemporalValue(value, underlyingModelType, timeZone, out var coercedModel))
         {
-            value = AdjustTemporalKind(coercedModel, column.StoreType);
+            var adjustedModel = AdjustTemporalKind(coercedModel, column.StoreType);
+            return converter.ConvertToProvider(adjustedModel) ?? adjustedModel;
+        }
+
+        var underlyingProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
+            ?? converter.ProviderClrType;
+        if (
+            TryCoerceTemporalValue(value, underlyingProviderType, timeZone, out var coercedProvider)
+        )
+        {
+            return AdjustTemporalKind(coercedProvider, column.StoreType);
         }
 
         return converter.ConvertToProvider(value) ?? value;
@@ -243,12 +253,32 @@ internal static class PostgresParameterBinder
             case Array when !string.IsNullOrWhiteSpace(storeType):
                 return new NpgsqlParameter(parameterName, providerValue)
                 {
-                    DataTypeName = storeType,
+                    DataTypeName = NormalizeArrayDataTypeName(storeType),
                 };
 
             default:
                 return new NpgsqlParameter(parameterName, providerValue);
         }
+    }
+
+    private static string NormalizeArrayDataTypeName(string storeType)
+    {
+        var trimmed = storeType.Trim();
+        var openParen = trimmed.IndexOf('(');
+        if (openParen < 0)
+        {
+            return trimmed;
+        }
+
+        var closeParen = trimmed.IndexOf(')', openParen + 1);
+        if (closeParen < 0)
+        {
+            return trimmed;
+        }
+
+        var prefix = trimmed.AsSpan(0, openParen).TrimEnd();
+        var suffix = trimmed.AsSpan(closeParen + 1);
+        return string.Concat(prefix, suffix);
     }
 
     private static object AdjustTemporalKind(object coercedValue, string storeType)

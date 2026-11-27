@@ -437,15 +437,111 @@ public sealed class ColumnAssignmentSqlTests
     }
 
     [Fact]
+    public void BuildSetClause_CoercesDateTimeOffsetViaProviderClrTypeForWrapperValueConverters()
+    {
+        var plusTwo = TimeZoneInfo.CreateCustomTimeZone(
+            "TestPlus2",
+            TimeSpan.FromHours(2),
+            "Test+02",
+            "Test+02"
+        );
+        var instant = new DateTimeOffset(2026, 4, 15, 23, 30, 0, TimeSpan.Zero);
+
+        var dateKeyConverter = new ValueConverter<DateKey, DateOnly>(
+            v => v.Value,
+            d => new DateKey(d)
+        );
+        var stampWrapperConverter = new ValueConverter<StampWrapper, DateTime>(
+            v => v.Value,
+            dt => new StampWrapper(dt)
+        );
+
+        var dateKeyCol = new ColumnMetadata(
+            "deleted_on",
+            typeof(DateKey?),
+            "date",
+            dateKeyConverter
+        );
+        var stampNoTzCol = new ColumnMetadata(
+            "deleted_local",
+            typeof(StampWrapper?),
+            "timestamp without time zone",
+            stampWrapperConverter
+        );
+        var stampTzCol = new ColumnMetadata(
+            "deleted_utc",
+            typeof(StampWrapper?),
+            "timestamp with time zone",
+            stampWrapperConverter
+        );
+
+        var built = ColumnAssignmentSql.BuildSetClause(
+            [
+                (dateKeyCol, new ColumnAssignment.Set("DeletedOn", instant)),
+                (stampNoTzCol, new ColumnAssignment.Set("DeletedLocal", instant)),
+                (stampTzCol, new ColumnAssignment.Set("DeletedUtc", instant)),
+            ],
+            parameterPrefix: "wvc",
+            timeZone: plusTwo
+        );
+
+        built.Parameters.Should().HaveCount(3);
+
+        built.Parameters[0].NpgsqlDbType.Should().Be(NpgsqlDbType.Date);
+        built.Parameters[0].Value.Should().Be(new DateOnly(2026, 4, 16));
+
+        built.Parameters[1].NpgsqlDbType.Should().Be(NpgsqlDbType.Timestamp);
+        var noTz = built.Parameters[1].Value.Should().BeOfType<DateTime>().Subject;
+        noTz.Kind.Should().Be(DateTimeKind.Unspecified);
+        noTz.Should().Be(new DateTime(2026, 4, 15, 23, 30, 0, DateTimeKind.Unspecified));
+
+        built.Parameters[2].NpgsqlDbType.Should().Be(NpgsqlDbType.TimestampTz);
+        var utc = built.Parameters[2].Value.Should().BeOfType<DateTime>().Subject;
+        utc.Kind.Should().Be(DateTimeKind.Utc);
+        utc.Should().Be(new DateTime(2026, 4, 15, 23, 30, 0, DateTimeKind.Utc));
+    }
+
+    private readonly record struct DateKey(DateOnly Value);
+
+    private readonly record struct StampWrapper(DateTime Value);
+
+    [Fact]
     public void CreateProviderParameter_SetsDataTypeNameForTypedPostgresArraysAndPreservesBytea()
     {
         var jsonbArrayCol = new ColumnMetadata("docs", typeof(string[]), "jsonb[]", null);
         var citextArrayCol = new ColumnMetadata("emails", typeof(string[]), "citext[]", null);
-        var untypedArrayCol = new ColumnMetadata("tags", typeof(string[]), string.Empty, null);
+        var varcharArrayCol = new ColumnMetadata("tags", typeof(string[]), "varchar(50)[]", null);
+        var charVaryingArrayCol = new ColumnMetadata(
+            "labels",
+            typeof(string[]),
+            "character varying(50)[]",
+            null
+        );
+        var tstzArrayCol = new ColumnMetadata(
+            "stamps",
+            typeof(DateTimeOffset[]),
+            "timestamp(6) with time zone[]",
+            null
+        );
+        var numericArrayCol = new ColumnMetadata(
+            "amounts",
+            typeof(decimal[]),
+            "numeric(18, 2)[]",
+            null
+        );
+        var enumArrayCol = new ColumnMetadata(
+            "enum_tags",
+            typeof(string[]),
+            "custom_tag_enum[]",
+            null
+        );
+        var untypedArrayCol = new ColumnMetadata("raw_tags", typeof(string[]), string.Empty, null);
         var byteaCol = new ColumnMetadata("raw_blob", typeof(byte[]), "bytea", null);
 
         var jsonbValues = new[] { "{\"a\":1}" };
         var citextValues = new[] { "Alice@Example.com" };
+        var stampValues = new[] { new DateTimeOffset(2026, 4, 15, 10, 0, 0, TimeSpan.Zero) };
+        var numericValues = new[] { 12.34m };
         var rawBytes = new byte[] { 1, 2, 3 };
 
         var jsonbParam = PostgresParameterBinder.CreateTypedParameter(
@@ -464,15 +560,55 @@ public sealed class ColumnAssignmentSqlTests
         citextParam.DataTypeName.Should().Be("citext[]");
         citextParam.Value.Should().BeSameAs(citextValues);
 
+        var varcharParam = PostgresParameterBinder.CreateTypedParameter(
+            varcharArrayCol,
+            "p2",
+            citextValues
+        );
+        varcharParam.DataTypeName.Should().Be("varchar[]");
+        varcharParam.Value.Should().BeSameAs(citextValues);
+
+        var charVaryingParam = PostgresParameterBinder.CreateTypedParameter(
+            charVaryingArrayCol,
+            "p3",
+            citextValues
+        );
+        charVaryingParam.DataTypeName.Should().Be("character varying[]");
+        charVaryingParam.Value.Should().BeSameAs(citextValues);
+
+        var tstzParam = PostgresParameterBinder.CreateTypedParameter(
+            tstzArrayCol,
+            "p4",
+            stampValues
+        );
+        tstzParam.DataTypeName.Should().Be("timestamp with time zone[]");
+        tstzParam.Value.Should().BeSameAs(stampValues);
+
+        var numericParam = PostgresParameterBinder.CreateTypedParameter(
+            numericArrayCol,
+            "p5",
+            numericValues
+        );
+        numericParam.DataTypeName.Should().Be("numeric[]");
+        numericParam.Value.Should().BeSameAs(numericValues);
+
+        var enumParam = PostgresParameterBinder.CreateTypedParameter(
+            enumArrayCol,
+            "p6",
+            citextValues
+        );
+        enumParam.DataTypeName.Should().Be("custom_tag_enum[]");
+        enumParam.Value.Should().BeSameAs(citextValues);
+
         var untypedParam = PostgresParameterBinder.CreateTypedParameter(
             untypedArrayCol,
-            "p2",
+            "p7",
             citextValues
         );
         untypedParam.DataTypeName.Should().BeNullOrEmpty();
         untypedParam.Value.Should().BeSameAs(citextValues);
 
-        var byteaParam = PostgresParameterBinder.CreateTypedParameter(byteaCol, "p3", rawBytes);
+        var byteaParam = PostgresParameterBinder.CreateTypedParameter(byteaCol, "p8", rawBytes);
         byteaParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Bytea);
         byteaParam.Value.Should().BeSameAs(rawBytes);
     }

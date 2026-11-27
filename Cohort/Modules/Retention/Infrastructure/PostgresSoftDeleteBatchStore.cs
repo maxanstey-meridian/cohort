@@ -1,4 +1,3 @@
-using System.Globalization;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
@@ -19,8 +18,6 @@ internal sealed class PostgresSoftDeleteBatchStore(
     RetentionStepBatchExecutor stepExecutor
 ) : ISoftDeleteBatchStore
 {
-    private const int MaxParametersPerUpdateStatement = 30000;
-
     public Task<EntitySweepCount> ExecuteEntityAsync(
         string cohortSchema,
         Guid runId,
@@ -270,7 +267,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
                     );
-                    AddClonedParameters(updateCmd, setClause.Parameters);
+                    PostgresBatchSweepEngine.AddClonedParameters(updateCmd, setClause.Parameters);
 
                     await using var reader = await updateCmd
                         .ExecuteReaderAsync(ct)
@@ -348,11 +345,13 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     return new BatchMutationResult(0, held);
                 }
 
-                var loadedEntities = await stepExecutor
-                    .LoadEntitiesKeyedAsync(
+                var loadedEntities = await PostgresBatchSweepEngine
+                    .LoadPreMutationStepEntitiesAsync(
+                        stepExecutor,
                         dbContext,
                         unitOfWork,
                         target.ConcreteClrType ?? entity.EntityType,
+                        hasSteps: true,
                         retiringKeyedPkRows,
                         ct
                     )
@@ -397,7 +396,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                             Value = entity.EntityId,
                         }
                     );
-                    AddClonedParameters(updateCmd, setClause.Parameters);
+                    PostgresBatchSweepEngine.AddClonedParameters(updateCmd, setClause.Parameters);
 
                     await using var reader = await updateCmd
                         .ExecuteReaderAsync(ct)
@@ -408,36 +407,21 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     }
                 }
 
-                if (confirmedKeys.Length > 0 && loadedEntities.Count > 0)
-                {
-                    var confirmedKeySet = new HashSet<string>(
-                        confirmedKeys,
-                        StringComparer.Ordinal
-                    );
-                    var confirmedEntities = PostgresBatchSweepEngine.FilterConfirmedEntities(
+                await PostgresBatchSweepEngine
+                    .ExecuteConfirmedStepsAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        entity,
+                        RetentionStrategy.SoftDelete,
+                        runId,
+                        scopedTenantId,
+                        asOf,
                         loadedEntities,
-                        confirmedKeySet
-                    );
-                    if (confirmedEntities.Count > 0)
-                    {
-                        await stepExecutor
-                            .ExecuteStepsAsync(
-                                dbContext,
-                                unitOfWork,
-                                entity.EntityType,
-                                confirmedEntities,
-                                new RetirementStepContext(
-                                    runId,
-                                    entity.Category,
-                                    RetentionStrategy.SoftDelete,
-                                    scopedTenantId,
-                                    asOf
-                                ),
-                                ct
-                            )
-                            .ConfigureAwait(false);
-                    }
-                }
+                        confirmedKeys,
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedKeys.Length, held);
             },
@@ -613,25 +597,18 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     return new BatchMutationResult(0, held);
                 }
 
-                IReadOnlyList<LoadedRetentionEntity> loadedEntities = [];
-                if (hasSteps)
-                {
-                    var keyedPkRows = new (string RecordKey, object[] PkValues)[unheldRows.Count];
-                    for (var i = 0; i < unheldRows.Count; i++)
-                    {
-                        keyedPkRows[i] = (unheldRows[i].RecordKey, unheldRows[i].PkValues);
-                    }
-
-                    loadedEntities = await stepExecutor
-                        .LoadEntitiesKeyedAsync(
-                            dbContext,
-                            unitOfWork,
-                            entity.EntityType,
-                            keyedPkRows,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-                }
+                var loadedEntities = await PostgresBatchSweepEngine
+                    .LoadPreMutationStepEntitiesAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        entity.EntityType,
+                        hasSteps,
+                        unheldRows,
+                        static row => (row.RecordKey, row.PkValues),
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 var confirmedRows = await PostgresBatchSweepEngine
                     .ExecuteMultiTableTptWithSavepointAsync(
@@ -642,12 +619,26 @@ internal sealed class PostgresSoftDeleteBatchStore(
                         (tableIndex, rows, token) =>
                         {
                             var group = groupedUpdates[tableIndex];
-                            return UpdateByPrimaryKeyValuesAsync(
+                            return PostgresBatchSweepEngine.ExecuteChunkedPrimaryKeyValuesMutationAsync(
                                 unitOfWork.Connection,
                                 unitOfWork.Transaction,
                                 group.Target,
-                                group.SetClause,
                                 rows,
+                                valuesTableAlias: "v",
+                                buildChunkSql: (
+                                    qualifiedTable,
+                                    valuesTuples,
+                                    valuesAliasList,
+                                    whereClause
+                                ) => $"""
+                                    UPDATE {qualifiedTable} t
+                                    SET {group.SetClause.SetSql}
+                                    FROM (VALUES {valuesTuples}) AS v({valuesAliasList}, __cohort_record_key)
+                                    WHERE {whereClause}
+                                    RETURNING v.__cohort_record_key;
+                                    """,
+                                extraParameters: group.SetClause.Parameters,
+                                readConfirmedKey: null,
                                 token
                             );
                         },
@@ -655,166 +646,28 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                if (confirmedRows.Count > 0)
-                {
-                    var confirmedKeys = new string[confirmedRows.Count];
-                    for (var i = 0; i < confirmedRows.Count; i++)
-                    {
-                        confirmedKeys[i] = confirmedRows[i].RecordKey;
-                    }
-
-                    await PostgresBatchSweepEngine
-                        .InsertRetentionRunRowsAsync(
-                            unitOfWork.Connection,
-                            unitOfWork.Transaction,
-                            cohortSchema,
-                            runId,
-                            entity.EntityId,
-                            confirmedKeys,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-
-                    if (hasSteps && loadedEntities.Count > 0)
-                    {
-                        var confirmedKeySet = new HashSet<string>(
-                            confirmedKeys,
-                            StringComparer.Ordinal
-                        );
-                        var confirmedEntities = PostgresBatchSweepEngine.FilterConfirmedEntities(
-                            loadedEntities,
-                            confirmedKeySet
-                        );
-                        if (confirmedEntities.Count > 0)
-                        {
-                            await stepExecutor
-                                .ExecuteStepsAsync(
-                                    dbContext,
-                                    unitOfWork,
-                                    entity.EntityType,
-                                    confirmedEntities,
-                                    new RetirementStepContext(
-                                        runId,
-                                        entity.Category,
-                                        RetentionStrategy.SoftDelete,
-                                        scopedTenantId,
-                                        asOf
-                                    ),
-                                    ct
-                                )
-                                .ConfigureAwait(false);
-                        }
-                    }
-                }
+                await PostgresBatchSweepEngine
+                    .LogConfirmedRowsAndExecuteStepsAsync(
+                        stepExecutor,
+                        dbContext,
+                        unitOfWork,
+                        cohortSchema,
+                        entity,
+                        RetentionStrategy.SoftDelete,
+                        runId,
+                        scopedTenantId,
+                        asOf,
+                        confirmedRows,
+                        static row => row.RecordKey,
+                        loadedEntities,
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 return new BatchMutationResult(confirmedRows.Count, held);
             },
             cancellationToken
         );
-    }
-
-    private static async Task<HashSet<string>> UpdateByPrimaryKeyValuesAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        PhysicalTableTarget target,
-        BuiltSetClause setClause,
-        IReadOnlyList<TptUnheldRow> rows,
-        CancellationToken cancellationToken
-    )
-    {
-        var pkColumns = target.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
-        var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
-
-        var valueColAliases = new string[pkCount];
-        var joinParts = new string[pkCount];
-        for (var c = 0; c < pkCount; c++)
-        {
-            var alias = $"k{c.ToString(CultureInfo.InvariantCulture)}";
-            valueColAliases[c] = alias;
-            joinParts[c] =
-                $"t.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[c].ColumnName)} = v.{alias}";
-        }
-
-        var valuesAliasList = string.Join(", ", valueColAliases);
-        var whereClause = string.Join(" AND ", joinParts);
-        var maxRowsPerChunk = Math.Max(
-            1,
-            (MaxParametersPerUpdateStatement - setClause.Parameters.Count) / (pkCount + 1)
-        );
-
-        var confirmedKeys = new HashSet<string>(rows.Count, StringComparer.Ordinal);
-        for (var offset = 0; offset < rows.Count; offset += maxRowsPerChunk)
-        {
-            var chunkSize = Math.Min(maxRowsPerChunk, rows.Count - offset);
-            var rowTuples = new string[chunkSize];
-
-            await using var cmd = new NpgsqlCommand
-            {
-                Connection = connection,
-                Transaction = transaction,
-            };
-
-            AddClonedParameters(cmd, setClause.Parameters);
-
-            for (var r = 0; r < chunkSize; r++)
-            {
-                var row = rows[offset + r];
-                var paramNames = new string[pkCount + 1];
-                for (var c = 0; c < pkCount; c++)
-                {
-                    var paramName =
-                        $"p{r.ToString(CultureInfo.InvariantCulture)}_{c.ToString(CultureInfo.InvariantCulture)}";
-                    paramNames[c] = $"@{paramName}";
-                    cmd.Parameters.Add(
-                        PostgresParameterBinder.CreateProviderParameter(
-                            pkColumns[c],
-                            paramName,
-                            row.PkValues[c]
-                        )
-                    );
-                }
-
-                var keyParamName = $"p{r.ToString(CultureInfo.InvariantCulture)}_k";
-                paramNames[pkCount] = $"@{keyParamName}";
-                cmd.Parameters.Add(
-                    new NpgsqlParameter(keyParamName, NpgsqlDbType.Text) { Value = row.RecordKey }
-                );
-
-                rowTuples[r] = $"({string.Join(", ", paramNames)})";
-            }
-
-            cmd.CommandText = $"""
-                UPDATE {qualifiedTable} t
-                SET {setClause.SetSql}
-                FROM (VALUES {string.Join(
-                    ", ",
-                    rowTuples
-                )}) AS v({valuesAliasList}, __cohort_record_key)
-                WHERE {whereClause}
-                RETURNING v.__cohort_record_key;
-                """;
-
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-                .ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                confirmedKeys.Add(reader.GetString(0));
-            }
-        }
-
-        return confirmedKeys;
-    }
-
-    private static void AddClonedParameters(
-        NpgsqlCommand cmd,
-        IReadOnlyList<NpgsqlParameter> parameters
-    )
-    {
-        for (var i = 0; i < parameters.Count; i++)
-        {
-            cmd.Parameters.Add(parameters[i].Clone());
-        }
     }
 
     private static (ColumnMetadata Column, ColumnAssignment Assignment)[] ResolveTargetAssignments(

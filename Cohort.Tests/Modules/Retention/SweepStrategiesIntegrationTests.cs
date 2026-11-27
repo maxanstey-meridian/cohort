@@ -833,14 +833,78 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         }
     }
 
+    [Fact]
+    public async Task Anonymise_binds_non_null_typed_and_precision_qualified_postgres_arrays()
+    {
+        await using var host = await CreateHostAsync<TypedArrayColumnsDbContext>(
+            new StaticRuleProvider(
+                (
+                    "typed-arrays",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Anonymise)
+                )
+            ),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
+            extraRegistrations: services =>
+            {
+                services.AddSingleton<NonNullJsonbArrayFactory>();
+                services.AddSingleton<NonNullCitextArrayFactory>();
+                services.AddSingleton<NonNullVarcharArrayFactory>();
+                services.AddSingleton<NonNullTimestampTzArrayFactory>();
+            },
+            beforeEnsureCreatedAsync: async connStr =>
+            {
+                await using var conn = new NpgsqlConnection(connStr);
+                await conn.OpenAsync();
+                await using var cmd = new NpgsqlCommand(
+                    "CREATE EXTENSION IF NOT EXISTS citext;",
+                    conn
+                );
+                await cmd.ExecuteNonQueryAsync();
+                await conn.ReloadTypesAsync();
+            }
+        );
+
+        host.Context.Set<TypedArrayColumnsRow>()
+            .Add(
+                new TypedArrayColumnsRow
+                {
+                    Id = 1,
+                    Anchor = _dueAnchor,
+                    Docs = ["{\"secret\":\"alice\"}"],
+                    Emails = ["Alice@Example.com"],
+                    Tags = ["vip", "eu"],
+                    Stamps = [_oldStamp],
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        result.EntityFailures.Should().BeEmpty();
+        result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(TypedArrayColumnsRow) && c.Affected == 1);
+
+        var updated = await host.Context.Set<TypedArrayColumnsRow>().AsNoTracking().SingleAsync();
+        updated.Docs.Should().Equal("{\"redacted\": true}");
+        updated.Emails.Should().Equal("redacted@example.invalid");
+        updated.Tags.Should().Equal("redacted-tag");
+        updated.Stamps.Should().Equal(_sweepAt);
+        updated.AnonymisedAt.Should().Be(_sweepAt);
+    }
+
     private async Task<IntegrationHost<TContext>> CreateHostAsync<TContext>(
         IRetentionRuleProvider ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
-        Action<IServiceCollection>? extraRegistrations = null
+        Action<IServiceCollection>? extraRegistrations = null,
+        Func<string, Task>? beforeEnsureCreatedAsync = null
     )
         where TContext : DbContext
     {
         var database = await fixture.CreateDatabaseAsync();
+        if (beforeEnsureCreatedAsync is not null)
+        {
+            await beforeEnsureCreatedAsync(database.MigratorConnectionString);
+        }
 
         var services = new ServiceCollection();
         services.AddDbContext<TContext>(builder =>
@@ -1482,6 +1546,76 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         {
             store.PurgeStepAt = context.At;
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class NonNullJsonbArrayFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
+
+        public object? Create(AnonymiseValueContext context) => new[] { "{\"redacted\": true}" };
+    }
+
+    private sealed class NonNullCitextArrayFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
+
+        public object? Create(AnonymiseValueContext context) =>
+            new[] { "redacted@example.invalid" };
+    }
+
+    private sealed class NonNullVarcharArrayFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
+
+        public object? Create(AnonymiseValueContext context) => new[] { "redacted-tag" };
+    }
+
+    private sealed class NonNullTimestampTzArrayFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.PerRow;
+
+        public object? Create(AnonymiseValueContext context) => new[] { _sweepAt };
+    }
+
+    [Retain("typed-arrays", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000c")]
+    private sealed class TypedArrayColumnsRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+
+        [AnonymiseWith(typeof(NonNullJsonbArrayFactory))]
+        public string[] Docs { get; set; } = [];
+
+        [AnonymiseWith(typeof(NonNullCitextArrayFactory))]
+        public string[] Emails { get; set; } = [];
+
+        [AnonymiseWith(typeof(NonNullVarcharArrayFactory))]
+        public string[] Tags { get; set; } = [];
+
+        [AnonymiseWith(typeof(NonNullTimestampTzArrayFactory))]
+        public DateTimeOffset[] Stamps { get; set; } = [];
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class TypedArrayColumnsDbContext(
+        DbContextOptions<TypedArrayColumnsDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TypedArrayColumnsRow>(e =>
+            {
+                e.ToTable("it_typed_array_columns", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Docs).HasColumnType("jsonb[]");
+                e.Property(x => x.Emails).HasColumnType("citext[]");
+                e.Property(x => x.Tags).HasColumnType("varchar(50)[]");
+                e.Property(x => x.Stamps).HasColumnType("timestamp(6) with time zone[]");
+            });
         }
     }
 }

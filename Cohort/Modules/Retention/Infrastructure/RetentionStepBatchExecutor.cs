@@ -5,9 +5,13 @@ using System.Reflection;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Infrastructure.Postgres;
+using Cohort.Migrations;
+using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
@@ -75,6 +79,7 @@ internal sealed class RetentionStepBatchExecutor
         Type,
         Func<
             DbContext,
+            PostgresUnitOfWork,
             IReadOnlyList<(string RecordKey, object[] PkValues)>,
             CancellationToken,
             Task<IReadOnlyList<LoadedRetentionEntity>>
@@ -136,6 +141,7 @@ internal sealed class RetentionStepBatchExecutor
             return closedMethod.CreateDelegate<
                 Func<
                     DbContext,
+                    PostgresUnitOfWork,
                     IReadOnlyList<(string RecordKey, object[] PkValues)>,
                     CancellationToken,
                     Task<IReadOnlyList<LoadedRetentionEntity>>
@@ -152,7 +158,8 @@ internal sealed class RetentionStepBatchExecutor
             )
             .ConfigureAwait(false);
 
-        return await loader(dbContext, retiringRows, cancellationToken).ConfigureAwait(false);
+        return await loader(dbContext, unitOfWork, retiringRows, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task ExecuteStepsAsync(
@@ -202,6 +209,7 @@ internal sealed class RetentionStepBatchExecutor
         IReadOnlyList<LoadedRetentionEntity>
     > LoadEntitiesKeyedTypedAsync<TQueryEntity>(
         DbContext dbContext,
+        PostgresUnitOfWork unitOfWork,
         IReadOnlyList<(string RecordKey, object[] PkValues)> retiringRows,
         CancellationToken cancellationToken
     )
@@ -218,7 +226,7 @@ internal sealed class RetentionStepBatchExecutor
             );
 
         var pkProperties = primaryKey.Properties;
-        var deduplicatedRows = new List<(object[] Converted, object[] Raw)>(retiringRows.Count);
+        var deduplicatedRows = new List<object[]>(retiringRows.Count);
         var recordKeyByPk = new Dictionary<PkTupleKey, string>(retiringRows.Count);
 
         foreach (var (recordKey, rawRow) in retiringRows)
@@ -240,7 +248,7 @@ internal sealed class RetentionStepBatchExecutor
 
             if (recordKeyByPk.TryAdd(new PkTupleKey(converted), recordKey))
             {
-                deduplicatedRows.Add((converted, rawRow));
+                deduplicatedRows.Add(converted);
             }
         }
 
@@ -290,7 +298,14 @@ internal sealed class RetentionStepBatchExecutor
 
         if (deduplicatedRows.Count > CompositePkChunkSize)
         {
-            deduplicatedRows.Sort(ComparePkTuples);
+            deduplicatedRows = await SortCompositePkRowsInPostgresAsync(
+                    unitOfWork,
+                    efEntityType,
+                    pkProperties,
+                    deduplicatedRows,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
         }
 
         for (var offset = 0; offset < deduplicatedRows.Count; offset += CompositePkChunkSize)
@@ -415,7 +430,7 @@ internal sealed class RetentionStepBatchExecutor
 
     private static Expression<Func<TQueryEntity, bool>> BuildSinglePkPredicate<TQueryEntity>(
         IProperty pkProperty,
-        List<(object[] Converted, object[] Raw)> pkRows
+        List<object[]> pkRows
     )
     {
         var entityParam = Expression.Parameter(typeof(TQueryEntity), "e");
@@ -436,7 +451,7 @@ internal sealed class RetentionStepBatchExecutor
         Func<TQueryEntity, bool>
     > BuildCompositePkChunkPredicate<TQueryEntity>(
         IReadOnlyList<IProperty> pkProperties,
-        List<(object[] Converted, object[] Raw)> pkRows,
+        List<object[]> pkRows,
         int offset,
         int count
     )
@@ -455,7 +470,7 @@ internal sealed class RetentionStepBatchExecutor
         var tuplePredicates = new Expression[count];
         for (var rowIndex = 0; rowIndex < count; rowIndex++)
         {
-            var convertedRow = pkRows[offset + rowIndex].Converted;
+            var convertedRow = pkRows[offset + rowIndex];
             Expression? tupleExpr = null;
             for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
             {
@@ -488,75 +503,224 @@ internal sealed class RetentionStepBatchExecutor
         return Expression.OrElse(left, right);
     }
 
-    private static int ComparePkTuples(
-        (object[] Converted, object[] Raw) left,
-        (object[] Converted, object[] Raw) right
+    private static async Task<List<object[]>> SortCompositePkRowsInPostgresAsync(
+        PostgresUnitOfWork unitOfWork,
+        IEntityType efEntityType,
+        IReadOnlyList<IProperty> pkProperties,
+        List<object[]> rows,
+        CancellationToken cancellationToken
     )
     {
-        var count = left.Converted.Length;
-        for (var i = 0; i < count; i++)
+        if (rows.Count <= 1)
         {
-            var cmp = ComparePkComponent(
-                left.Converted[i],
-                right.Converted[i],
-                left.Raw[i],
-                right.Raw[i]
+            return rows;
+        }
+
+        var tableName = efEntityType.GetTableName();
+        var schemaName = efEntityType.GetSchema();
+        var storeObject = tableName is not null
+            ? StoreObjectIdentifier.Table(tableName, schemaName)
+            : (StoreObjectIdentifier?)null;
+
+        var pkColumns = new ColumnMetadata[pkProperties.Count];
+        var columnNames = new string[pkProperties.Count];
+        for (var i = 0; i < pkProperties.Count; i++)
+        {
+            var prop = pkProperties[i];
+            var colName = storeObject is { } so
+                ? prop.GetColumnName(so) ?? prop.GetColumnName()
+                : prop.GetColumnName();
+            columnNames[i] = colName;
+            pkColumns[i] = new ColumnMetadata(
+                colName,
+                prop.ClrType,
+                prop.GetColumnType(),
+                prop.GetValueConverter()
             );
-            if (cmp != 0)
-            {
-                return cmp;
-            }
         }
 
-        return 0;
+        var collationsByColumn = tableName is not null
+            ? await LoadColumnCollationsAsync(
+                    unitOfWork,
+                    schemaName,
+                    tableName,
+                    columnNames,
+                    cancellationToken
+                )
+                .ConfigureAwait(false)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+
+        await using var cmd = new NpgsqlCommand
+        {
+            Connection = unitOfWork.Connection,
+            Transaction = unitOfWork.Transaction,
+        };
+
+        var unnestArgs = new string[pkProperties.Count];
+        var colAliases = new string[pkProperties.Count + 1];
+        var orderByTerms = new string[pkProperties.Count + 1];
+
+        for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
+        {
+            var paramName = $"c{colIndex}";
+            var (parameter, sqlExpr) = CreateTypedArrayParameter(
+                pkColumns[colIndex],
+                paramName,
+                rows,
+                colIndex
+            );
+            cmd.Parameters.Add(parameter);
+            unnestArgs[colIndex] = sqlExpr;
+            colAliases[colIndex] = $"k{colIndex}";
+            orderByTerms[colIndex] = collationsByColumn.TryGetValue(
+                columnNames[colIndex],
+                out var qualifiedCollation
+            )
+                ? $"u.k{colIndex} COLLATE {qualifiedCollation}"
+                : $"u.k{colIndex}";
+        }
+
+        colAliases[pkProperties.Count] = "ord";
+        orderByTerms[pkProperties.Count] = "u.ord";
+
+        cmd.CommandText =
+            $"SELECT (u.ord - 1)::int FROM unnest({string.Join(", ", unnestArgs)}) WITH ORDINALITY AS u({string.Join(", ", colAliases)}) ORDER BY {string.Join(", ", orderByTerms)}";
+
+        var sorted = new List<object[]>(rows.Count);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            sorted.Add(rows[reader.GetInt32(0)]);
+        }
+
+        return sorted;
     }
 
-    private static int ComparePkComponent(
-        object leftConverted,
-        object rightConverted,
-        object leftRaw,
-        object rightRaw
+    private static (NpgsqlParameter Parameter, string SqlExpression) CreateTypedArrayParameter(
+        ColumnMetadata column,
+        string parameterName,
+        List<object[]> rows,
+        int colIndex
     )
     {
-        if (leftConverted is string leftStr && rightConverted is string rightStr)
+        var firstProbe = PostgresParameterBinder.CreateTypedParameter(
+            column,
+            parameterName,
+            rows[0][colIndex]
+        );
+        var firstValue = firstProbe.Value!;
+        var elementType = firstValue.GetType();
+        var values = Array.CreateInstance(elementType, rows.Count);
+        values.SetValue(firstValue, 0);
+
+        for (var rowIndex = 1; rowIndex < rows.Count; rowIndex++)
         {
-            return StringComparer.Ordinal.Compare(leftStr, rightStr);
+            var probe = PostgresParameterBinder.CreateTypedParameter(
+                column,
+                parameterName,
+                rows[rowIndex][colIndex]
+            );
+            values.SetValue(probe.Value!, rowIndex);
         }
 
-        if (
-            leftConverted is IComparable leftComparable
-            && leftConverted.GetType() == rightConverted.GetType()
-        )
+        if (elementType == typeof(string))
         {
-            return leftComparable.CompareTo(rightConverted);
+            var sqlCast = firstProbe.NpgsqlDbType switch
+            {
+                NpgsqlDbType.Citext => "::citext[]",
+                NpgsqlDbType.Char => "::bpchar[]",
+                NpgsqlDbType.Jsonb => "::jsonb[]",
+                NpgsqlDbType.Json => "::json[]",
+                _ => string.Empty,
+            };
+            var textArrayParam = new NpgsqlParameter(
+                parameterName,
+                NpgsqlDbType.Array | NpgsqlDbType.Text
+            )
+            {
+                Value = values,
+            };
+            return (textArrayParam, $"@{parameterName}{sqlCast}");
         }
 
-        if (leftRaw is string leftRawStr && rightRaw is string rightRawStr)
-        {
-            return StringComparer.Ordinal.Compare(leftRawStr, rightRawStr);
-        }
-
-        if (leftRaw is byte[] leftBytes && rightRaw is byte[] rightBytes)
-        {
-            return leftBytes.AsSpan().SequenceCompareTo(rightBytes);
-        }
-
-        if (leftRaw is IComparable leftRawComparable && leftRaw.GetType() == rightRaw.GetType())
-        {
-            return leftRawComparable.CompareTo(rightRaw);
-        }
-
-        return StringComparer.Ordinal.Compare(leftConverted.ToString(), rightConverted.ToString());
+        var arrayParam =
+            firstProbe.NpgsqlDbType != NpgsqlDbType.Unknown
+                ? new NpgsqlParameter(parameterName, NpgsqlDbType.Array | firstProbe.NpgsqlDbType)
+                {
+                    Value = values,
+                }
+                : new NpgsqlParameter(parameterName, values);
+        return (arrayParam, $"@{parameterName}");
     }
 
-    private static KeyListBox<T> CreateKeyListBox<T>(
-        List<(object[] Converted, object[] Raw)> pkRows
+    private static async Task<Dictionary<string, string>> LoadColumnCollationsAsync(
+        PostgresUnitOfWork unitOfWork,
+        string? schemaName,
+        string tableName,
+        string[] columnNames,
+        CancellationToken cancellationToken
     )
+    {
+        const string sql = """
+            SELECT a.attname, n.nspname, c.collname
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
+            WHERE a.attrelid = CASE
+                    WHEN @schema IS NULL THEN to_regclass(quote_ident(@table))
+                    ELSE to_regclass(quote_ident(@schema) || '.' || quote_ident(@table))
+                END
+              AND a.attname = ANY(@columns)
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND a.attcollation <> 0;
+            """;
+
+        await using var cmd = new NpgsqlCommand(sql, unitOfWork.Connection, unitOfWork.Transaction);
+        cmd.Parameters.Add(
+            new NpgsqlParameter("schema", NpgsqlDbType.Text)
+            {
+                Value = (object?)schemaName ?? DBNull.Value,
+            }
+        );
+        cmd.Parameters.Add(new NpgsqlParameter("table", NpgsqlDbType.Text) { Value = tableName });
+        cmd.Parameters.Add(
+            new NpgsqlParameter("columns", NpgsqlDbType.Array | NpgsqlDbType.Text)
+            {
+                Value = columnNames,
+            }
+        );
+
+        var collations = new Dictionary<string, string>(StringComparer.Ordinal);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var colName = reader.GetString(0);
+            var collSchema = reader.GetString(1);
+            var collName = reader.GetString(2);
+            if (
+                string.Equals(collSchema, "pg_catalog", StringComparison.Ordinal)
+                && string.Equals(collName, "default", StringComparison.Ordinal)
+            )
+            {
+                continue;
+            }
+
+            collations[colName] =
+                $"{CohortHoldGuardSql.QuoteIdentifier(collSchema)}.{CohortHoldGuardSql.QuoteIdentifier(collName)}";
+        }
+
+        return collations;
+    }
+
+    private static KeyListBox<T> CreateKeyListBox<T>(List<object[]> pkRows)
     {
         var values = new List<T>(pkRows.Count);
         for (var i = 0; i < pkRows.Count; i++)
         {
-            values.Add((T)pkRows[i].Converted[0]);
+            values.Add((T)pkRows[i][0]);
         }
 
         return new KeyListBox<T>(values);

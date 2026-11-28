@@ -510,6 +510,127 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
+    public async Task LoadEntitiesKeyedAsync_CompositePk_Over100Tuples_PreservesPostgresCollationAndNonComparableValueConverterOrder()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        string[] prefixes = ["b", "B", "a", "A"];
+        const int perGroup = 15; // 4 prefixes * 2 enum values * 15 = 120 rows (> 100 chunk size)
+
+        var allTargetKeys = new List<(string Partition, ReversedOrderKind Kind, int Seq)>();
+        await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            await setupContext.Database.EnsureCreatedAsync();
+
+            foreach (var prefix in prefixes)
+            {
+                foreach (var kind in new[] { ReversedOrderKind.Beta, ReversedOrderKind.Alpha })
+                {
+                    for (var seq = 1; seq <= perGroup; seq++)
+                    {
+                        var partValue = $"{prefix}{seq:D2}";
+                        allTargetKeys.Add((partValue, kind, seq));
+                        setupContext.CollatedCompositePkItems.Add(
+                            new CollatedCompositePkItem
+                            {
+                                Partition = new OpaquePartitionKey(partValue),
+                                Kind = kind,
+                                Sequence = seq,
+                                Note = $"target-{partValue}-{kind}-{seq:D2}",
+                            }
+                        );
+
+                        // Cross-product decoy with a non-requested sequence.
+                        setupContext.CollatedCompositePkItems.Add(
+                            new CollatedCompositePkItem
+                            {
+                                Partition = new OpaquePartitionKey(partValue),
+                                Kind = kind,
+                                Sequence = seq + 1000,
+                                Note = $"decoy-{partValue}-{kind}-{seq:D2}",
+                            }
+                        );
+                    }
+                }
+            }
+
+            await setupContext.SaveChangesAsync();
+        }
+
+        // Ground-truth PostgreSQL collation order from the table itself.
+        var postgresOrder = new List<(string Partition, string Kind, int Seq)>();
+        await using (var conn = new NpgsqlConnection(db.MigratorConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                SELECT part_key, kind_name, seq_num
+                FROM collated_composite_pk_items
+                WHERE seq_num <= 100
+                ORDER BY part_key, kind_name, seq_num;
+                """,
+                conn
+            );
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                postgresOrder.Add((reader.GetString(0), reader.GetString(1), reader.GetInt32(2)));
+            }
+        }
+
+        postgresOrder.Should().HaveCount(120);
+
+        // Sanity check: PostgreSQL und-x-icu + Enum-to-string order differs from C# Ordinal +
+        // Enum int order.
+        var ordinalOrder = allTargetKeys
+            .OrderBy(k => k.Partition, StringComparer.Ordinal)
+            .ThenBy(k => (int)k.Kind)
+            .ThenBy(k => k.Seq)
+            .Select(k => (k.Partition, k.Kind.ToString(), k.Seq))
+            .ToList();
+        postgresOrder.Should().NotEqual(ordinalOrder);
+
+        var unsortedInput = allTargetKeys
+            .OrderByDescending(k => k.Seq)
+            .ThenByDescending(k => k.Partition, StringComparer.Ordinal)
+            .ThenBy(k => (int)k.Kind)
+            .Select(k =>
+                (
+                    $"rk-{k.Partition}-{k.Kind}-{k.Seq:D2}",
+                    new object[] { k.Partition, k.Kind.ToString(), k.Seq }
+                )
+            )
+            .ToList();
+
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        var executor = new RetentionStepBatchExecutor([]);
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        var loaded = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(CollatedCompositePkItem),
+            unsortedInput
+        );
+
+        loaded
+            .Select(x =>
+            {
+                var item = (CollatedCompositePkItem)x.Entity;
+                return (item.Partition.Value, item.Kind.ToString(), item.Sequence);
+            })
+            .Should()
+            .Equal(postgresOrder);
+
+        await uow.CommitAsync();
+    }
+
+    [Fact]
     public void ConvertPkValue_CoercesTemporalTypes_WithAndWithoutValueConverters()
     {
         using var context = CreateDbContext("Host=localhost;Database=unused");
@@ -968,6 +1089,38 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
 
     private readonly record struct DateKey(DateOnly Value);
 
+    private enum ReversedOrderKind
+    {
+        Beta = 1,
+        Alpha = 2,
+    }
+
+    // Deliberately non-IComparable and without a ToString() override to prove C# fallback is
+    // never used.
+    private sealed class OpaquePartitionKey(string value) : IEquatable<OpaquePartitionKey>
+    {
+        public string Value { get; } = value;
+
+        public bool Equals(OpaquePartitionKey? other) =>
+            other is not null && string.Equals(Value, other.Value, StringComparison.Ordinal);
+
+        public override bool Equals(object? obj) =>
+            obj is OpaquePartitionKey other && Equals(other);
+
+        public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(Value);
+    }
+
+    private sealed class CollatedCompositePkItem
+    {
+        public OpaquePartitionKey Partition { get; set; } = new(string.Empty);
+
+        public ReversedOrderKind Kind { get; set; }
+
+        public int Sequence { get; set; }
+
+        public string Note { get; set; } = string.Empty;
+    }
+
     private sealed class SinglePkItem
     {
         public TypedItemId Id { get; set; }
@@ -1038,6 +1191,9 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
 
         public DbSet<CompositePkItem> CompositePkItems => Set<CompositePkItem>();
 
+        public DbSet<CollatedCompositePkItem> CollatedCompositePkItems =>
+            Set<CollatedCompositePkItem>();
+
         public DbSet<ShadowPkItem> ShadowPkItems => Set<ShadowPkItem>();
 
         public DbSet<TpcAlpha> TpcAlphas => Set<TpcAlpha>();
@@ -1067,6 +1223,26 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 b.Property(x => x.Partition)
                     .HasColumnName("part_code")
                     .HasConversion(v => v.Value, v => new PartitionCode(v));
+                b.Property(x => x.Sequence).HasColumnName("seq_num");
+                b.Property(x => x.Note).HasColumnName("note_text");
+            });
+
+            modelBuilder.Entity<CollatedCompositePkItem>(b =>
+            {
+                b.ToTable("collated_composite_pk_items");
+                b.HasKey(x => new
+                {
+                    x.Partition,
+                    x.Kind,
+                    x.Sequence,
+                });
+                b.Property(x => x.Partition)
+                    .HasColumnName("part_key")
+                    .UseCollation("und-x-icu")
+                    .HasConversion(v => v.Value, v => new OpaquePartitionKey(v));
+                b.Property(x => x.Kind)
+                    .HasColumnName("kind_name")
+                    .HasConversion(v => v.ToString(), v => Enum.Parse<ReversedOrderKind>(v));
                 b.Property(x => x.Sequence).HasColumnName("seq_num");
                 b.Property(x => x.Note).HasColumnName("note_text");
             });

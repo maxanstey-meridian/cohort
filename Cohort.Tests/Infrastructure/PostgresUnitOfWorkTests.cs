@@ -1620,10 +1620,6 @@ public sealed class PostgresUnitOfWorkTests(
             .ConvertProviderValueToModel(strongIdCol, id)
             .Should()
             .Be(new StrongTenantId(id));
-        PostgresParameterBinder
-            .ConvertProviderValueToModel(strongIdCol, new StrongTenantId(id))
-            .Should()
-            .Be(new StrongTenantId(id));
 
         var enumStringConverter = new ValueConverter<SampleStatus, string>(
             v => v.ToString(),
@@ -1669,6 +1665,48 @@ public sealed class PostgresUnitOfWorkTests(
             PostgresParameterBinder.ConvertProviderValueToModel(shiftedTstzCol, utcInput)!;
         shiftedResult.Kind.Should().Be(DateTimeKind.Unspecified);
         shiftedResult.Should().Be(new DateTime(2026, 3, 15, 14, 30, 0, DateTimeKind.Unspecified));
+
+        var collidingDateConverter = new ValueConverter<DateOnly, DateTime>(
+            d => d.AddDays(-1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified),
+            dt => DateOnly.FromDateTime(dt).AddDays(1)
+        );
+        var collidingDateCol = new ColumnMetadata(
+            "colliding_date",
+            typeof(DateOnly),
+            "timestamp without time zone",
+            collidingDateConverter
+        );
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(collidingDateCol, new DateOnly(2026, 3, 15))
+            .Should()
+            .Be(new DateOnly(2026, 3, 16));
+
+        var collidingTimeConverter = new ValueConverter<TimeOnly, TimeSpan>(
+            t => t.ToTimeSpan() - TimeSpan.FromMinutes(15),
+            ts => TimeOnly.FromTimeSpan(ts + TimeSpan.FromMinutes(15))
+        );
+        var collidingTimeCol = new ColumnMetadata(
+            "colliding_time",
+            typeof(TimeOnly),
+            "interval",
+            collidingTimeConverter
+        );
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(collidingTimeCol, new TimeOnly(9, 0))
+            .Should()
+            .Be(new TimeOnly(9, 15));
+
+        var collidingIntConverter = new ValueConverter<int, long>(
+            v => v - 10L,
+            v => (int)(v + 10L)
+        );
+        var collidingIntCol = new ColumnMetadata(
+            "colliding_int",
+            typeof(int),
+            "bigint",
+            collidingIntConverter
+        );
+        PostgresParameterBinder.ConvertProviderValueToModel(collidingIntCol, 32).Should().Be(42);
 
         var longCol = new ColumnMetadata("seq", typeof(long), "bigint", null);
         PostgresParameterBinder.ConvertProviderValueToModel(longCol, 42).Should().Be(42L);

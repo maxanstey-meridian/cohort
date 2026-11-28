@@ -543,11 +543,6 @@ internal static class PostgresParameterBinder
                 return converter.ConvertFromProvider(AdjustTemporalKind(rawValue, storeType));
             }
 
-            if (converter.ModelClrType.IsInstanceOfType(rawValue))
-            {
-                return AdjustTemporalKind(rawValue, storeType);
-            }
-
             var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
                 ?? converter.ProviderClrType;
             object coercedProviderValue;

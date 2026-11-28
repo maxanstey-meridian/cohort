@@ -119,10 +119,8 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
                 .Build();
             await _pgbouncer.StartAsync(cancellationToken);
 
-            await WaitForProxyReadyAsync(
-                BuildPgBouncerConnectionString("postgres"),
-                cancellationToken
-            );
+            await WaitForReadyAsync(BuildAdminConnectionString("postgres"), cancellationToken);
+            await WaitForReadyAsync(BuildPgBouncerConnectionString("postgres"), cancellationToken);
 
             _started = true;
         }
@@ -137,8 +135,10 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         await EnsureStartedAsync(cancellationToken);
 
         var databaseName = $"cohort_runtime_oracle_{Guid.NewGuid():N}";
-        await using var connection = new NpgsqlConnection(BuildAdminConnectionString("postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await OpenConnectionWithRetryAsync(
+            BuildAdminConnectionString("postgres"),
+            cancellationToken
+        );
         await using var command = new NpgsqlCommand(
             $"CREATE DATABASE {PostgresContainerFixture.QuoteIdentifier(databaseName)};",
             connection
@@ -163,8 +163,10 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
             return;
         }
 
-        await using var connection = new NpgsqlConnection(BuildAdminConnectionString("postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await OpenConnectionWithRetryAsync(
+            BuildAdminConnectionString("postgres"),
+            cancellationToken
+        );
         await using var command = new NpgsqlCommand(
             $"DROP DATABASE IF EXISTS {PostgresContainerFixture.QuoteIdentifier(databaseName)} WITH (FORCE);",
             connection
@@ -193,8 +195,10 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await using var connection = new NpgsqlConnection(BuildAdminConnectionString(databaseName));
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await OpenConnectionWithRetryAsync(
+            BuildAdminConnectionString(databaseName),
+            cancellationToken
+        );
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -224,7 +228,34 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         return builder.ConnectionString;
     }
 
-    private static async Task WaitForProxyReadyAsync(
+    private static async Task<NpgsqlConnection> OpenConnectionWithRetryAsync(
+        string connectionString,
+        CancellationToken cancellationToken
+    )
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            var connection = new NpgsqlConnection(connectionString);
+            try
+            {
+                await connection.OpenAsync(cancellationToken);
+                return connection;
+            }
+            catch (NpgsqlException) when (DateTimeOffset.UtcNow < deadline)
+            {
+                await connection.DisposeAsync();
+                await Task.Delay(250, cancellationToken);
+            }
+            catch
+            {
+                await connection.DisposeAsync();
+                throw;
+            }
+        }
+    }
+
+    private static async Task WaitForReadyAsync(
         string connectionString,
         CancellationToken cancellationToken
     )

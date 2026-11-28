@@ -313,6 +313,80 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
+    public async Task ExecuteAsync_sets_Complete_false_when_entity_is_deferred_by_lock_timeout()
+    {
+        await using var scenario = await OracleScenario.CreateAsync<ErasureBasicContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "erasure-svc-plain",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                ),
+                (
+                    "erasure-svc-anon",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options =>
+                options
+                    .SingleTenant()
+                    .Anonymise("AnonymisedAt")
+                    .LockTimeout(TimeSpan.FromMilliseconds(100)),
+            async context =>
+            {
+                context
+                    .Set<PlainCustomer>()
+                    .Add(
+                        new PlainCustomer
+                        {
+                            Id = 1,
+                            Anchor = _anchor,
+                            Email = "deferred@example.com",
+                        }
+                    );
+                await context.SaveChangesAsync();
+            }
+        );
+
+        // Prime readiness before holding an ACCESS EXCLUSIVE lock on es_plain_customers.
+        await scenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "unmatched@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        await using var blockerConn = new NpgsqlConnection(scenario.Database.AdminConnectionString);
+        await blockerConn.OpenAsync();
+        await using var blockerTx = await blockerConn.BeginTransactionAsync();
+        await using (
+            var lockCmd = new NpgsqlCommand(
+                "LOCK TABLE public.es_plain_customers IN ACCESS EXCLUSIVE MODE;",
+                blockerConn,
+                blockerTx
+            )
+        )
+        {
+            await lockCmd.ExecuteNonQueryAsync();
+        }
+
+        var result = await scenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "deferred@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        await blockerTx.RollbackAsync();
+
+        result.Complete.Should().BeFalse();
+        result.EntityFailures.Should().BeEmpty();
+        var plainCount = result.Counts.Single(c => c.EntityType == typeof(PlainCustomer));
+        plainCount.Affected.Should().Be(0);
+        plainCount.DeferredCount.Should().Be(1);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_sets_Complete_false_when_rule_is_missing_or_anonymise_marker_is_misconfigured()
     {
         // Missing rule for erasure-svc-plain while erasure-svc-anon still succeeds.

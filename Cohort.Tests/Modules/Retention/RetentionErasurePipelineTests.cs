@@ -1712,6 +1712,16 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             new FalseCallerTransactionCheck(),
             ruleProvider
         );
+        var noRuleProviderErasure = new RetentionErasureService(
+            readiness,
+            pipeline,
+            RetentionExecutionScope.Unisolated,
+            singleOptions,
+            new FixedTimeProvider(_asOf),
+            new NullFactoryResolver(),
+            new FalseCallerTransactionCheck(),
+            ruleProvider: null
+        );
 
         await FluentActions
             .Awaiting(() =>
@@ -1726,6 +1736,20 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Awaiting(() =>
                 multiSweep.ExecuteAsync(
                     RetentionSweepRequest.Tenanted(new TenantContext(Guid.Empty))
+                )
+            )
+            .Should()
+            .ThrowAsync<ArgumentException>();
+
+        await FluentActions
+            .Awaiting(() => singleErasure.ExecuteAsync(null!))
+            .Should()
+            .ThrowAsync<ArgumentNullException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                singleErasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(ErasureScope.For("   ", "a"))
                 )
             )
             .Should()
@@ -1766,6 +1790,16 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             )
             .Should()
             .ThrowAsync<ArgumentOutOfRangeException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                noRuleProviderErasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(ErasureScope.For("user", "a"))
+                )
+            )
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*IRetentionRuleProvider*");
 
         readiness.CallCount.Should().Be(0);
     }

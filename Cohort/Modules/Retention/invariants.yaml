@@ -144,5 +144,6 @@ invariants:
       - RetentionErasureService.ExecuteAsync
     proof:
       - RetentionErasureTests
+      - RetentionErasurePipelineTests.Sweep_and_erasure_validate_request_arguments_before_calling_readiness
+      - RetentionErasurePipelineTests.Missing_rule_provider_throws_InvalidOperationException
       - ErasureOracleTests.Api_Port_Retention_Erasure_Execute_Async
-      - ErasureOracleTests.Ruling_Erasure_Strict

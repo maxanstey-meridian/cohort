@@ -543,13 +543,29 @@ internal static class PostgresParameterBinder
                 return converter.ConvertFromProvider(AdjustTemporalKind(rawValue, storeType));
             }
 
+            var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
+                ?? converter.ProviderClrType;
+            if (
+                rawValue is DateTime
+                && targetProviderType == typeof(DateTimeOffset)
+                && TryCoerceTemporalValue(
+                    rawValue,
+                    targetProviderType,
+                    timeZone: null,
+                    out var coercedDateTimeOffset
+                )
+            )
+            {
+                return converter.ConvertFromProvider(
+                    AdjustTemporalKind(coercedDateTimeOffset, storeType)
+                );
+            }
+
             if (converter.ModelClrType.IsInstanceOfType(rawValue))
             {
                 return AdjustTemporalKind(rawValue, storeType);
             }
 
-            var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
-                ?? converter.ProviderClrType;
             object coercedProviderValue;
             if (
                 TryCoerceTemporalValue(

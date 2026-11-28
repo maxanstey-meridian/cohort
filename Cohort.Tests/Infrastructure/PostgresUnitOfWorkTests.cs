@@ -1655,6 +1655,21 @@ public sealed class PostgresUnitOfWorkTests(
             .Should()
             .Be(new DateOnly(2026, 3, 15));
 
+        var shiftedDateTimeConverter = new ValueConverter<DateTime, DateTimeOffset>(
+            dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc), TimeSpan.Zero),
+            dto => DateTime.SpecifyKind(dto.UtcDateTime.AddHours(2), DateTimeKind.Unspecified)
+        );
+        var shiftedTstzCol = new ColumnMetadata(
+            "shifted_at",
+            typeof(DateTime),
+            "timestamp with time zone",
+            shiftedDateTimeConverter
+        );
+        var shiftedResult = (DateTime)
+            PostgresParameterBinder.ConvertProviderValueToModel(shiftedTstzCol, utcInput)!;
+        shiftedResult.Kind.Should().Be(DateTimeKind.Unspecified);
+        shiftedResult.Should().Be(new DateTime(2026, 3, 15, 14, 30, 0, DateTimeKind.Unspecified));
+
         var longCol = new ColumnMetadata("seq", typeof(long), "bigint", null);
         PostgresParameterBinder.ConvertProviderValueToModel(longCol, 42).Should().Be(42L);
     }

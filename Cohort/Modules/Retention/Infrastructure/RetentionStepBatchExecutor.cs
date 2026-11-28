@@ -530,13 +530,12 @@ internal sealed class RetentionStepBatchExecutor
             var colName = storeObject is { } so
                 ? prop.GetColumnName(so) ?? prop.GetColumnName()
                 : prop.GetColumnName();
+            var storeType = storeObject is { } so2
+                ? prop.GetColumnType(so2) ?? prop.GetColumnType()
+                : prop.GetColumnType();
+            var converter = prop.GetValueConverter() ?? prop.FindTypeMapping()?.Converter;
             columnNames[i] = colName;
-            pkColumns[i] = new ColumnMetadata(
-                colName,
-                prop.ClrType,
-                prop.GetColumnType(),
-                prop.GetValueConverter()
-            );
+            pkColumns[i] = new ColumnMetadata(colName, prop.ClrType, storeType, converter);
         }
 
         var collationsByColumn = tableName is not null
@@ -779,10 +778,20 @@ internal sealed class RetentionStepBatchExecutor
         ArgumentNullException.ThrowIfNull(property);
         ArgumentNullException.ThrowIfNull(rawValue);
 
+        var entityType = property.DeclaringType as IEntityType;
+        var tableName = entityType?.GetTableName();
+        var storeObject = tableName is not null
+            ? StoreObjectIdentifier.Table(tableName, entityType!.GetSchema())
+            : (StoreObjectIdentifier?)null;
+        var storeType = storeObject is { } so
+            ? property.GetColumnType(so) ?? property.GetColumnType()
+            : property.GetColumnType();
+        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+
         return PostgresParameterBinder.ConvertProviderValueToModel(
             property.ClrType,
-            property.GetColumnType(),
-            property.GetValueConverter(),
+            storeType,
+            converter,
             rawValue
         )
             ?? throw new InvalidOperationException(

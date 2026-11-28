@@ -631,6 +631,101 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
+    public async Task LoadEntitiesKeyedAsync_CompositePk_Over100Tuples_HandlesUnconvertedIntAndByteEnums()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        const int perGroup = 30; // 2 int-enum values * 2 byte-enum values * 30 = 120 rows (> 100 chunk size)
+
+        var allTargetKeys =
+            new List<(UnconvertedIntKind Kind, UnconvertedByteKind SubKind, int Seq)>();
+        await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            await setupContext.Database.EnsureCreatedAsync();
+
+            foreach (var kind in new[] { UnconvertedIntKind.Second, UnconvertedIntKind.First })
+            {
+                foreach (var subKind in new[] { UnconvertedByteKind.High, UnconvertedByteKind.Low })
+                {
+                    for (var seq = 1; seq <= perGroup; seq++)
+                    {
+                        allTargetKeys.Add((kind, subKind, seq));
+                        setupContext.EnumCompositePkItems.Add(
+                            new EnumCompositePkItem
+                            {
+                                Kind = kind,
+                                SubKind = subKind,
+                                Sequence = seq,
+                                Note = $"target-{kind}-{subKind}-{seq:D2}",
+                            }
+                        );
+
+                        // Cross-product decoy with a non-requested sequence.
+                        setupContext.EnumCompositePkItems.Add(
+                            new EnumCompositePkItem
+                            {
+                                Kind = kind,
+                                SubKind = subKind,
+                                Sequence = seq + 1000,
+                                Note = $"decoy-{kind}-{subKind}-{seq:D2}",
+                            }
+                        );
+                    }
+                }
+            }
+
+            await setupContext.SaveChangesAsync();
+        }
+
+        // Supply raw PostgreSQL provider values (int for integer, short for smallint) out of order.
+        var unsortedInput = allTargetKeys
+            .OrderByDescending(k => k.Seq)
+            .ThenByDescending(k => (int)k.Kind)
+            .ThenByDescending(k => (byte)k.SubKind)
+            .Select(k =>
+                (
+                    $"rk-{k.Kind}-{k.SubKind}-{k.Seq:D2}",
+                    new object[] { (int)k.Kind, (short)k.SubKind, k.Seq }
+                )
+            )
+            .ToList();
+
+        var expectedOrder = allTargetKeys
+            .OrderBy(k => (int)k.Kind)
+            .ThenBy(k => (byte)k.SubKind)
+            .ThenBy(k => k.Seq)
+            .Select(k => (k.Kind, k.SubKind, k.Seq, $"target-{k.Kind}-{k.SubKind}-{k.Seq:D2}"))
+            .ToList();
+
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        var executor = new RetentionStepBatchExecutor([]);
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        var loaded = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(EnumCompositePkItem),
+            unsortedInput
+        );
+        await uow.CommitAsync();
+
+        loaded.Should().HaveCount(120);
+        loaded
+            .Select(x =>
+            {
+                var item = (EnumCompositePkItem)x.Entity;
+                return (item.Kind, item.SubKind, item.Sequence, item.Note);
+            })
+            .Should()
+            .Equal(expectedOrder);
+    }
+
+    [Fact]
     public void ConvertPkValue_CoercesTemporalTypes_WithAndWithoutValueConverters()
     {
         using var context = CreateDbContext("Host=localhost;Database=unused");
@@ -1095,6 +1190,29 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         Alpha = 2,
     }
 
+    private enum UnconvertedIntKind
+    {
+        First = 1,
+        Second = 2,
+    }
+
+    private enum UnconvertedByteKind : byte
+    {
+        Low = 1,
+        High = 2,
+    }
+
+    private sealed class EnumCompositePkItem
+    {
+        public UnconvertedIntKind Kind { get; set; }
+
+        public UnconvertedByteKind SubKind { get; set; }
+
+        public int Sequence { get; set; }
+
+        public string Note { get; set; } = string.Empty;
+    }
+
     // Deliberately non-IComparable and without a ToString() override to prove C# fallback is
     // never used.
     private sealed class OpaquePartitionKey(string value) : IEquatable<OpaquePartitionKey>
@@ -1194,6 +1312,8 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         public DbSet<CollatedCompositePkItem> CollatedCompositePkItems =>
             Set<CollatedCompositePkItem>();
 
+        public DbSet<EnumCompositePkItem> EnumCompositePkItems => Set<EnumCompositePkItem>();
+
         public DbSet<ShadowPkItem> ShadowPkItems => Set<ShadowPkItem>();
 
         public DbSet<TpcAlpha> TpcAlphas => Set<TpcAlpha>();
@@ -1243,6 +1363,21 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 b.Property(x => x.Kind)
                     .HasColumnName("kind_name")
                     .HasConversion(v => v.ToString(), v => Enum.Parse<ReversedOrderKind>(v));
+                b.Property(x => x.Sequence).HasColumnName("seq_num");
+                b.Property(x => x.Note).HasColumnName("note_text");
+            });
+
+            modelBuilder.Entity<EnumCompositePkItem>(b =>
+            {
+                b.ToTable("enum_composite_pk_items");
+                b.HasKey(x => new
+                {
+                    x.Kind,
+                    x.SubKind,
+                    x.Sequence,
+                });
+                b.Property(x => x.Kind).HasColumnName("kind_code");
+                b.Property(x => x.SubKind).HasColumnName("sub_kind_code");
                 b.Property(x => x.Sequence).HasColumnName("seq_num");
                 b.Property(x => x.Note).HasColumnName("note_text");
             });

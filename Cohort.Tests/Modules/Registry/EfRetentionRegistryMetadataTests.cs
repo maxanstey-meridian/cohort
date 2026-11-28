@@ -1777,4 +1777,59 @@ public sealed class EfRetentionRegistryMetadataTests
             );
         }
     }
+
+    [Fact]
+    public void Build_prefers_composed_type_mapping_converter_over_raw_value_converter()
+    {
+        using var context = CreateContext<ExplicitUshortConverterContext>();
+        var pkProp = context
+            .Model.FindEntityType(typeof(ExplicitUshortConverterEntity))!
+            .FindProperty(nameof(ExplicitUshortConverterEntity.Kind))!;
+
+        pkProp.GetValueConverter().Should().NotBeNull();
+        pkProp.GetValueConverter()!.ProviderClrType.Should().Be<ushort>();
+        pkProp.FindTypeMapping()!.Converter!.ProviderClrType.Should().Be<int>();
+
+        var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
+        var meta = registry.Entities.Single(e =>
+            e.EntityType == typeof(ExplicitUshortConverterEntity)
+        );
+        var kindCol = meta.PrimaryKeyColumns.Single(c => c.ColumnName == "kind_ushort");
+
+        kindCol.ValueConverter.Should().NotBeNull();
+        kindCol.ValueConverter!.ProviderClrType.Should().Be<int>();
+    }
+
+    private enum ExplicitUshortKind
+    {
+        Alpha = 1,
+        Beta = 2,
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000032")]
+    [Retain("explicit-ushort-converter", nameof(CreatedAt))]
+    private sealed class ExplicitUshortConverterEntity
+    {
+        public ExplicitUshortKind Kind { get; set; }
+        public int Sequence { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ExplicitUshortConverterContext(
+        DbContextOptions<ExplicitUshortConverterContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ExplicitUshortConverterEntity>(e =>
+            {
+                e.ToTable("explicit_ushort_converter_entities");
+                e.HasKey(x => new { x.Kind, x.Sequence });
+                e.Property(x => x.Kind)
+                    .HasColumnName("kind_ushort")
+                    .HasConversion(v => (ushort)v, v => (ExplicitUshortKind)v);
+            });
+        }
+    }
 }

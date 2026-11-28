@@ -726,10 +726,10 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
-    public async Task LoadEntitiesKeyedAsync_CompositePk_Over100Tuples_HandlesExplicitByteConversion()
+    public async Task LoadEntitiesKeyedAsync_CompositePk_Over100Tuples_HandlesExplicitUshortConversion()
     {
         await using var db = await postgres.CreateDatabaseAsync();
-        const int perGroup = 60; // 2 byte-converted values * 60 = 120 rows (> 100 chunk size)
+        const int perGroup = 60; // 2 ushort-converted values * 60 = 120 rows (> 100 chunk size)
 
         var allTargetKeys = new List<(UnconvertedIntKind Kind, int Seq)>();
         await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
@@ -741,8 +741,8 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 for (var seq = 1; seq <= perGroup; seq++)
                 {
                     allTargetKeys.Add((kind, seq));
-                    setupContext.ByteConvertedCompositePkItems.Add(
-                        new ByteConvertedCompositePkItem
+                    setupContext.UshortConvertedCompositePkItems.Add(
+                        new UshortConvertedCompositePkItem
                         {
                             Kind = kind,
                             Sequence = seq,
@@ -751,8 +751,8 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                     );
 
                     // Cross-product decoy with a non-requested sequence.
-                    setupContext.ByteConvertedCompositePkItems.Add(
-                        new ByteConvertedCompositePkItem
+                    setupContext.UshortConvertedCompositePkItems.Add(
+                        new UshortConvertedCompositePkItem
                         {
                             Kind = kind,
                             Sequence = seq + 1000,
@@ -765,20 +765,27 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
             await setupContext.SaveChangesAsync();
         }
 
-        // Supply raw PostgreSQL provider values (short for smallint) out of order.
+        // Supply raw PostgreSQL provider values (int for integer) out of order.
         var unsortedInput = allTargetKeys
             .OrderByDescending(k => k.Seq)
             .ThenByDescending(k => (int)k.Kind)
-            .Select(k => ($"rk-{k.Kind}-{k.Seq:D2}", new object[] { (short)k.Kind, k.Seq }))
+            .Select(k => ($"rk-{k.Kind}-{k.Seq:D2}", new object[] { (int)k.Kind, k.Seq }))
             .ToList();
 
         var expectedOrder = allTargetKeys
-            .OrderBy(k => (byte)k.Kind)
+            .OrderBy(k => (ushort)k.Kind)
             .ThenBy(k => k.Seq)
             .Select(k => (k.Kind, k.Seq, $"target-{k.Kind}-{k.Seq:D2}"))
             .ToList();
 
         await using var context = CreateDbContext(db.MigratorConnectionString);
+        var kindProp = context
+            .Model.FindEntityType(typeof(UshortConvertedCompositePkItem))!
+            .FindProperty(nameof(UshortConvertedCompositePkItem.Kind))!;
+        kindProp.GetValueConverter().Should().NotBeNull();
+        kindProp.GetValueConverter()!.ProviderClrType.Should().Be<ushort>();
+        kindProp.FindTypeMapping()!.Converter!.ProviderClrType.Should().Be<int>();
+
         var executor = new RetentionStepBatchExecutor([]);
 
         await using var lease = await CohortConnectionLease.AcquireAsync(context);
@@ -791,7 +798,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         var loaded = await executor.LoadEntitiesKeyedAsync(
             context,
             uow,
-            typeof(ByteConvertedCompositePkItem),
+            typeof(UshortConvertedCompositePkItem),
             unsortedInput
         );
         await uow.CommitAsync();
@@ -800,7 +807,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         loaded
             .Select(x =>
             {
-                var item = (ByteConvertedCompositePkItem)x.Entity;
+                var item = (UshortConvertedCompositePkItem)x.Entity;
                 return (item.Kind, item.Sequence, item.Note);
             })
             .Should()
@@ -1295,7 +1302,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         public string Note { get; set; } = string.Empty;
     }
 
-    private sealed class ByteConvertedCompositePkItem
+    private sealed class UshortConvertedCompositePkItem
     {
         public UnconvertedIntKind Kind { get; set; }
 
@@ -1405,8 +1412,8 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
 
         public DbSet<EnumCompositePkItem> EnumCompositePkItems => Set<EnumCompositePkItem>();
 
-        public DbSet<ByteConvertedCompositePkItem> ByteConvertedCompositePkItems =>
-            Set<ByteConvertedCompositePkItem>();
+        public DbSet<UshortConvertedCompositePkItem> UshortConvertedCompositePkItems =>
+            Set<UshortConvertedCompositePkItem>();
 
         public DbSet<ShadowPkItem> ShadowPkItems => Set<ShadowPkItem>();
 
@@ -1476,11 +1483,13 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 b.Property(x => x.Note).HasColumnName("note_text");
             });
 
-            modelBuilder.Entity<ByteConvertedCompositePkItem>(b =>
+            modelBuilder.Entity<UshortConvertedCompositePkItem>(b =>
             {
-                b.ToTable("byte_converted_composite_pk_items");
+                b.ToTable("ushort_converted_composite_pk_items");
                 b.HasKey(x => new { x.Kind, x.Sequence });
-                b.Property(x => x.Kind).HasColumnName("kind_byte").HasConversion<byte>();
+                b.Property(x => x.Kind)
+                    .HasColumnName("kind_ushort")
+                    .HasConversion(v => (ushort)v, v => (UnconvertedIntKind)v);
                 b.Property(x => x.Sequence).HasColumnName("seq_num");
                 b.Property(x => x.Note).HasColumnName("note_text");
             });

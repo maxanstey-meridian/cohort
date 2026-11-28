@@ -546,7 +546,7 @@ internal static class CohortReadinessValidator
     )
     {
         var underlyingClrType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
-        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+        var converter = property.FindTypeMapping()?.Converter ?? property.GetValueConverter();
         var providerClrType = converter?.ProviderClrType;
         var underlyingProviderType = providerClrType is not null
             ? Nullable.GetUnderlyingType(providerClrType) ?? providerClrType

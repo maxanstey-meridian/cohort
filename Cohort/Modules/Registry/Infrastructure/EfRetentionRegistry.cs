@@ -1177,7 +1177,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         var storeType = storeObject is { } so2
             ? property.GetColumnType(so2) ?? property.GetColumnType()
             : property.GetColumnType();
-        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+        var converter = property.FindTypeMapping()?.Converter ?? property.GetValueConverter();
 
         return new ColumnMetadata(columnName, property.ClrType, storeType, converter);
     }

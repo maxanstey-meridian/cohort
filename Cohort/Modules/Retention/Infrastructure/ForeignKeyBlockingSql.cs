@@ -21,9 +21,6 @@ internal static class ForeignKeyBlockingSql
         Func<string, string, string?>? resolveGuardColumn = null
     )
     {
-        ArgumentNullException.ThrowIfNull(paths);
-        ArgumentNullException.ThrowIfNull(resolveParentAlias);
-
         if (paths.Count == 0)
         {
             return new BlockingSqlClause("FALSE", []);
@@ -74,7 +71,9 @@ internal static class ForeignKeyBlockingSql
             var hop0Alias = $"fk_p{pathId}_h0";
 
             var fromBuilder = new StringBuilder();
-            fromBuilder.Append(QualifyTable(hop0.ChildSchema, hop0.ChildTable));
+            fromBuilder.Append(
+                PostgresBatchSweepEngine.QualifyTable(hop0.ChildSchema, hop0.ChildTable)
+            );
             fromBuilder.Append(' ');
             fromBuilder.Append(hop0Alias);
 
@@ -86,7 +85,9 @@ internal static class ForeignKeyBlockingSql
                 var prevAlias = $"fk_p{pathId}_h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
 
                 fromBuilder.Append(" JOIN ");
-                fromBuilder.Append(QualifyTable(hop.ChildSchema, hop.ChildTable));
+                fromBuilder.Append(
+                    PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)
+                );
                 fromBuilder.Append(' ');
                 fromBuilder.Append(hopAlias);
                 fromBuilder.Append(" ON ");
@@ -252,11 +253,9 @@ internal static class ForeignKeyBlockingSql
         Func<string, string, (string TargetAlias, string TargetJoinClause)?> resolveTargetJoin
     )
     {
-        ArgumentNullException.ThrowIfNull(paths);
         ArgumentException.ThrowIfNullOrWhiteSpace(qualifiedOwningTable);
         ArgumentException.ThrowIfNullOrWhiteSpace(lockedTableOidsParam);
         ArgumentException.ThrowIfNullOrWhiteSpace(lockedCtidsParam);
-        ArgumentNullException.ThrowIfNull(resolveTargetJoin);
 
         var statements = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -302,7 +301,9 @@ internal static class ForeignKeyBlockingSql
                             : $"h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
 
                     sql.Append(" JOIN ");
-                    sql.Append(QualifyTable(hop.ChildSchema, hop.ChildTable));
+                    sql.Append(
+                        PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)
+                    );
                     sql.Append(' ');
                     sql.Append(hopAlias);
                     sql.Append(" ON ");
@@ -413,7 +414,8 @@ internal static class ForeignKeyBlockingSql
         string targetTable
     )
     {
-        var escapedRegclass = QualifyTable(targetSchema, targetTable)
+        var escapedRegclass = PostgresBatchSweepEngine
+            .QualifyTable(targetSchema, targetTable)
             .Replace("'", "''", StringComparison.Ordinal);
         builder.Append(" AND ");
         builder.Append(targetAlias);
@@ -423,7 +425,4 @@ internal static class ForeignKeyBlockingSql
             "'::regclass::oid UNION ALL SELECT inh.inhrelid FROM pg_catalog.pg_inherits inh JOIN __cohort_part_tree pt ON inh.inhparent = pt.oid) SELECT oid FROM __cohort_part_tree)"
         );
     }
-
-    private static string QualifyTable(string schema, string table) =>
-        $"{CohortHoldGuardSql.QuoteIdentifier(schema)}.{CohortHoldGuardSql.QuoteIdentifier(table)}";
 }

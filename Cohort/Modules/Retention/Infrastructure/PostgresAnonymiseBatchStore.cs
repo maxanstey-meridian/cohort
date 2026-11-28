@@ -18,12 +18,9 @@ internal sealed class PostgresAnonymiseBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,
     IHoldSqlContract holdSqlContract,
-    IAnonymiseValueFactoryResolver factoryResolver,
     RetentionStepBatchExecutor stepExecutor
 ) : IAnonymiseBatchStore
 {
-    private const int MaxParametersPerValuesStatement = 30000;
-
     public Task<EntitySweepCount> ExecuteEntityAsync(
         string cohortSchema,
         Guid runId,
@@ -35,11 +32,6 @@ internal sealed class PostgresAnonymiseBatchStore(
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
         ArgumentNullException.ThrowIfNull(item);
-
-        TimeZoneInfo? resolvedTimeZone = null;
-        TimeZoneInfo GetTimeZone() =>
-            resolvedTimeZone ??= item.TimeZone
-                ?? TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
 
         return PostgresBatchSweepEngine.ExecuteEntityAsync(
             dbContextAccessor,
@@ -53,7 +45,6 @@ internal sealed class PostgresAnonymiseBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
-                    GetTimeZone(),
                     item,
                     target,
                     tphFilter,
@@ -67,7 +58,6 @@ internal sealed class PostgresAnonymiseBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
-                    GetTimeZone(),
                     item,
                     scopedTenantId,
                     ct
@@ -82,7 +72,6 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
-        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         PhysicalTableTarget target,
         TphFilterMetadata? tphFilter,
@@ -99,10 +88,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             item.AnonymisedAtPropertyName
         );
         var quotedAnonymisedAt = CohortHoldGuardSql.QuoteIdentifier(anonymisedAtColumn.ColumnName);
-        var eligibility = new EligibilityPredicate(
-            WinSql: $"{quotedAnonymisedAt} IS NULL",
-            LockedSql: $"t.{quotedAnonymisedAt} IS NULL"
-        );
+        var eligibility = new EligibilityPredicate(Sql: $"t.{quotedAnonymisedAt} IS NULL");
 
         var tablePlan = BuildSingleTableUpdatePlan(item, target, asOf);
         var perRowCount = tablePlan.PerRowFactorySlots.Count;
@@ -110,91 +96,17 @@ internal sealed class PostgresAnonymiseBatchStore(
             perRowCount > 0
                 ? Math.Min(
                     options.BatchSize,
-                    Math.Max(1, MaxParametersPerValuesStatement / (3 + perRowCount))
+                    Math.Max(
+                        1,
+                        PostgresBatchSweepEngine.MaxParametersPerValuesMutationStatement
+                            / (3 + perRowCount)
+                    )
                 )
                 : null;
 
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
-        var qualifiedRunRowsTable = PostgresBatchSweepEngine.QualifyTable(
-            cohortSchema,
-            CohortTableSchema.RetentionRunRowsTable
-        );
-        var pkColumns = target.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
-        var quotedPkOnT = new string[pkCount];
-        for (var i = 0; i < pkCount; i++)
-        {
-            quotedPkOnT[i] = $"t.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[i].ColumnName)}";
-        }
-
-        var pkOnTList = string.Join(", ", quotedPkOnT);
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
-
-        var originalValueSlots = new List<OriginalValueSelection>();
-        for (var i = 0; i < tablePlan.PerRowFactorySlots.Count; i++)
-        {
-            var slot = tablePlan.PerRowFactorySlots[i];
-            if (
-                slot.FactoryMember.ExecutionMode
-                == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue
-            )
-            {
-                originalValueSlots.Add(
-                    new OriginalValueSelection(
-                        slot.Column,
-                        $"t.{CohortHoldGuardSql.QuoteIdentifier(slot.Column.ColumnName)}",
-                        slot.FactoryMember.PerRowSlot
-                    )
-                );
-            }
-        }
-
-        var originalSlotByFactorySlot = new Dictionary<int, int>(originalValueSlots.Count);
-        for (var i = 0; i < originalValueSlots.Count; i++)
-        {
-            originalSlotByFactorySlot[originalValueSlots[i].PerRowSlot] = i;
-        }
-
-        var extraOriginalCols =
-            originalValueSlots.Count > 0
-                ? ", " + string.Join(", ", originalValueSlots.Select(o => o.SelectExpr))
-                : string.Empty;
-
-        var needsClassifyPath = tablePlan.HasAnyFactories || hasSteps;
-        var classifySql = needsClassifyPath
-            ? $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held
-                    FROM locked
-                )
-                SELECT
-                    c.__cohort_is_held,
-                    c.row_tableoid::text,
-                    c.row_ctid::text,
-                    c.__cohort_record_key,
-                    {pkOnTList}{extraOriginalCols}
-                FROM classified c
-                LEFT JOIN {qualifiedTable} t
-                  ON NOT c.__cohort_is_held
-                 AND t.tableoid = c.row_tableoid
-                 AND t.ctid = c.row_ctid;
-                """
-            : string.Empty;
+        var (originalValueSlots, originalSlotByFactorySlot, extraSelectExpressions) =
+            CollectOriginalValueSelections([tablePlan]);
 
         return PostgresBatchSweepEngine.ExecuteSingleTableAsync(
             dbContext,
@@ -210,180 +122,26 @@ internal sealed class PostgresAnonymiseBatchStore(
             eligibility,
             executeStatement2Async: async (unitOfWork, s1, ct) =>
             {
-                // Statement 2 runs in its own statement after Statement 1's FOR UPDATE locks are
-                // held so READ COMMITTED takes a fresh snapshot and sees any PlaceHold committed
-                // before locking.
-                if (!needsClassifyPath)
-                {
-                    var builtSet = ColumnAssignmentSql.BuildSetClause(
-                        tablePlan.StaticAssignmentPairs,
-                        "ca",
-                        timeZone
-                    );
-
-                    var (fastLoggedCteSql, fastLoggedSelectSql) =
-                        PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
-                            qualifiedRunRowsTable,
-                            "updated",
-                            "u",
-                            item.RecordRowKeys
-                        );
-
-                    var fastUpdateSql = $"""
-                        WITH locked AS (
-                            SELECT u.row_tableoid::oid AS row_tableoid,
-                                   u.row_ctid::tid AS row_ctid,
-                                   u.__cohort_record_key
-                            FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                                AS u(row_tableoid, row_ctid, __cohort_record_key)
-                        ),
-                        classified AS (
-                            SELECT locked.row_tableoid,
-                                   locked.row_ctid,
-                                   locked.__cohort_record_key,
-                                   {activeHoldExists} AS __cohort_is_held
-                            FROM locked
-                        ),
-                        updated AS (
-                            UPDATE {qualifiedTable} t
-                            SET {builtSet.SetSql}
-                            FROM classified c
-                            WHERE t.tableoid = c.row_tableoid
-                              AND t.ctid = c.row_ctid
-                              AND NOT c.__cohort_is_held
-                            RETURNING c.__cohort_record_key
-                        ){fastLoggedCteSql}
-                        SELECT
-                            (SELECT COUNT(*) FROM updated)::bigint,
-                            (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint{fastLoggedSelectSql};
-                        """;
-
-                    await using var updateCmd = new NpgsqlCommand(
-                        fastUpdateSql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
-                    );
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        updateCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-                    if (item.RecordRowKeys)
-                    {
-                        updateCmd.Parameters.Add(
-                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                        );
-                    }
-                    for (var i = 0; i < builtSet.Parameters.Count; i++)
-                    {
-                        updateCmd.Parameters.Add(builtSet.Parameters[i]);
-                    }
-
-                    await using var reader = await updateCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    if (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        return new BatchMutationResult(
-                            Affected: reader.GetInt64(0),
-                            Held: reader.GetInt64(1)
-                        );
-                    }
-
-                    return new BatchMutationResult(0, 0);
-                }
-
-                long held = 0;
-                var unheldRows = new List<SingleTableUnheldRow>(s1.LockedCtids.Length);
-
                 // Statement 2a: fresh READ COMMITTED snapshot over locked rows excluding held rows
                 // and reading original column values for surviving PerRowWithOriginalValue slots.
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        qualifiedTable,
+                        pkColumns: hasSteps ? target.PrimaryKeyColumns : null,
+                        extraSelectExpressions: extraSelectExpressions,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        if (reader.IsDBNull(4))
-                        {
-                            continue;
-                        }
-
-                        var rowTableOid = reader.GetString(1);
-                        var rowCtid = reader.GetString(2);
-                        var recordKey = reader.GetString(3);
-                        var pkRow = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            pkRow[i] = reader.GetValue(4 + i);
-                        }
-
-                        var originalValues = new object?[originalValueSlots.Count];
-                        for (var i = 0; i < originalValueSlots.Count; i++)
-                        {
-                            var ordinal = 4 + pkCount + i;
-                            originalValues[i] = reader.IsDBNull(ordinal)
-                                ? null
-                                : ConvertOriginalValueFromProvider(
-                                    originalValueSlots[i].Column,
-                                    reader.GetValue(ordinal)
-                                );
-                        }
-
-                        unheldRows.Add(
-                            new SingleTableUnheldRow(
-                                rowTableOid,
-                                rowCtid,
-                                recordKey,
-                                pkRow,
-                                originalValues
-                            )
-                        );
-                    }
-                }
-
-                if (unheldRows.Count == 0)
-                {
-                    return new BatchMutationResult(0, held);
+                    return new BatchMutationResult(0, classification.HeldCount);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -393,7 +151,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         unitOfWork,
                         target.ConcreteClrType ?? entity.EntityType,
                         hasSteps,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => (row.RecordKey, row.PkValues),
                         ct
                     )
@@ -405,69 +163,54 @@ internal sealed class PostgresAnonymiseBatchStore(
                     asOf,
                     scopedTenantId
                 );
+                var preparedRows = PreparePerRowValues(
+                    entity.EntityType,
+                    [tablePlan],
+                    perRowCount,
+                    classification.EligibleRows,
+                    originalValueSlots,
+                    originalSlotByFactorySlot,
+                    asOf,
+                    scopedTenantId
+                );
 
-                string[] confirmedKeys;
-                if (tablePlan.PerRowFactorySlots.Count == 0)
-                {
-                    confirmedKeys = await ExecuteSingleTableStaticUpdateAsync(
-                            unitOfWork.Connection,
-                            unitOfWork.Transaction,
-                            qualifiedTable,
-                            qualifiedRunRowsTable,
-                            runId,
-                            entity.EntityId,
-                            unheldRows,
-                            resolvedStaticAssignments,
-                            timeZone,
-                            item.RecordRowKeys,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    confirmedKeys = await ExecuteSingleTableValuesUpdateAsync(
-                            unitOfWork.Connection,
-                            unitOfWork.Transaction,
-                            qualifiedTable,
-                            qualifiedRunRowsTable,
-                            runId,
-                            entity,
-                            scopedTenantId,
-                            asOf,
-                            timeZone,
-                            unheldRows,
-                            resolvedStaticAssignments,
-                            tablePlan.PerRowFactorySlots,
-                            originalSlotByFactorySlot,
-                            item.RecordRowKeys,
-                            ct
-                        )
-                        .ConfigureAwait(false);
-                }
+                var confirmedKeys = await ExecuteSingleTableUpdateAsync(
+                        unitOfWork.Connection,
+                        unitOfWork.Transaction,
+                        qualifiedTable,
+                        preparedRows,
+                        resolvedStaticAssignments,
+                        tablePlan.PerRowFactorySlots,
+                        item.TimeZone,
+                        ct
+                    )
+                    .ConfigureAwait(false);
 
                 await PostgresBatchSweepEngine
-                    .ExecuteConfirmedStepsAsync(
+                    .LogConfirmedRowsAndExecuteStepsAsync(
                         stepExecutor,
                         dbContext,
                         unitOfWork,
+                        cohortSchema,
                         entity,
                         RetentionStrategy.Anonymise,
                         runId,
                         scopedTenantId,
                         asOf,
-                        loadedEntities,
                         confirmedKeys,
-                        ct
+                        static key => key,
+                        loadedEntities,
+                        ct,
+                        recordRowKeys: item.RecordRowKeys
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedKeys.Length, held);
+                return new BatchMutationResult(confirmedKeys.Length, classification.HeldCount);
             },
             cancellationToken,
             batchSizeOverride: batchSizeOverride,
             erasureFilter: item.ErasureFilter,
-            timeZone: timeZone
+            timeZone: item.TimeZone
         );
     }
 
@@ -477,25 +220,20 @@ internal sealed class PostgresAnonymiseBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
-        TimeZoneInfo timeZone,
         AnonymiseEntityWorkItem item,
         Guid? scopedTenantId,
         CancellationToken cancellationToken
     )
     {
         var entity = item.Entity;
-        if (
-            entity.TptHierarchy is not { } hierarchy
-            || entity.Schema is null
-            || entity.TableName is null
-        )
+        var hierarchy = entity.TptHierarchy
+            ?? throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
+            );
+        if (entity.Schema is null || entity.TableName is null)
         {
-            return Task.FromResult(
-                PostgresBatchSweepEngine.ZeroCount(
-                    entity,
-                    RetentionStrategy.Anonymise,
-                    scopedTenantId
-                )
+            throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing schema or table metadata."
             );
         }
 
@@ -510,99 +248,40 @@ internal sealed class PostgresAnonymiseBatchStore(
             ?? throw new InvalidOperationException(
                 $"Property '{item.AnonymisedAtPropertyName}' is not mapped on entity '{entity.EntityType.Name}'."
             );
-        var eligibility = new EligibilityPredicate(
-            WinSql: $"{markerExpr} IS NULL",
-            LockedSql: $"{markerExpr} IS NULL"
-        );
+        var eligibility = new EligibilityPredicate(Sql: $"{markerExpr} IS NULL");
 
         var tablePlans = BuildTptUpdatePlans(entity, hierarchy, item, asOf);
         var maxPerRowSlots = 0;
         var totalPerRowSlots = 0;
-        var originalValueSlots = new List<OriginalValueSelection>();
         for (var t = 0; t < tablePlans.Count; t++)
         {
-            var tp = tablePlans[t];
-            if (tp.PerRowFactorySlots.Count > maxPerRowSlots)
+            var slotCount = tablePlans[t].PerRowFactorySlots.Count;
+            if (slotCount > maxPerRowSlots)
             {
-                maxPerRowSlots = tp.PerRowFactorySlots.Count;
+                maxPerRowSlots = slotCount;
             }
 
-            totalPerRowSlots += tp.PerRowFactorySlots.Count;
-            for (var s = 0; s < tp.PerRowFactorySlots.Count; s++)
-            {
-                var slot = tp.PerRowFactorySlots[s];
-                if (
-                    slot.FactoryMember.ExecutionMode
-                    == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue
+            totalPerRowSlots += slotCount;
+        }
+
+        var (originalValueSlots, originalSlotByFactorySlot, extraSelectExpressions) =
+            CollectOriginalValueSelections(tablePlans);
+
+        int? batchSizeOverride =
+            maxPerRowSlots > 0
+                ? Math.Min(
+                    options.BatchSize,
+                    Math.Max(
+                        1,
+                        PostgresBatchSweepEngine.MaxParametersPerValuesMutationStatement
+                            / (entity.PrimaryKeyColumns.Count + 1 + maxPerRowSlots)
+                    )
                 )
-                {
-                    originalValueSlots.Add(
-                        new OriginalValueSelection(
-                            slot.Column,
-                            $"{tp.TableAlias}.{CohortHoldGuardSql.QuoteIdentifier(slot.Column.ColumnName)}",
-                            slot.FactoryMember.PerRowSlot
-                        )
-                    );
-                }
-            }
-        }
+                : null;
 
-        var originalSlotByFactorySlot = new Dictionary<int, int>(originalValueSlots.Count);
-        for (var i = 0; i < originalValueSlots.Count; i++)
-        {
-            originalSlotByFactorySlot[originalValueSlots[i].PerRowSlot] = i;
-        }
-
-        var effectiveBatchSize = Math.Min(
-            options.BatchSize,
-            Math.Max(
-                1,
-                MaxParametersPerValuesStatement
-                    / Math.Max(3, entity.PrimaryKeyColumns.Count + 1 + maxPerRowSlots)
-            )
-        );
-
-        var pkCount = entity.PrimaryKeyColumns.Count;
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
-        var extraOriginalCols =
-            originalValueSlots.Count > 0
-                ? ", " + string.Join(", ", originalValueSlots.Select(o => o.SelectExpr))
-                : string.Empty;
         var classifyAncestorJoins =
-            originalValueSlots.Count > 0 ? plan.ClassifyLeftJoinClause : string.Empty;
-
-        var classifySql = $"""
-            WITH locked AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            classified AS (
-                SELECT locked.row_tableoid,
-                       locked.row_ctid,
-                       locked.__cohort_record_key,
-                       {activeHoldExists} AS __cohort_is_held
-                FROM locked
-            )
-            SELECT
-                c.__cohort_is_held,
-                c.__cohort_record_key,
-                {plan.OwningPkOnTList}{extraOriginalCols}
-            FROM classified c
-            LEFT JOIN {plan.QualifiedOwningTable} t
-              ON NOT c.__cohort_is_held
-             AND t.tableoid = c.row_tableoid
-             AND t.ctid = c.row_ctid
-            {classifyAncestorJoins};
-            """;
+            originalValueSlots.Count > 0 ? plan.ClassifyLeftJoinClause : null;
 
         return PostgresBatchSweepEngine.ExecuteTptEntityAsync(
             dbContext,
@@ -610,6 +289,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             options,
             cohortSchema,
             entity,
+            hierarchy,
             RetentionStrategy.Anonymise,
             plan,
             scopedTenantId,
@@ -618,78 +298,26 @@ internal sealed class PostgresAnonymiseBatchStore(
             eligibility,
             executeStatement2Async: async (unitOfWork, s1, ct) =>
             {
-                long held = 0;
-                var unheldRows = new List<TptClassifiedRow>(s1.LockedCtids.Length);
-
                 // Statement 2a: fresh READ COMMITTED snapshot over locked TPT rows.
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        plan.QualifiedOwningTable,
+                        pkColumns: entity.PrimaryKeyColumns,
+                        extraLeftJoinsClause: classifyAncestorJoins,
+                        extraSelectExpressions: extraSelectExpressions,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0 || tablePlans.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        if (reader.IsDBNull(2))
-                        {
-                            continue;
-                        }
-
-                        var recordKey = reader.GetString(1);
-                        var rowPkValues = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            rowPkValues[i] = reader.GetValue(2 + i);
-                        }
-
-                        var originalValues = new object?[originalValueSlots.Count];
-                        for (var i = 0; i < originalValueSlots.Count; i++)
-                        {
-                            var ordinal = 2 + pkCount + i;
-                            originalValues[i] = reader.IsDBNull(ordinal)
-                                ? null
-                                : ConvertOriginalValueFromProvider(
-                                    originalValueSlots[i].Column,
-                                    reader.GetValue(ordinal)
-                                );
-                        }
-
-                        unheldRows.Add(
-                            new TptClassifiedRow(recordKey, rowPkValues, originalValues)
-                        );
-                    }
-                }
-
-                if (unheldRows.Count == 0 || tablePlans.Count == 0)
-                {
-                    return new BatchMutationResult(0, held);
+                    return new BatchMutationResult(0, classification.HeldCount);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -699,7 +327,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                         unitOfWork,
                         entity.EntityType,
                         hasSteps,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => (row.RecordKey, row.PkValues),
                         ct
                     )
@@ -722,53 +350,23 @@ internal sealed class PostgresAnonymiseBatchStore(
 
                 // Pre-evaluate surviving per-row factories once per unheld row so each factory
                 // runs once per row across multiple TPT tables and savepoint retries.
-                var preparedRows = new TptPreparedRow[unheldRows.Count];
-                for (var r = 0; r < unheldRows.Count; r++)
-                {
-                    var row = unheldRows[r];
-                    var perRowValues =
-                        totalPerRowSlots > 0
-                            ? new object?[totalPerRowSlots]
-                            : Array.Empty<object?>();
-                    if (totalPerRowSlots > 0)
-                    {
-                        for (var t = 0; t < tablePlans.Count; t++)
-                        {
-                            var perRowSlots = tablePlans[t].PerRowFactorySlots;
-                            for (var s = 0; s < perRowSlots.Count; s++)
-                            {
-                                var factoryMember = perRowSlots[s].FactoryMember;
-                                var originalValue =
-                                    factoryMember.ExecutionMode
-                                    == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue
-                                        ? row.OriginalValues[
-                                            originalSlotByFactorySlot[factoryMember.PerRowSlot]
-                                        ]
-                                        : null;
-
-                                perRowValues[factoryMember.PerRowSlot] =
-                                    factoryMember.Factory.Create(
-                                        new AnonymiseValueContext(
-                                            entity.EntityType,
-                                            factoryMember.Member.PropertyName,
-                                            originalValue,
-                                            asOf,
-                                            scopedTenantId
-                                        )
-                                    );
-                            }
-                        }
-                    }
-
-                    preparedRows[r] = new TptPreparedRow(row.RecordKey, row.PkValues, perRowValues);
-                }
+                var preparedRows = PreparePerRowValues(
+                    entity.EntityType,
+                    tablePlans,
+                    totalPerRowSlots,
+                    classification.EligibleRows,
+                    originalValueSlots,
+                    originalSlotByFactorySlot,
+                    asOf,
+                    scopedTenantId
+                );
 
                 var confirmedRows = await PostgresBatchSweepEngine
                     .ExecuteMultiTableTptWithSavepointAsync(
                         unitOfWork,
                         tablePlans.Count,
                         preparedRows,
-                        static row => row.RecordKey,
+                        static row => row.Row.RecordKey,
                         (tableIndex, candidateRows, innerCt) =>
                             UpdateTptTableByPrimaryKeyValuesAsync(
                                 unitOfWork.Connection,
@@ -777,7 +375,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                                 candidateRows,
                                 resolvedStaticByTable[tableIndex],
                                 tablePlans[tableIndex].PerRowFactorySlots,
-                                timeZone,
+                                item.TimeZone,
                                 innerCt
                             ),
                         ct
@@ -796,135 +394,99 @@ internal sealed class PostgresAnonymiseBatchStore(
                         scopedTenantId,
                         asOf,
                         confirmedRows,
-                        static row => row.RecordKey,
+                        static row => row.Row.RecordKey,
                         loadedEntities,
                         ct,
                         recordRowKeys: item.RecordRowKeys
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedRows.Count, held);
+                return new BatchMutationResult(confirmedRows.Count, classification.HeldCount);
             },
             cancellationToken,
-            batchSizeOverride: effectiveBatchSize,
+            batchSizeOverride: batchSizeOverride,
             erasureFilter: item.ErasureFilter,
-            timeZone: timeZone
+            timeZone: item.TimeZone
         );
     }
 
-    private static async Task<string[]> ExecuteSingleTableStaticUpdateAsync(
+    private static async Task<string[]> ExecuteSingleTableUpdateAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         string qualifiedTable,
-        string qualifiedRunRowsTable,
-        Guid runId,
-        Guid entityId,
-        IReadOnlyList<SingleTableUnheldRow> unheldRows,
+        IReadOnlyList<PreparedAnonymiseRow> rows,
         IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> staticAssignments,
+        IReadOnlyList<ResolvedFactoryMember> perRowSlots,
         TimeZoneInfo timeZone,
-        bool recordRowKeys,
-        CancellationToken cancellationToken
-    )
-    {
-        var builtSet = ColumnAssignmentSql.BuildSetClause(staticAssignments, "ca", timeZone);
-        var unheldOids = new string[unheldRows.Count];
-        var unheldCtids = new string[unheldRows.Count];
-        var unheldKeys = new string[unheldRows.Count];
-        for (var i = 0; i < unheldRows.Count; i++)
-        {
-            unheldOids[i] = unheldRows[i].TableOid;
-            unheldCtids[i] = unheldRows[i].Ctid;
-            unheldKeys[i] = unheldRows[i].RecordKey;
-        }
-
-        var (loggedCteSql, loggedSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
-            qualifiedRunRowsTable,
-            "updated",
-            "u",
-            recordRowKeys
-        );
-
-        var sql = $"""
-            WITH rows_to_update AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@unheldTableOids, @unheldCtids, @unheldKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            updated AS (
-                UPDATE {qualifiedTable} t
-                SET {builtSet.SetSql}
-                FROM rows_to_update v
-                WHERE t.tableoid = v.row_tableoid
-                  AND t.ctid = v.row_ctid
-                RETURNING v.__cohort_record_key
-            ){loggedCteSql}
-            SELECT
-                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedSelectSql};
-            """;
-
-        await using var updateCmd = new NpgsqlCommand(sql, connection, transaction);
-        updateCmd.Parameters.Add(
-            new NpgsqlParameter("unheldTableOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-            {
-                Value = unheldOids,
-            }
-        );
-        updateCmd.Parameters.Add(
-            new NpgsqlParameter("unheldCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-            {
-                Value = unheldCtids,
-            }
-        );
-        updateCmd.Parameters.Add(
-            new NpgsqlParameter("unheldKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
-            {
-                Value = unheldKeys,
-            }
-        );
-        if (recordRowKeys)
-        {
-            updateCmd.Parameters.Add(
-                new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-            );
-            updateCmd.Parameters.Add(
-                new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entityId }
-            );
-        }
-
-        for (var i = 0; i < builtSet.Parameters.Count; i++)
-        {
-            updateCmd.Parameters.Add(builtSet.Parameters[i]);
-        }
-
-        await using var reader = await updateCmd
-            .ExecuteReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? reader.GetFieldValue<string[]>(0)
-            : [];
-    }
-
-    private static async Task<string[]> ExecuteSingleTableValuesUpdateAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        string qualifiedTable,
-        string qualifiedRunRowsTable,
-        Guid runId,
-        RetainedEntityMetadata entity,
-        Guid? scopedTenantId,
-        DateTimeOffset asOf,
-        TimeZoneInfo timeZone,
-        IReadOnlyList<SingleTableUnheldRow> unheldRows,
-        IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> staticAssignments,
-        IReadOnlyList<ColumnUpdateSlot.PerRowFactorySlot> perRowSlots,
-        Dictionary<int, int> originalSlotByFactorySlot,
-        bool recordRowKeys,
         CancellationToken cancellationToken
     )
     {
         var perRowCount = perRowSlots.Count;
+        var builtStaticSet =
+            staticAssignments.Count > 0
+                ? ColumnAssignmentSql.BuildSetClause(staticAssignments, "ca", timeZone)
+                : null;
+
+        if (perRowCount == 0)
+        {
+            var unheldOids = new string[rows.Count];
+            var unheldCtids = new string[rows.Count];
+            var unheldKeys = new string[rows.Count];
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i].Row;
+                unheldOids[i] = row.TableOid;
+                unheldCtids[i] = row.Ctid;
+                unheldKeys[i] = row.RecordKey;
+            }
+
+            var sql = $"""
+                WITH rows_to_update AS (
+                    SELECT u.row_tableoid::oid AS row_tableoid,
+                           u.row_ctid::tid AS row_ctid,
+                           u.__cohort_record_key
+                    FROM unnest(@unheldTableOids, @unheldCtids, @unheldKeys)
+                        AS u(row_tableoid, row_ctid, __cohort_record_key)
+                ),
+                updated AS (
+                    UPDATE {qualifiedTable} t
+                    SET {builtStaticSet!.SetSql}
+                    FROM rows_to_update v
+                    WHERE t.tableoid = v.row_tableoid
+                      AND t.ctid = v.row_ctid
+                    RETURNING v.__cohort_record_key
+                )
+                SELECT COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]);
+                """;
+
+            await using var cmd = new NpgsqlCommand(sql, connection, transaction);
+            cmd.Parameters.Add(
+                new NpgsqlParameter("unheldTableOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                {
+                    Value = unheldOids,
+                }
+            );
+            cmd.Parameters.Add(
+                new NpgsqlParameter("unheldCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                {
+                    Value = unheldCtids,
+                }
+            );
+            cmd.Parameters.Add(
+                new NpgsqlParameter("unheldKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+                {
+                    Value = unheldKeys,
+                }
+            );
+            PostgresBatchSweepEngine.AddClonedParameters(cmd, builtStaticSet.Parameters);
+
+            await using var staticReader = await cmd.ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return await staticReader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                ? staticReader.GetFieldValue<string[]>(0)
+                : [];
+        }
+
         var valueAliases = new List<string>(3 + perRowCount)
         {
             "row_tableoid",
@@ -932,10 +494,6 @@ internal sealed class PostgresAnonymiseBatchStore(
             "__cohort_record_key",
         };
         var setClauses = new List<string>(staticAssignments.Count + perRowCount);
-        var builtStaticSet =
-            staticAssignments.Count > 0
-                ? ColumnAssignmentSql.BuildSetClause(staticAssignments, "ca", timeZone)
-                : null;
         if (builtStaticSet is not null)
         {
             setClauses.Add(builtStaticSet.SetSql);
@@ -949,16 +507,17 @@ internal sealed class PostgresAnonymiseBatchStore(
             setClauses.Add($"{quotedCol} = v.{alias}");
         }
 
-        var rowTuples = new string[unheldRows.Count];
+        var rowTuples = new string[rows.Count];
         await using var updateCmd = new NpgsqlCommand
         {
             Connection = connection,
             Transaction = transaction,
         };
 
-        for (var r = 0; r < unheldRows.Count; r++)
+        for (var r = 0; r < rows.Count; r++)
         {
-            var row = unheldRows[r];
+            var prepared = rows[r];
+            var row = prepared.Row;
             var rStr = r.ToString(CultureInfo.InvariantCulture);
             var oidParam = $"r{rStr}_oid";
             var ctidParam = $"r{rStr}_ctid";
@@ -982,23 +541,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             for (var p = 0; p < perRowCount; p++)
             {
                 var slot = perRowSlots[p];
-                var factoryMember = slot.FactoryMember;
-                var originalValue =
-                    factoryMember.ExecutionMode
-                    == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue
-                        ? row.OriginalValues[originalSlotByFactorySlot[factoryMember.PerRowSlot]]
-                        : null;
-
-                var generatedValue = factoryMember.Factory.Create(
-                    new AnonymiseValueContext(
-                        entity.EntityType,
-                        factoryMember.Member.PropertyName,
-                        originalValue,
-                        asOf,
-                        scopedTenantId
-                    )
-                );
-
+                var generatedValue = prepared.PerRowValues[slot.PerRowSlot];
                 var valParam = $"r{rStr}_f{p.ToString(CultureInfo.InvariantCulture)}";
                 updateCmd.Parameters.Add(
                     ColumnAssignmentSql.CreateNullableTypedParameter(
@@ -1018,30 +561,10 @@ internal sealed class PostgresAnonymiseBatchStore(
             rowTuples[r] = $"({string.Join(", ", tupleParts)})";
         }
 
-        if (recordRowKeys)
-        {
-            updateCmd.Parameters.Add(
-                new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-            );
-            updateCmd.Parameters.Add(
-                new NpgsqlParameter("entityId", NpgsqlDbType.Uuid) { Value = entity.EntityId }
-            );
-        }
-
         if (builtStaticSet is not null)
         {
-            for (var i = 0; i < builtStaticSet.Parameters.Count; i++)
-            {
-                updateCmd.Parameters.Add(builtStaticSet.Parameters[i]);
-            }
+            PostgresBatchSweepEngine.AddClonedParameters(updateCmd, builtStaticSet.Parameters);
         }
-
-        var (loggedCteSql, loggedSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
-            qualifiedRunRowsTable,
-            "updated",
-            "u",
-            recordRowKeys
-        );
 
         updateCmd.CommandText = $"""
             WITH rows_to_update({string.Join(", ", valueAliases)}) AS (
@@ -1055,9 +578,8 @@ internal sealed class PostgresAnonymiseBatchStore(
                 WHERE t.tableoid = v.row_tableoid
                   AND t.ctid = v.row_ctid
                 RETURNING v.__cohort_record_key
-            ){loggedCteSql}
-            SELECT
-                COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedSelectSql};
+            )
+            SELECT COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]);
             """;
 
         await using var reader = await updateCmd
@@ -1072,9 +594,9 @@ internal sealed class PostgresAnonymiseBatchStore(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         PhysicalTableTarget target,
-        IReadOnlyList<TptPreparedRow> rows,
+        IReadOnlyList<PreparedAnonymiseRow> rows,
         IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> staticAssignments,
-        IReadOnlyList<ColumnUpdateSlot.PerRowFactorySlot> perRowSlots,
+        IReadOnlyList<ResolvedFactoryMember> perRowSlots,
         TimeZoneInfo timeZone,
         CancellationToken cancellationToken
     )
@@ -1115,89 +637,201 @@ internal sealed class PostgresAnonymiseBatchStore(
             );
         }
 
-        await using var cmd = new NpgsqlCommand
-        {
-            Connection = connection,
-            Transaction = transaction,
-        };
+        var staticParamCount = builtStaticSet?.Parameters.Count ?? 0;
+        var paramsPerRow = pkCount + 1 + perRowCount;
+        var maxRowsPerChunk = Math.Max(
+            1,
+            (PostgresBatchSweepEngine.MaxParametersPerValuesMutationStatement - staticParamCount)
+                / paramsPerRow
+        );
 
-        var rowTuples = new string[rows.Count];
-        for (var r = 0; r < rows.Count; r++)
-        {
-            var row = rows[r];
-            var rStr = r.ToString(CultureInfo.InvariantCulture);
-            var tupleParts = new string[pkCount + 1 + perRowCount];
+        var setSql = string.Join(", ", setClauses);
+        var valueColAliasesSql = string.Join(", ", valueColAliases);
+        var whereSql = string.Join(" AND ", joinParts);
+        var confirmedKeys = new HashSet<string>(rows.Count, StringComparer.Ordinal);
 
-            for (var c = 0; c < pkCount; c++)
+        for (var offset = 0; offset < rows.Count; offset += maxRowsPerChunk)
+        {
+            var chunkSize = Math.Min(maxRowsPerChunk, rows.Count - offset);
+            await using var cmd = new NpgsqlCommand
             {
-                var paramName = $"p{rStr}_{c.ToString(CultureInfo.InvariantCulture)}";
-                tupleParts[c] = $"@{paramName}";
+                Connection = connection,
+                Transaction = transaction,
+            };
+
+            var rowTuples = new string[chunkSize];
+            for (var r = 0; r < chunkSize; r++)
+            {
+                var prepared = rows[offset + r];
+                var row = prepared.Row;
+                var rStr = r.ToString(CultureInfo.InvariantCulture);
+                var tupleParts = new string[paramsPerRow];
+
+                for (var c = 0; c < pkCount; c++)
+                {
+                    var paramName = $"p{rStr}_{c.ToString(CultureInfo.InvariantCulture)}";
+                    tupleParts[c] = $"@{paramName}";
+                    cmd.Parameters.Add(
+                        PostgresParameterBinder.CreateProviderParameter(
+                            pkColumns[c],
+                            paramName,
+                            row.PkValues[c]
+                        )
+                    );
+                }
+
+                var keyParam = $"k{rStr}_key";
+                tupleParts[pkCount] = $"@{keyParam}";
                 cmd.Parameters.Add(
-                    PostgresParameterBinder.CreateProviderParameter(
-                        pkColumns[c],
-                        paramName,
-                        row.PkValues[c]
-                    )
+                    new NpgsqlParameter(keyParam, NpgsqlDbType.Text) { Value = row.RecordKey }
                 );
-            }
 
-            var keyParam = $"k{rStr}_key";
-            tupleParts[pkCount] = $"@{keyParam}";
-            cmd.Parameters.Add(
-                new NpgsqlParameter(keyParam, NpgsqlDbType.Text) { Value = row.RecordKey }
-            );
-
-            for (var p = 0; p < perRowCount; p++)
-            {
-                var slot = perRowSlots[p];
-                var generatedValue = row.PerRowValues[slot.FactoryMember.PerRowSlot];
-                var valParam = $"f{rStr}_{p.ToString(CultureInfo.InvariantCulture)}";
-                cmd.Parameters.Add(
-                    ColumnAssignmentSql.CreateNullableTypedParameter(
-                        slot.Column,
+                for (var p = 0; p < perRowCount; p++)
+                {
+                    var slot = perRowSlots[p];
+                    var generatedValue = prepared.PerRowValues[slot.PerRowSlot];
+                    var valParam = $"f{rStr}_{p.ToString(CultureInfo.InvariantCulture)}";
+                    cmd.Parameters.Add(
+                        ColumnAssignmentSql.CreateNullableTypedParameter(
+                            slot.Column,
+                            valParam,
+                            generatedValue,
+                            timeZone
+                        )
+                    );
+                    tupleParts[pkCount + 1 + p] = FormatValuesParameterExpression(
                         valParam,
-                        generatedValue,
-                        timeZone
-                    )
-                );
-                tupleParts[pkCount + 1 + p] = FormatValuesParameterExpression(
-                    valParam,
-                    slot.Column,
-                    generatedValue
-                );
+                        slot.Column,
+                        generatedValue
+                    );
+                }
+
+                rowTuples[r] = $"({string.Join(", ", tupleParts)})";
             }
 
-            rowTuples[r] = $"({string.Join(", ", tupleParts)})";
-        }
-
-        if (builtStaticSet is not null)
-        {
-            for (var i = 0; i < builtStaticSet.Parameters.Count; i++)
+            if (builtStaticSet is not null)
             {
-                cmd.Parameters.Add(builtStaticSet.Parameters[i]);
+                PostgresBatchSweepEngine.AddClonedParameters(cmd, builtStaticSet.Parameters);
             }
-        }
 
-        cmd.CommandText = $"""
-            UPDATE {qualifiedTable} t
-            SET {string.Join(", ", setClauses)}
-            FROM (VALUES {string.Join(", ", rowTuples)}) AS v({string.Join(", ", valueColAliases)})
-            WHERE {string.Join(" AND ", joinParts)}
-            RETURNING v.__cohort_record_key;
-            """;
+            cmd.CommandText = $"""
+                UPDATE {qualifiedTable} t
+                SET {setSql}
+                FROM (VALUES {string.Join(", ", rowTuples)}) AS v({valueColAliasesSql})
+                WHERE {whereSql}
+                RETURNING v.__cohort_record_key;
+                """;
 
-        var confirmedKeys = new HashSet<string>(StringComparer.Ordinal);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            confirmedKeys.Add(reader.GetString(0));
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                confirmedKeys.Add(reader.GetString(0));
+            }
         }
 
         return confirmedKeys;
     }
 
-    private TableUpdatePlan BuildSingleTableUpdatePlan(
+    private static (
+        List<OriginalValueSelection> Slots,
+        Dictionary<int, int> SlotByFactorySlot,
+        IReadOnlyList<string>? SelectExpressions
+    ) CollectOriginalValueSelections(IReadOnlyList<TableUpdatePlan> tablePlans)
+    {
+        var originalValueSlots = new List<OriginalValueSelection>();
+        for (var t = 0; t < tablePlans.Count; t++)
+        {
+            var tp = tablePlans[t];
+            for (var s = 0; s < tp.PerRowFactorySlots.Count; s++)
+            {
+                var slot = tp.PerRowFactorySlots[s];
+                if (slot.ExecutionMode == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue)
+                {
+                    originalValueSlots.Add(
+                        new OriginalValueSelection(
+                            slot.Column,
+                            $"{tp.TableAlias}.{CohortHoldGuardSql.QuoteIdentifier(slot.Column.ColumnName)}",
+                            slot.PerRowSlot
+                        )
+                    );
+                }
+            }
+        }
+
+        var originalSlotByFactorySlot = new Dictionary<int, int>(originalValueSlots.Count);
+        string[]? selectExpressions =
+            originalValueSlots.Count > 0 ? new string[originalValueSlots.Count] : null;
+        for (var i = 0; i < originalValueSlots.Count; i++)
+        {
+            originalSlotByFactorySlot[originalValueSlots[i].PerRowSlot] = i;
+            selectExpressions![i] = originalValueSlots[i].SelectExpr;
+        }
+
+        return (originalValueSlots, originalSlotByFactorySlot, selectExpressions);
+    }
+
+    private static PreparedAnonymiseRow[] PreparePerRowValues(
+        Type entityType,
+        IReadOnlyList<TableUpdatePlan> tablePlans,
+        int totalPerRowSlots,
+        IReadOnlyList<ClassifiedLockedRow> eligibleRows,
+        IReadOnlyList<OriginalValueSelection> originalValueSlots,
+        Dictionary<int, int> originalSlotByFactorySlot,
+        DateTimeOffset asOf,
+        Guid? scopedTenantId
+    )
+    {
+        var preparedRows = new PreparedAnonymiseRow[eligibleRows.Count];
+        for (var r = 0; r < eligibleRows.Count; r++)
+        {
+            var row = eligibleRows[r];
+            var perRowValues =
+                totalPerRowSlots > 0 ? new object?[totalPerRowSlots] : Array.Empty<object?>();
+            if (totalPerRowSlots > 0)
+            {
+                for (var t = 0; t < tablePlans.Count; t++)
+                {
+                    var perRowSlots = tablePlans[t].PerRowFactorySlots;
+                    for (var s = 0; s < perRowSlots.Count; s++)
+                    {
+                        var slot = perRowSlots[s];
+                        object? originalValue = null;
+                        if (
+                            slot.ExecutionMode
+                            == AnonymiseFactoryExecutionMode.PerRowWithOriginalValue
+                        )
+                        {
+                            var origIndex = originalSlotByFactorySlot[slot.PerRowSlot];
+                            var rawOriginal = row.ExtraValues[origIndex];
+                            originalValue = rawOriginal is null
+                                ? null
+                                : ConvertOriginalValueFromProvider(
+                                    originalValueSlots[origIndex].Column,
+                                    rawOriginal
+                                );
+                        }
+
+                        perRowValues[slot.PerRowSlot] = slot.Factory.Create(
+                            new AnonymiseValueContext(
+                                entityType,
+                                slot.Member.PropertyName,
+                                originalValue,
+                                asOf,
+                                scopedTenantId
+                            )
+                        );
+                    }
+                }
+            }
+
+            preparedRows[r] = new PreparedAnonymiseRow(row, perRowValues);
+        }
+
+        return preparedRows;
+    }
+
+    private static TableUpdatePlan BuildSingleTableUpdatePlan(
         AnonymiseEntityWorkItem item,
         PhysicalTableTarget target,
         DateTimeOffset asOf
@@ -1217,7 +851,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         return plans[0];
     }
 
-    private List<TableUpdatePlan> BuildTptUpdatePlans(
+    private static List<TableUpdatePlan> BuildTptUpdatePlans(
         RetainedEntityMetadata entity,
         TptHierarchyMetadata hierarchy,
         AnonymiseEntityWorkItem item,
@@ -1276,7 +910,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         );
     }
 
-    private List<TableUpdatePlan> BuildDeduplicatedTablePlans(
+    private static List<TableUpdatePlan> BuildDeduplicatedTablePlans(
         RetainedEntityMetadata entity,
         AnonymiseEntityWorkItem item,
         DateTimeOffset asOf,
@@ -1364,9 +998,10 @@ internal sealed class PostgresAnonymiseBatchStore(
                 lastIndexByColumn[rawEntries[i].Column.ColumnName] = i;
             }
 
-            var staticSlots = new List<ColumnUpdateSlot.StaticAssignment>();
-            var staticFactorySlots = new List<ColumnUpdateSlot.StaticFactorySlot>();
-            var perRowFactorySlots = new List<ColumnUpdateSlot.PerRowFactorySlot>();
+            var staticAssignments =
+                new List<(ColumnMetadata Column, ColumnAssignment Assignment)>();
+            var staticFactorySlots = new List<ResolvedFactoryMember>();
+            var perRowFactorySlots = new List<ResolvedFactoryMember>();
 
             for (var i = 0; i < rawEntries.Count; i++)
             {
@@ -1378,9 +1013,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 var entry = rawEntries[i];
                 if (entry.Assignment is not null)
                 {
-                    staticSlots.Add(
-                        new ColumnUpdateSlot.StaticAssignment(entry.Column, entry.Assignment)
-                    );
+                    staticAssignments.Add((entry.Column, entry.Assignment));
                 }
                 else if (entry.FactoryMember is { } member)
                 {
@@ -1393,23 +1026,24 @@ internal sealed class PostgresAnonymiseBatchStore(
                     if (mode == AnonymiseFactoryExecutionMode.Static)
                     {
                         staticFactorySlots.Add(
-                            new ColumnUpdateSlot.StaticFactorySlot(
+                            new ResolvedFactoryMember(
                                 entry.Column,
-                                new ResolvedFactoryMember(member, factory, mode, PerRowSlot: -1)
+                                member,
+                                factory,
+                                mode,
+                                PerRowSlot: -1
                             )
                         );
                     }
                     else
                     {
                         perRowFactorySlots.Add(
-                            new ColumnUpdateSlot.PerRowFactorySlot(
+                            new ResolvedFactoryMember(
                                 entry.Column,
-                                new ResolvedFactoryMember(
-                                    member,
-                                    factory,
-                                    mode,
-                                    PerRowSlot: perRowSlotCounter++
-                                )
+                                member,
+                                factory,
+                                mode,
+                                PerRowSlot: perRowSlotCounter++
                             )
                         );
                     }
@@ -1417,7 +1051,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             }
 
             if (
-                staticSlots.Count == 0
+                staticAssignments.Count == 0
                 && staticFactorySlots.Count == 0
                 && perRowFactorySlots.Count == 0
             )
@@ -1430,7 +1064,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 new TableUpdatePlan(
                     bucket.Target,
                     bucket.Alias,
-                    staticSlots,
+                    staticAssignments,
                     staticFactorySlots,
                     perRowFactorySlots
                 )
@@ -1440,18 +1074,15 @@ internal sealed class PostgresAnonymiseBatchStore(
         return plans;
     }
 
-    private IAnonymiseValueFactory ResolveFactory(AnonymiseEntityWorkItem item, Type factoryType)
-    {
-        if (
-            item.ResolvedFactories is not null
-            && item.ResolvedFactories.TryGetValue(factoryType, out var preResolved)
-        )
-        {
-            return preResolved;
-        }
-
-        return factoryResolver.Resolve(factoryType);
-    }
+    private static IAnonymiseValueFactory ResolveFactory(
+        AnonymiseEntityWorkItem item,
+        Type factoryType
+    ) =>
+        item.ResolvedFactories.TryGetValue(factoryType, out var preResolved)
+            ? preResolved
+            : throw new InvalidOperationException(
+                $"Anonymise factory '{factoryType.FullName}' was not pre-resolved on the work item."
+            );
 
     private static IReadOnlyList<(
         ColumnMetadata Column,
@@ -1465,36 +1096,27 @@ internal sealed class PostgresAnonymiseBatchStore(
     {
         if (tablePlan.StaticFactorySlots.Count == 0)
         {
-            return tablePlan.StaticAssignmentPairs;
+            return tablePlan.StaticAssignments;
         }
 
         var result = new List<(ColumnMetadata Column, ColumnAssignment Assignment)>(
             tablePlan.StaticAssignments.Count + tablePlan.StaticFactorySlots.Count
         );
-        for (var i = 0; i < tablePlan.StaticAssignments.Count; i++)
-        {
-            var slot = tablePlan.StaticAssignments[i];
-            result.Add((slot.Column, slot.Assignment));
-        }
+        result.AddRange(tablePlan.StaticAssignments);
 
         for (var i = 0; i < tablePlan.StaticFactorySlots.Count; i++)
         {
             var slot = tablePlan.StaticFactorySlots[i];
-            var value = slot.FactoryMember.Factory.Create(
+            var value = slot.Factory.Create(
                 new AnonymiseValueContext(
                     entityType,
-                    slot.FactoryMember.Member.PropertyName,
+                    slot.Member.PropertyName,
                     OriginalValue: null,
                     asOf,
                     scopedTenantId
                 )
             );
-            result.Add(
-                (
-                    slot.Column,
-                    new ColumnAssignment.Set(slot.FactoryMember.Member.PropertyName, value)
-                )
-            );
+            result.Add((slot.Column, new ColumnAssignment.Set(slot.Member.PropertyName, value)));
         }
 
         return result;
@@ -1602,44 +1224,20 @@ internal sealed class PostgresAnonymiseBatchStore(
     );
 
     private sealed record ResolvedFactoryMember(
+        ColumnMetadata Column,
         AnonymiseMemberMetadata Member,
         IAnonymiseValueFactory Factory,
         AnonymiseFactoryExecutionMode ExecutionMode,
         int PerRowSlot
     );
 
-    private abstract record ColumnUpdateSlot(ColumnMetadata Column)
-    {
-        public sealed record StaticAssignment(ColumnMetadata Column, ColumnAssignment Assignment)
-            : ColumnUpdateSlot(Column);
-
-        public sealed record StaticFactorySlot(
-            ColumnMetadata Column,
-            ResolvedFactoryMember FactoryMember
-        ) : ColumnUpdateSlot(Column);
-
-        public sealed record PerRowFactorySlot(
-            ColumnMetadata Column,
-            ResolvedFactoryMember FactoryMember
-        ) : ColumnUpdateSlot(Column);
-    }
-
     private sealed record TableUpdatePlan(
         PhysicalTableTarget Target,
         string TableAlias,
-        IReadOnlyList<ColumnUpdateSlot.StaticAssignment> StaticAssignments,
-        IReadOnlyList<ColumnUpdateSlot.StaticFactorySlot> StaticFactorySlots,
-        IReadOnlyList<ColumnUpdateSlot.PerRowFactorySlot> PerRowFactorySlots
-    )
-    {
-        public bool HasAnyFactories => StaticFactorySlots.Count > 0 || PerRowFactorySlots.Count > 0;
-
-        public IReadOnlyList<(
-            ColumnMetadata Column,
-            ColumnAssignment Assignment
-        )> StaticAssignmentPairs { get; } =
-            StaticAssignments.Select(static s => (s.Column, s.Assignment)).ToArray();
-    }
+        IReadOnlyList<(ColumnMetadata Column, ColumnAssignment Assignment)> StaticAssignments,
+        IReadOnlyList<ResolvedFactoryMember> StaticFactorySlots,
+        IReadOnlyList<ResolvedFactoryMember> PerRowFactorySlots
+    );
 
     private readonly record struct OriginalValueSelection(
         ColumnMetadata Column,
@@ -1647,23 +1245,5 @@ internal sealed class PostgresAnonymiseBatchStore(
         int PerRowSlot
     );
 
-    private sealed record SingleTableUnheldRow(
-        string TableOid,
-        string Ctid,
-        string RecordKey,
-        object[] PkValues,
-        object?[] OriginalValues
-    );
-
-    private sealed record TptClassifiedRow(
-        string RecordKey,
-        object[] PkValues,
-        object?[] OriginalValues
-    );
-
-    private sealed record TptPreparedRow(
-        string RecordKey,
-        object[] PkValues,
-        object?[] PerRowValues
-    );
+    private sealed record PreparedAnonymiseRow(ClassifiedLockedRow Row, object?[] PerRowValues);
 }

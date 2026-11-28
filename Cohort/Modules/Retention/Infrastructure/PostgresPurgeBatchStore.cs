@@ -81,24 +81,6 @@ internal sealed class PostgresPurgeBatchStore(
         var entity = item.Entity;
         var asOfUtc = asOf.ToUniversalTime();
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
-        var qualifiedRunRowsTable = PostgresBatchSweepEngine.QualifyTable(
-            cohortSchema,
-            CohortTableSchema.RetentionRunRowsTable
-        );
-        var pkColumns = target.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
-        var pkColsOnP = new string[pkCount];
-        for (var i = 0; i < pkCount; i++)
-        {
-            pkColsOnP[i] = $"p.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[i].ColumnName)}";
-        }
-
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
 
         var targetBlockingPaths = FilterBlockingPathsForTarget(item.BlockingPaths, target);
         var blockingClause = ForeignKeyBlockingSql.BuildPredicate(
@@ -106,7 +88,7 @@ internal sealed class PostgresPurgeBatchStore(
             (schema, table) =>
                 string.Equals(schema, target.Schema, StringComparison.Ordinal)
                 && string.Equals(table, target.TableName, StringComparison.Ordinal)
-                    ? "p"
+                    ? "t"
                     : null
         );
         var hasBlockingCheck = !string.Equals(
@@ -125,130 +107,23 @@ internal sealed class PostgresPurgeBatchStore(
 
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
 
-        var (loggedCteSql, loggedCountSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
-            qualifiedRunRowsTable,
-            "deleted",
-            "d",
-            item.RecordRowKeys
-        );
-
-        var statement2Sql = hasBlockingCheck
-            ? $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held,
-                           ({blockingClause.PredicateSql}) AS __cohort_is_blocked
-                    FROM locked
-                    JOIN {qualifiedTable} p
-                      ON p.tableoid = locked.row_tableoid
-                     AND p.ctid = locked.row_ctid
-                ),
-                deleted AS (
-                    DELETE FROM {qualifiedTable} t
-                    USING classified c
-                    WHERE t.tableoid = c.row_tableoid
-                      AND t.ctid = c.row_ctid
-                      AND NOT c.__cohort_is_held
-                      AND NOT c.__cohort_is_blocked
-                    RETURNING c.__cohort_record_key
-                ){loggedCteSql}
-                SELECT
-                    (SELECT COUNT(*) FROM deleted)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE NOT __cohort_is_held AND __cohort_is_blocked)::bigint{loggedCountSelectSql};
-                """
-            : $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held
-                    FROM locked
-                ),
-                deleted AS (
-                    DELETE FROM {qualifiedTable} t
-                    USING classified c
-                    WHERE t.tableoid = c.row_tableoid
-                      AND t.ctid = c.row_ctid
-                      AND NOT c.__cohort_is_held
-                    RETURNING c.__cohort_record_key
-                ){loggedCteSql}
-                SELECT
-                    (SELECT COUNT(*) FROM deleted)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint,
-                    0::bigint{loggedCountSelectSql};
-                """;
-
-        var blockedExpr = hasBlockingCheck
-            ? $"CASE WHEN c.__cohort_is_held THEN FALSE ELSE ({blockingClause.PredicateSql}) END"
-            : "FALSE";
-
-        var classifySql = hasSteps
-            ? $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held
-                    FROM locked
-                )
-                SELECT
-                    c.__cohort_is_held,
-                    {blockedExpr} AS __cohort_is_blocked,
-                    c.row_tableoid::text,
-                    c.row_ctid::text,
-                    c.__cohort_record_key,
-                    {string.Join(", ", pkColsOnP)}
-                FROM classified c
-                JOIN {qualifiedTable} p
-                  ON p.tableoid = c.row_tableoid
-                 AND p.ctid = c.row_ctid;
-                """
-            : string.Empty;
-
-        var stepDeleteSql = hasSteps
-            ? $"""
-                WITH targets AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                deleted AS (
-                    DELETE FROM {qualifiedTable} t
-                    USING targets tg
-                    WHERE t.tableoid = tg.row_tableoid
-                      AND t.ctid = tg.row_ctid
-                    RETURNING tg.__cohort_record_key
-                ){loggedCteSql}
-                SELECT
-                    COALESCE((SELECT array_agg(d.__cohort_record_key) FROM deleted d), ARRAY[]::text[]){loggedCountSelectSql};
-                """
-            : string.Empty;
+        var deleteSql = $"""
+            WITH targets AS (
+                SELECT u.row_tableoid::oid AS row_tableoid,
+                       u.row_ctid::tid AS row_ctid,
+                       u.__cohort_record_key
+                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
+                    AS u(row_tableoid, row_ctid, __cohort_record_key)
+            ),
+            deleted AS (
+                DELETE FROM {qualifiedTable} t
+                USING targets tg
+                WHERE t.tableoid = tg.row_tableoid
+                  AND t.ctid = tg.row_ctid
+                RETURNING tg.__cohort_record_key
+            )
+            SELECT COALESCE((SELECT array_agg(d.__cohort_record_key) FROM deleted d), ARRAY[]::text[]);
+            """;
 
         return PostgresBatchSweepEngine.ExecuteSingleTableAsync(
             dbContext,
@@ -280,126 +155,29 @@ internal sealed class PostgresPurgeBatchStore(
                 // Statement 2 runs in its own statement after Statement 1's FOR UPDATE locks (and
                 // any multi-hop intermediate locks) are held so READ COMMITTED takes a fresh
                 // snapshot and sees any PlaceHold or child write committed before locking.
-                if (!hasSteps)
-                {
-                    await using var deleteCmd = new NpgsqlCommand(
-                        statement2Sql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
-                    );
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        deleteCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-                    if (item.RecordRowKeys)
-                    {
-                        deleteCmd.Parameters.Add(
-                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                        );
-                    }
-
-                    PostgresBatchSweepEngine.AddClonedParameters(
-                        deleteCmd,
-                        blockingClause.Parameters
-                    );
-
-                    await using var reader = await deleteCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    if (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        return new BatchMutationResult(
-                            Affected: reader.GetInt64(0),
-                            Held: reader.GetInt64(1),
-                            Blocked: reader.GetInt64(2)
-                        );
-                    }
-
-                    return new BatchMutationResult(0, 0, 0);
-                }
-
-                long held = 0;
-                long blocked = 0;
-                var retiringTableOids = new List<string>(s1.LockedCtids.Length);
-                var retiringCtids = new List<string>(s1.LockedCtids.Length);
-                var retiringKeys = new List<string>(s1.LockedCtids.Length);
-                var retiringKeyedPkRows = new List<(string RecordKey, object[] PkValues)>(
-                    s1.LockedCtids.Length
-                );
-
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        qualifiedTable,
+                        pkColumns: hasSteps ? target.PrimaryKeyColumns : null,
+                        blockingPredicateSql: hasBlockingCheck ? blockingClause.PredicateSql : null,
+                        blockingParameters: hasBlockingCheck ? blockingClause.Parameters : null,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
+                    return new BatchMutationResult(
+                        0,
+                        classification.HeldCount,
+                        classification.BlockedCount
                     );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-                    PostgresBatchSweepEngine.AddClonedParameters(
-                        classifyCmd,
-                        blockingClause.Parameters
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        if (reader.GetBoolean(1))
-                        {
-                            blocked++;
-                            continue;
-                        }
-
-                        var recordKey = reader.GetString(4);
-                        retiringTableOids.Add(reader.GetString(2));
-                        retiringCtids.Add(reader.GetString(3));
-                        retiringKeys.Add(recordKey);
-                        var rowPkValues = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            rowPkValues[i] = reader.GetValue(5 + i);
-                        }
-
-                        retiringKeyedPkRows.Add((recordKey, rowPkValues));
-                    }
-                }
-
-                if (retiringTableOids.Count == 0)
-                {
-                    return new BatchMutationResult(0, held, blocked);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -408,16 +186,29 @@ internal sealed class PostgresPurgeBatchStore(
                         dbContext,
                         unitOfWork,
                         target.ConcreteClrType ?? entity.EntityType,
-                        hasSteps: true,
-                        retiringKeyedPkRows,
+                        hasSteps,
+                        classification.EligibleRows,
+                        static row => (row.RecordKey, row.PkValues),
                         ct
                     )
                     .ConfigureAwait(false);
 
+                var count = classification.EligibleRows.Count;
+                var retiringTableOids = new string[count];
+                var retiringCtids = new string[count];
+                var retiringKeys = new string[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var row = classification.EligibleRows[i];
+                    retiringTableOids[i] = row.TableOid;
+                    retiringCtids[i] = row.Ctid;
+                    retiringKeys[i] = row.RecordKey;
+                }
+
                 string[] confirmedKeys = [];
                 await using (
                     var deleteCmd = new NpgsqlCommand(
-                        stepDeleteSql,
+                        deleteSql,
                         unitOfWork.Connection,
                         unitOfWork.Transaction
                     )
@@ -429,33 +220,21 @@ internal sealed class PostgresPurgeBatchStore(
                             NpgsqlDbType.Array | NpgsqlDbType.Text
                         )
                         {
-                            Value = retiringTableOids.ToArray(),
+                            Value = retiringTableOids,
                         }
                     );
                     deleteCmd.Parameters.Add(
                         new NpgsqlParameter("retiringCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
                         {
-                            Value = retiringCtids.ToArray(),
+                            Value = retiringCtids,
                         }
                     );
                     deleteCmd.Parameters.Add(
                         new NpgsqlParameter("retiringKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
                         {
-                            Value = retiringKeys.ToArray(),
+                            Value = retiringKeys,
                         }
                     );
-                    if (item.RecordRowKeys)
-                    {
-                        deleteCmd.Parameters.Add(
-                            new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                        );
-                        deleteCmd.Parameters.Add(
-                            new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                            {
-                                Value = entity.EntityId,
-                            }
-                        );
-                    }
 
                     await using var reader = await deleteCmd
                         .ExecuteReaderAsync(ct)
@@ -467,22 +246,29 @@ internal sealed class PostgresPurgeBatchStore(
                 }
 
                 await PostgresBatchSweepEngine
-                    .ExecuteConfirmedStepsAsync(
+                    .LogConfirmedRowsAndExecuteStepsAsync(
                         stepExecutor,
                         dbContext,
                         unitOfWork,
+                        cohortSchema,
                         entity,
                         RetentionStrategy.Purge,
                         runId,
                         scopedTenantId,
                         asOf,
-                        loadedEntities,
                         confirmedKeys,
-                        ct
+                        static key => key,
+                        loadedEntities,
+                        ct,
+                        recordRowKeys: item.RecordRowKeys
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedKeys.Length, held, blocked);
+                return new BatchMutationResult(
+                    confirmedKeys.Length,
+                    classification.HeldCount,
+                    classification.BlockedCount
+                );
             },
             cancellationToken,
             erasureFilter: item.ErasureFilter,
@@ -502,28 +288,19 @@ internal sealed class PostgresPurgeBatchStore(
     )
     {
         var entity = item.Entity;
-        if (
-            entity.TptHierarchy is not { } hierarchy
-            || entity.Schema is null
-            || entity.TableName is null
-        )
+        var hierarchy = entity.TptHierarchy
+            ?? throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
+            );
+        if (entity.Schema is null || entity.TableName is null)
         {
-            return Task.FromResult(
-                PostgresBatchSweepEngine.ZeroCount(entity, RetentionStrategy.Purge, scopedTenantId)
+            throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing schema or table metadata."
             );
         }
 
         var asOfUtc = asOf.ToUniversalTime();
         var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, scopedTenantId is not null);
-        var pkColumns = entity.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
-
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
 
         var referencedAncestors = new SortedSet<int>();
         var referencedDescendants = new SortedSet<int>();
@@ -532,59 +309,53 @@ internal sealed class PostgresPurgeBatchStore(
             (schema, table) =>
             {
                 if (
-                    string.Equals(schema, entity.Schema, StringComparison.Ordinal)
-                    && string.Equals(table, entity.TableName, StringComparison.Ordinal)
+                    !TptSqlPlanBuilder.TryResolveTptTable(
+                        entity,
+                        hierarchy,
+                        schema,
+                        table,
+                        out var role,
+                        out var index,
+                        out var alias
+                    )
                 )
                 {
-                    return "t";
+                    return null;
                 }
 
-                for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
+                if (role == TptTableRole.Ancestor)
                 {
-                    var anc = hierarchy.AncestorTables[i];
-                    if (
-                        string.Equals(schema, anc.Schema, StringComparison.Ordinal)
-                        && string.Equals(table, anc.TableName, StringComparison.Ordinal)
-                    )
-                    {
-                        referencedAncestors.Add(i);
-                        return $"a{i.ToString(CultureInfo.InvariantCulture)}";
-                    }
+                    referencedAncestors.Add(index);
                 }
-
-                for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
+                else if (role == TptTableRole.OwnedDescendant)
                 {
-                    var desc = hierarchy.OwnedDescendantTables[j];
-                    if (
-                        string.Equals(schema, desc.Schema, StringComparison.Ordinal)
-                        && string.Equals(table, desc.TableName, StringComparison.Ordinal)
-                    )
-                    {
-                        referencedDescendants.Add(j);
-                        return $"d{j.ToString(CultureInfo.InvariantCulture)}";
-                    }
+                    referencedDescendants.Add(index);
                 }
 
-                return null;
+                return alias;
             },
             (schema, table) =>
             {
-                for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
-                {
-                    var desc = hierarchy.OwnedDescendantTables[j];
-                    if (
-                        string.Equals(schema, desc.Schema, StringComparison.Ordinal)
-                        && string.Equals(table, desc.TableName, StringComparison.Ordinal)
+                if (
+                    !TptSqlPlanBuilder.TryResolveTptTable(
+                        entity,
+                        hierarchy,
+                        schema,
+                        table,
+                        out var role,
+                        out var index,
+                        out var alias
                     )
-                    {
-                        var firstPk = CohortHoldGuardSql.QuoteIdentifier(
-                            desc.PrimaryKeyColumns[0].ColumnName
-                        );
-                        return $"d{j.ToString(CultureInfo.InvariantCulture)}.{firstPk}";
-                    }
+                    || role != TptTableRole.OwnedDescendant
+                )
+                {
+                    return null;
                 }
 
-                return null;
+                var firstPk = CohortHoldGuardSql.QuoteIdentifier(
+                    hierarchy.OwnedDescendantTables[index].PrimaryKeyColumns[0].ColumnName
+                );
+                return $"{alias}.{firstPk}";
             }
         );
 
@@ -679,38 +450,7 @@ internal sealed class PostgresPurgeBatchStore(
         }
 
         var extraLeftJoinsClause =
-            extraLeftJoins.Count > 0 ? string.Join("\n", extraLeftJoins) : string.Empty;
-        var blockedExpr = hasBlockingCheck
-            ? $"CASE WHEN c.__cohort_is_held THEN FALSE ELSE ({blockingClause.PredicateSql}) END"
-            : "FALSE";
-
-        var classifySql = $"""
-            WITH locked AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            classified AS (
-                SELECT locked.row_tableoid,
-                       locked.row_ctid,
-                       locked.__cohort_record_key,
-                       {activeHoldExists} AS __cohort_is_held
-                FROM locked
-            )
-            SELECT
-                c.__cohort_is_held,
-                {blockedExpr} AS __cohort_is_blocked,
-                c.__cohort_record_key,
-                {plan.OwningPkOnTList}
-            FROM classified c
-            LEFT JOIN {plan.QualifiedOwningTable} t
-              ON NOT c.__cohort_is_held
-             AND t.tableoid = c.row_tableoid
-             AND t.ctid = c.row_ctid
-            {extraLeftJoinsClause};
-            """;
+            extraLeftJoins.Count > 0 ? string.Join("\n", extraLeftJoins) : null;
 
         var owningTarget = new PhysicalTableTarget(
             entity.Schema,
@@ -729,6 +469,7 @@ internal sealed class PostgresPurgeBatchStore(
             options,
             cohortSchema,
             entity,
+            hierarchy,
             RetentionStrategy.Purge,
             plan,
             scopedTenantId,
@@ -750,77 +491,33 @@ internal sealed class PostgresPurgeBatchStore(
                         .ConfigureAwait(false);
                 }
 
-                long held = 0;
-                long blocked = 0;
-                var unheldRows = new List<TptUnheldRow>(s1.LockedCtids.Length);
-
                 // Statement 2a runs in its own statement after Statement 1's FOR UPDATE locks (and
                 // any owned-descendant / intermediate locks) are held so READ COMMITTED takes a
                 // fresh snapshot and sees any PlaceHold or child write committed before locking.
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        plan.QualifiedOwningTable,
+                        pkColumns: entity.PrimaryKeyColumns,
+                        blockingPredicateSql: hasBlockingCheck ? blockingClause.PredicateSql : null,
+                        blockingParameters: hasBlockingCheck ? blockingClause.Parameters : null,
+                        extraLeftJoinsClause: extraLeftJoinsClause,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
+                    return new BatchMutationResult(
+                        0,
+                        classification.HeldCount,
+                        classification.BlockedCount
                     );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-                    PostgresBatchSweepEngine.AddClonedParameters(
-                        classifyCmd,
-                        blockingClause.Parameters
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        if (reader.GetBoolean(1))
-                        {
-                            blocked++;
-                            continue;
-                        }
-
-                        if (reader.IsDBNull(3))
-                        {
-                            continue;
-                        }
-
-                        var recordKey = reader.GetString(2);
-                        var rowPkValues = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            rowPkValues[i] = reader.GetValue(3 + i);
-                        }
-
-                        unheldRows.Add(new TptUnheldRow(recordKey, rowPkValues));
-                    }
-                }
-
-                if (unheldRows.Count == 0)
-                {
-                    return new BatchMutationResult(0, held, blocked);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -830,7 +527,7 @@ internal sealed class PostgresPurgeBatchStore(
                         unitOfWork,
                         entity.EntityType,
                         hasSteps,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => (row.RecordKey, row.PkValues),
                         ct
                     )
@@ -843,7 +540,7 @@ internal sealed class PostgresPurgeBatchStore(
                     .ExecuteMultiTableTptWithSavepointAsync(
                         unitOfWork,
                         totalTables,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => row.RecordKey,
                         (tableIndex, rows, token) =>
                         {
@@ -946,7 +643,11 @@ internal sealed class PostgresPurgeBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedRows.Count, held, blocked);
+                return new BatchMutationResult(
+                    confirmedRows.Count,
+                    classification.HeldCount,
+                    classification.BlockedCount
+                );
             },
             cancellationToken,
             erasureFilter: item.ErasureFilter,

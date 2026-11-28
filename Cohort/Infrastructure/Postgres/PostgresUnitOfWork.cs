@@ -437,7 +437,7 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ExecuteNonQueryAsync(
+    internal static async Task ExecuteNonQueryAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         string sql,

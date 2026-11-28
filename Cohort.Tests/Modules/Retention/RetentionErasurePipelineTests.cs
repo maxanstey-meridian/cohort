@@ -3,6 +3,7 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Modules.Holds.Infrastructure;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
 using Cohort.Modules.Retention.Application;
@@ -1447,10 +1448,6 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
     {
         var emptyFilter = new ErasureFilter([], "x", HasLegalMinCutoff: false);
 
-        var singleTableAct = () =>
-            PostgresBatchSweepEngine.BuildSingleTableSubjectPredicate(emptyFilter);
-        singleTableAct.Should().Throw<ArgumentException>();
-
         var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
         var anchorCol = new ColumnMetadata(
             "Anchor",
@@ -1458,6 +1455,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             "timestamp with time zone",
             null
         );
+        var target = new PhysicalTableTarget("public", "tpt_empty_guard", [pkCol], anchorCol, null);
         var hierarchy = new TptHierarchyMetadata(
             [],
             [],
@@ -1479,7 +1477,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tpt,
-            [new PhysicalTableTarget("public", "tpt_empty_guard", [pkCol], anchorCol, null)],
+            [target],
             TphFilter: null,
             hierarchy,
             new Dictionary<string, MappedPropertyMetadata>(),
@@ -1487,11 +1485,132 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             null,
             []
         );
-        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, isTenanted: false);
 
-        var tptAct = () =>
-            PostgresBatchSweepEngine.BuildTptSubjectPredicate(entity, hierarchy, plan, emptyFilter);
+        var singleTableSource = SweepRowSource.ForSingleTable(
+            entity,
+            target,
+            tphFilter: null,
+            scopedTenantId: null
+        );
+        var singleTableAct = () =>
+            PostgresBatchSweepEngine.BuildSubjectPredicate(singleTableSource, emptyFilter);
+        singleTableAct.Should().Throw<ArgumentException>();
+
+        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, isTenanted: false);
+        var tptSource = SweepRowSource.ForTpt(entity, hierarchy, plan);
+
+        var tptAct = () => PostgresBatchSweepEngine.BuildSubjectPredicate(tptSource, emptyFilter);
         tptAct.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task Tpt_entity_without_hierarchy_metadata_throws_InvalidOperationException_across_all_three_stores()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+        var dbOptions = new DbContextOptionsBuilder<FkSkipDbContext>()
+            .UseNpgsql(db.MigratorConnectionString)
+            .Options;
+        await using var context = new FkSkipDbContext(dbOptions);
+
+        var options = new CohortOptionsBuilder().SingleTenant().Build();
+        var accessor = new DirectDbContextAccessor(context);
+        var holdSql = new HoldSqlContract();
+        var stepExecutor = new RetentionStepBatchExecutor([]);
+
+        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
+        var anchorCol = new ColumnMetadata(
+            "Anchor",
+            typeof(DateTimeOffset),
+            "timestamp with time zone",
+            null
+        );
+        var missingHierarchyEntity = new RetainedEntityMetadata(
+            typeof(CallerPurgeRow),
+            Guid.Parse("e4000000-0000-0000-0000-000000000097"),
+            "missing-tpt-hierarchy",
+            "missing_tpt_hierarchy",
+            "public",
+            [pkCol],
+            anchorCol,
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            [new PhysicalTableTarget("public", "missing_tpt_hierarchy", [pkCol], anchorCol, null)],
+            TphFilter: null,
+            TptHierarchy: null,
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
+
+        var cutoffDate = DateOnly.FromDateTime(_asOf.UtcDateTime);
+        var runId = Guid.NewGuid();
+
+        var purgeStore = new PostgresPurgeBatchStore(accessor, options, holdSql, stepExecutor);
+        var purgeAct = () =>
+            purgeStore.ExecuteEntityAsync(
+                "public",
+                runId,
+                tenantId: null,
+                _asOf,
+                new PurgeEntityWorkItem(
+                    missingHierarchyEntity,
+                    _asOf,
+                    cutoffDate,
+                    BlockingPaths: []
+                )
+            );
+        await purgeAct.Should().ThrowAsync<InvalidOperationException>();
+
+        var softDeleteStore = new PostgresSoftDeleteBatchStore(
+            accessor,
+            options,
+            holdSql,
+            stepExecutor
+        );
+        var softDeleteAct = () =>
+            softDeleteStore.ExecuteEntityAsync(
+                "public",
+                runId,
+                tenantId: null,
+                _asOf,
+                new SoftDeleteEntityWorkItem(
+                    missingHierarchyEntity,
+                    _asOf,
+                    cutoffDate,
+                    "DeletedAt",
+                    [],
+                    TimeZoneInfo.Utc
+                )
+            );
+        await softDeleteAct.Should().ThrowAsync<InvalidOperationException>();
+
+        var anonymiseStore = new PostgresAnonymiseBatchStore(
+            accessor,
+            options,
+            holdSql,
+            stepExecutor
+        );
+        var anonymiseAct = () =>
+            anonymiseStore.ExecuteEntityAsync(
+                "public",
+                runId,
+                tenantId: null,
+                _asOf,
+                new AnonymiseEntityWorkItem(
+                    missingHierarchyEntity,
+                    _asOf,
+                    cutoffDate,
+                    "AnonymisedAt",
+                    [],
+                    TimeZoneInfo.Utc,
+                    new Dictionary<Type, IAnonymiseValueFactory>()
+                )
+            );
+        await anonymiseAct.Should().ThrowAsync<InvalidOperationException>();
     }
 
     [Fact]
@@ -1637,7 +1756,6 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         var workItem = new PurgeRetentionWorkItem(
             new PurgeEntityWorkItem(
                 entity,
-                new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
                 _asOf,
                 DateOnly.FromDateTime(_asOf.UtcDateTime),
                 BlockingPaths: []
@@ -2811,6 +2929,14 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         public Guid UserId { get; set; }
 
         public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class DirectDbContextAccessor(DbContext context) : ICohortDbContextAccessor
+    {
+        public DbContext GetRequiredDbContext() => context;
+
+        public Microsoft.EntityFrameworkCore.Infrastructure.IDbContextOptions? GetDbContextOptions() =>
+            null;
     }
 
     private sealed class FkSkipDbContext(DbContextOptions<FkSkipDbContext> options)

@@ -6,6 +6,7 @@ using Cohort.Migrations;
 using Cohort.Modules.Holds.Infrastructure;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
+using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support.Postgres;
@@ -121,19 +122,19 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var registry = EfRetentionRegistry.Build(context.Model, options);
         var entityMeta = registry.Entities.Single(e => e.EntityType == typeof(BuiltInRecord));
 
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, provider);
+        var store = CreateStore(context, options);
 
         var workItem = new AnonymiseEntityWorkItem(
             entityMeta,
-            new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
             cutoff,
             DateOnly.FromDateTime(cutoff.UtcDateTime),
             nameof(BuiltInRecord.AnonymisedAt),
             [
                 new ColumnAssignment.Set(nameof(BuiltInRecord.AuditTag), "hook-applied"),
                 new ColumnAssignment.Increment(nameof(BuiltInRecord.Version), 2),
-            ]
+            ],
+            TimeZoneInfo.Utc,
+            new Dictionary<Type, IAnonymiseValueFactory>()
         );
 
         var count = await store.ExecuteEntityAsync(
@@ -300,20 +301,27 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var registry = EfRetentionRegistry.Build(context.Model, options);
         var entityMeta = registry.Entities.Single(e => e.EntityType == typeof(FactoryRecord));
 
-        var store = CreateStore(context, options, provider);
+        var store = CreateStore(context, options);
 
         // Hook also overrides HookTarget (which has [Anonymise(FixedLiteral)]) to verify
         // last-writer-wins deduplication without PostgreSQL 42601.
         var workItem = new AnonymiseEntityWorkItem(
             entityMeta,
-            new RetentionRule(RetentionPeriod.FromDays(14), RetentionStrategy.Anonymise),
             cutoff,
             DateOnly.FromDateTime(cutoff.UtcDateTime),
             nameof(FactoryRecord.AnonymisedAt),
             [
                 new ColumnAssignment.Set(nameof(FactoryRecord.HookTarget), "hook-override"),
                 new ColumnAssignment.Increment(nameof(FactoryRecord.Version), 1),
-            ]
+            ],
+            TimeZoneInfo.Utc,
+            new Dictionary<Type, IAnonymiseValueFactory>
+            {
+                [typeof(RecordingStaticFactory)] = staticFactory,
+                [typeof(RecordingPerRowFactory)] = perRowFactory,
+                [typeof(RecordingOriginalValueFactory)] = originalValueFactory,
+                [typeof(AlwaysNullIntFactory)] = nullScoreFactory,
+            }
         );
 
         var count = await store.ExecuteEntityAsync(
@@ -466,7 +474,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         ]);
 
         using var provider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, provider, stepExecutor);
+        var store = CreateStore(context, options, stepExecutor);
 
         var baseMeta = registry.Entities.Single(e => e.EntityType == typeof(TptAnonBase));
         var baseCount = await store.ExecuteEntityAsync(
@@ -474,14 +482,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                baseMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TptAnonBase.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(baseMeta, cutoff, asOf, options, provider)
         );
 
         baseCount.Affected.Should().Be(1);
@@ -502,21 +503,14 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var childServices = new ServiceCollection();
         childServices.AddSingleton(childFactory);
         using var childProvider = childServices.BuildServiceProvider();
-        var childStore = CreateStore(context, options, childProvider);
+        var childStore = CreateStore(context, options);
 
         var childCount = await childStore.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                childMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TptAnonBase.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(childMeta, cutoff, asOf, options, childProvider)
         );
 
         childCount.Affected.Should().Be(1);
@@ -591,20 +585,13 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         services.AddSingleton(new PrefixOriginalStringFactory("tpc:"));
         using var provider = services.BuildServiceProvider();
 
-        var store = CreateStore(context, options, provider, stepExecutor);
+        var store = CreateStore(context, options, stepExecutor);
         var count = await store.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                tpcMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TpcAnonBase.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(tpcMeta, cutoff, asOf, options, provider)
         );
 
         count.Strategy.Should().Be(RetentionStrategy.Anonymise);
@@ -682,21 +669,14 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         }
 
         using var provider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, provider);
+        var store = CreateStore(context, options);
 
         var count = await store.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                rootMeta,
-                new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TphAnonRoot.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(rootMeta, cutoff, asOf, options, provider)
         );
 
         await lockerTx.RollbackAsync();
@@ -784,7 +764,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         services.AddSingleton(staticFactory);
         using var provider = services.BuildServiceProvider();
 
-        var store = CreateStore(context, options, provider, stepExecutor);
+        var store = CreateStore(context, options, stepExecutor);
         var builtInMeta = registry.Entities.Single(e => e.EntityType == typeof(BuiltInRecord));
 
         var fastPathCount = await store.ExecuteEntityAsync(
@@ -792,14 +772,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                builtInMeta,
-                new RetentionRule(RetentionPeriod.FromDays(7), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(BuiltInRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(builtInMeta, cutoff, asOf, options, provider)
         );
 
         fastPathCount.Affected.Should().Be(1);
@@ -820,14 +793,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                staticMeta,
-                new RetentionRule(RetentionPeriod.FromDays(7), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(StaticOnlyRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(staticMeta, cutoff, asOf, options, provider)
         );
 
         staticCount.Affected.Should().Be(2);
@@ -846,14 +812,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                emptyTablesMeta,
-                new RetentionRule(RetentionPeriod.FromDays(7), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(BuiltInRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(emptyTablesMeta, cutoff, asOf, options, provider)
         );
         emptyCount.Strategy.Should().Be(RetentionStrategy.Anonymise);
         emptyCount.Affected.Should().Be(0);
@@ -910,24 +869,10 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var tptMeta = registry.Entities.Single(e => e.EntityType == typeof(TptAnonBase));
 
         using var provider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, provider);
+        var store = CreateStore(context, options);
 
-        var builtInWork = new AnonymiseEntityWorkItem(
-            builtInMeta,
-            new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Anonymise),
-            cutoff,
-            DateOnly.FromDateTime(cutoff.UtcDateTime),
-            nameof(BuiltInRecord.AnonymisedAt),
-            []
-        );
-        var tptWork = new AnonymiseEntityWorkItem(
-            tptMeta,
-            new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Anonymise),
-            cutoff,
-            DateOnly.FromDateTime(cutoff.UtcDateTime),
-            nameof(TptAnonBase.AnonymisedAt),
-            []
-        );
+        var builtInWork = BuildWorkItem(builtInMeta, cutoff, asOf, options, provider);
+        var tptWork = BuildWorkItem(tptMeta, cutoff, asOf, options, provider);
 
         // 1. Single-table non-due count phase hits 55P03 on ACCESS EXCLUSIVE target table lock.
         await using (var lockerConn = new NpgsqlConnection(db.MigratorConnectionString))
@@ -982,7 +927,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
                 asOf,
                 builtInWork
             );
-            batchDeferred.DeferredCount.Should().Be(2);
+            batchDeferred.DeferredCount.Should().Be(1);
             batchDeferred.Affected.Should().Be(0);
 
             await lockerTx.RollbackAsync();
@@ -1099,16 +1044,9 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var builtInMeta = registry.Entities.Single(e => e.EntityType == typeof(BuiltInRecord));
 
         using var provider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, provider);
+        var store = CreateStore(context, options);
 
-        var workItem = new AnonymiseEntityWorkItem(
-            builtInMeta,
-            new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Anonymise),
-            cutoff,
-            DateOnly.FromDateTime(cutoff.UtcDateTime),
-            nameof(BuiltInRecord.AnonymisedAt),
-            []
-        );
+        var workItem = BuildWorkItem(builtInMeta, cutoff, asOf, options, provider);
 
         // 1. Inside a caller-owned transaction, a 55P03 lock timeout rolls back only the Cohort
         //    savepoint, defers the batch, and leaves the caller transaction healthy to commit.
@@ -1136,7 +1074,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
                     asOf,
                     workItem
                 );
-                deferred.DeferredCount.Should().Be(2);
+                deferred.DeferredCount.Should().Be(1);
                 deferred.Affected.Should().Be(0);
 
                 await lockerTx.RollbackAsync();
@@ -1175,7 +1113,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             asOf,
             workItem
         );
-        ownedDeferred.DeferredCount.Should().Be(2);
+        ownedDeferred.DeferredCount.Should().Be(1);
         ownedDeferred.Affected.Should().Be(0);
 
         await using (var callerTx = await context.Database.BeginTransactionAsync())
@@ -1238,14 +1176,14 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         services.AddSingleton(wrappedFactory);
         using var provider = services.BuildServiceProvider();
 
-        var store = CreateStore(context, options, provider);
-        var workItem = new AnonymiseEntityWorkItem(
+        var store = CreateStore(context, options);
+        var workItem = BuildWorkItem(
             entityMeta,
-            new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
             cutoff,
-            new DateOnly(2026, 5, 3),
-            nameof(TemporalRecord.AnonymisedOn),
-            []
+            asOf,
+            options,
+            provider,
+            cutoffDate: new DateOnly(2026, 5, 3)
         );
 
         var count = await store.ExecuteEntityAsync(
@@ -1284,9 +1222,8 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             .TimeZone("Not/A_Real_TimeZone")
             .Build();
         using var context = CreateDbContext("Host=localhost;Database=unused");
-        using var provider = new ServiceCollection().BuildServiceProvider();
 
-        var act = () => CreateStore(context, options, provider);
+        var act = () => CreateStore(context, options);
 
         act.Should().NotThrow();
     }
@@ -1338,9 +1275,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var services = new ServiceCollection();
         services.AddSingleton(new RecordingStaticFactory());
         using var provider = services.BuildServiceProvider();
-        var store = CreateStore(context, options, provider);
-
-        var rule = new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise);
+        var store = CreateStore(context, options);
 
         var builtInMeta = registry.Entities.Single(e => e.EntityType == typeof(BuiltInRecord));
         var builtInCount = await store.ExecuteEntityAsync(
@@ -1348,14 +1283,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             nonUtcAsOf,
-            new AnonymiseEntityWorkItem(
-                builtInMeta,
-                rule,
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(BuiltInRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(builtInMeta, cutoff, nonUtcAsOf, options, provider)
         );
         builtInCount.Affected.Should().Be(1);
 
@@ -1365,14 +1293,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             nonUtcAsOf,
-            new AnonymiseEntityWorkItem(
-                factoryMeta,
-                rule,
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(StaticOnlyRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(factoryMeta, cutoff, nonUtcAsOf, options, provider)
         );
         factoryCount.Affected.Should().Be(1);
 
@@ -1382,14 +1303,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             runId,
             tenantId: null,
             nonUtcAsOf,
-            new AnonymiseEntityWorkItem(
-                tptMeta,
-                rule,
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TptAnonBase.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(tptMeta, cutoff, nonUtcAsOf, options, provider)
         );
         tptCount.Affected.Should().Be(1);
 
@@ -1536,20 +1450,13 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         // Run SingleTable factory path.
         var mtRegistry = EfRetentionRegistry.Build(context.Model, options);
         var factoryMeta = mtRegistry.Entities.Single(e => e.EntityType == typeof(FactoryRecord));
-        var mtStore = CreateStore(context, options, provider, stepExecutor);
+        var mtStore = CreateStore(context, options, stepExecutor);
         var factoryCount = await mtStore.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
             runId,
             tenantId,
             asOf,
-            new AnonymiseEntityWorkItem(
-                factoryMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(FactoryRecord.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(factoryMeta, cutoff, asOf, options, provider, tenantId)
         );
 
         factoryCount.Affected.Should().Be(1);
@@ -1571,20 +1478,13 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var tptChildMeta = stRegistry.Entities.Single(e =>
             e.EntityType == typeof(TptAnonExcludedChild)
         );
-        var stStore = CreateStore(context, singleTenantOptions, provider, stepExecutor);
+        var stStore = CreateStore(context, singleTenantOptions, stepExecutor);
         var tptCount = await stStore.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
             runId,
             tenantId: null,
             asOf,
-            new AnonymiseEntityWorkItem(
-                tptChildMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
-                cutoff,
-                DateOnly.FromDateTime(cutoff.UtcDateTime),
-                nameof(TptAnonBase.AnonymisedAt),
-                []
-            )
+            BuildWorkItem(tptChildMeta, cutoff, asOf, singleTenantOptions, provider)
         );
 
         tptCount.Affected.Should().Be(1);
@@ -1683,11 +1583,20 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         services.AddSingleton<PrefixOriginalStringFactory>(tptChildFactory);
         using var provider = services.BuildServiceProvider();
 
+        var resolvedFactories = new Dictionary<Type, IAnonymiseValueFactory>
+        {
+            [typeof(RecordingStaticFactory)] = staticFactory,
+            [typeof(RecordingPerRowFactory)] = perRowFactory,
+            [typeof(RecordingOriginalValueFactory)] = originalValueFactory,
+            [typeof(AlwaysNullIntFactory)] = nullScoreFactory,
+            [typeof(PrefixOriginalStringFactory)] = tptChildFactory,
+        };
+
         // SingleTable: hook overrides Static (BatchToken), PerRow (PerRowAlias), and
         // PerRowWithOriginalValue (WrappedSecret), leaving OptionalScore non-overridden.
         var mtRegistry = EfRetentionRegistry.Build(context.Model, mtOptions);
         var factoryMeta = mtRegistry.Entities.Single(e => e.EntityType == typeof(FactoryRecord));
-        var mtStore = CreateStore(context, mtOptions, provider);
+        var mtStore = CreateStore(context, mtOptions);
 
         var count = await mtStore.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
@@ -1696,7 +1605,6 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             asOf,
             new AnonymiseEntityWorkItem(
                 factoryMeta,
-                new RetentionRule(RetentionPeriod.FromDays(14), RetentionStrategy.Anonymise),
                 cutoff,
                 DateOnly.FromDateTime(cutoff.UtcDateTime),
                 nameof(FactoryRecord.AnonymisedAt),
@@ -1707,7 +1615,9 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
                         nameof(FactoryRecord.WrappedSecret),
                         new SecretCode("HOOK-ORIG")
                     ),
-                ]
+                ],
+                TimeZoneInfo.Utc,
+                resolvedFactories
             )
         );
 
@@ -1736,7 +1646,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var tptChildMeta = stRegistry.Entities.Single(e =>
             e.EntityType == typeof(TptAnonExcludedChild)
         );
-        var stStore = CreateStore(context, stOptions, provider);
+        var stStore = CreateStore(context, stOptions);
 
         var tptCount = await stStore.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
@@ -1745,11 +1655,12 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             asOf,
             new AnonymiseEntityWorkItem(
                 tptChildMeta,
-                new RetentionRule(RetentionPeriod.FromDays(14), RetentionStrategy.Anonymise),
                 cutoff,
                 DateOnly.FromDateTime(cutoff.UtcDateTime),
                 nameof(TptAnonBase.AnonymisedAt),
-                [new ColumnAssignment.Set(nameof(TptAnonExcludedChild.ChildSecret), "hook-tpt")]
+                [new ColumnAssignment.Set(nameof(TptAnonExcludedChild.ChildSecret), "hook-tpt")],
+                TimeZoneInfo.Utc,
+                resolvedFactories
             )
         );
 
@@ -1792,8 +1703,26 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         );
 
         var nullFactory = new AlwaysNullIntFactory();
-        using var emptyProvider = new ServiceCollection().BuildServiceProvider();
-        var store = CreateStore(context, options, emptyProvider);
+        var store = CreateStore(context, options);
+
+        // Missing pre-resolved factory throws InvalidOperationException instead of falling back.
+        var missingFactoryAct = () =>
+            store.ExecuteEntityAsync(
+                CohortTableSchema.DefaultSchema,
+                runId,
+                tenantId: null,
+                asOf,
+                new AnonymiseEntityWorkItem(
+                    entityMeta,
+                    cutoff,
+                    DateOnly.FromDateTime(cutoff.UtcDateTime),
+                    nameof(NullableTypedColumnsRecord.AnonymisedAt),
+                    [],
+                    TimeZoneInfo.Utc,
+                    new Dictionary<Type, IAnonymiseValueFactory>()
+                )
+            );
+        await missingFactoryAct.Should().ThrowAsync<InvalidOperationException>();
 
         // Also exercises pre-resolved ResolvedFactories on AnonymiseEntityWorkItem.
         var count = await store.ExecuteEntityAsync(
@@ -1803,13 +1732,12 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             asOf,
             new AnonymiseEntityWorkItem(
                 entityMeta,
-                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Anonymise),
                 cutoff,
                 DateOnly.FromDateTime(cutoff.UtcDateTime),
                 nameof(NullableTypedColumnsRecord.AnonymisedAt),
                 [],
-                TimeZone: TimeZoneInfo.Utc,
-                ResolvedFactories: new Dictionary<Type, IAnonymiseValueFactory>
+                TimeZoneInfo.Utc,
+                new Dictionary<Type, IAnonymiseValueFactory>
                 {
                     [typeof(AlwaysNullIntFactory)] = nullFactory,
                 }
@@ -1827,17 +1755,101 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         updated.AnonymisedAt.Should().Be(asOf);
     }
 
+    [Fact]
+    public async Task ExecuteEntityAsync_TptWithNoPerRowFactories_KeepsConfiguredBatchSizeAndChunksLargeCompositePkUpdates()
+    {
+        var asOf = new DateTimeOffset(2026, 12, 20, 12, 0, 0, TimeSpan.Zero);
+        var cutoff = asOf.AddDays(-30);
+
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await InitializeDatabaseAsync(context);
+        await InstallRejectHistoryRewriteTriggerAsync(
+            context,
+            "anon_tpt_comp_bases",
+            "anonymised_at"
+        );
+
+        // 4-column composite PK + 1 record_key = 5 parameters per row in VALUES.
+        // 6,005 rows exceeds MaxParametersPerValuesMutationStatement (30,000), so:
+        // - With batchSizeOverride == null (BatchSize = 12,000), all 6,005 rows lock in 1 batch
+        //   (RecordingStaticFactory called once, NOT twice as when batch size shrank to 6,000).
+        // - UpdateTptTableByPrimaryKeyValuesAsync chunks the VALUES update into 2 statements.
+        const int rowCount = 6005;
+        await context.Database.ExecuteSqlRawAsync(
+            """
+            INSERT INTO "anon_tpt_comp_bases" ("Key1", "Key2", "Key3", "Key4", "AnchorAt", "StaticToken")
+            SELECT g, g, g, g, TIMESTAMPTZ '2026-10-01T00:00:00Z', 'orig'
+            FROM generate_series(1, 6005) AS g;
+            """
+        );
+
+        var runId = await InsertRunRowAsync(context, asOf);
+        var options = new CohortOptionsBuilder().SingleTenant().BatchSize(12000).Build();
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var entityMeta = registry.Entities.Single(e => e.EntityType == typeof(TptCompositePkBase));
+
+        var staticFactory = new RecordingStaticFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton(staticFactory);
+        using var provider = services.BuildServiceProvider();
+
+        var store = CreateStore(context, options);
+        var count = await store.ExecuteEntityAsync(
+            CohortTableSchema.DefaultSchema,
+            runId,
+            tenantId: null,
+            asOf,
+            BuildWorkItem(entityMeta, cutoff, asOf, options, provider)
+        );
+
+        count.Affected.Should().Be(rowCount);
+        staticFactory.Calls.Should().ContainSingle();
+        (await ReadStatementTriggerCountAsync(context, "anon_tpt_comp_bases")).Should().Be(2);
+
+        var remainingNulls = await context
+            .TptCompositeBases.AsNoTracking()
+            .CountAsync(r => r.AnonymisedAt == null || r.StaticToken != "static-batch-1");
+        remainingNulls.Should().Be(0);
+    }
+
+    private static AnonymiseEntityWorkItem BuildWorkItem(
+        RetainedEntityMetadata entity,
+        DateTimeOffset cutoffUtc,
+        DateTimeOffset asOf,
+        CohortOptions options,
+        IServiceProvider serviceProvider,
+        Guid? scopedTenantId = null,
+        DateOnly? cutoffDate = null
+    )
+    {
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
+        var failures = new List<string>();
+        var built = AnonymiseWorkItemBuilder.TryBuild(
+            entity,
+            cutoffUtc,
+            cutoffDate ?? DateOnly.FromDateTime(cutoffUtc.UtcDateTime),
+            scopedTenantId,
+            asOf,
+            timeZone,
+            options,
+            new ServiceProviderAnonymiseValueFactoryResolver(serviceProvider),
+            failures,
+            out var workItem
+        );
+        built.Should().BeTrue(string.Join("; ", failures));
+        return workItem!;
+    }
+
     private static PostgresAnonymiseBatchStore CreateStore(
         AnonymiseStoreTestDbContext context,
         CohortOptions options,
-        IServiceProvider serviceProvider,
         RetentionStepBatchExecutor? stepExecutor = null
     ) =>
         new(
             new FakeDbContextAccessor(context),
             options,
             new HoldSqlContract(),
-            new ServiceProviderAnonymiseValueFactoryResolver(serviceProvider),
             stepExecutor ?? new RetentionStepBatchExecutor([])
         );
 
@@ -2382,6 +2394,32 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public DateTimeOffset? AnonymisedAt { get; set; }
     }
 
+    [Retain("anon-tpt-comp-base", nameof(AnchorAt))]
+    [RetentionEntityId("a4000000-0000-0000-0000-000000000011")]
+    private class TptCompositePkBase
+    {
+        public int Key1 { get; set; }
+
+        public int Key2 { get; set; }
+
+        public int Key3 { get; set; }
+
+        public int Key4 { get; set; }
+
+        public DateTimeOffset? AnchorAt { get; set; }
+
+        [AnonymiseWith(typeof(RecordingStaticFactory))]
+        public string StaticToken { get; set; } = string.Empty;
+
+        [RetentionAnonymisedAt]
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class TptCompositePkChild : TptCompositePkBase
+    {
+        public string? Extra { get; set; }
+    }
+
     private sealed class AnonymiseStoreTestDbContext(
         DbContextOptions<AnonymiseStoreTestDbContext> options
     ) : DbContext(options)
@@ -2395,6 +2433,10 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         public DbSet<TptAnonBase> TptBases => Set<TptAnonBase>();
 
         public DbSet<TptAnonExcludedChild> TptExcludedChildren => Set<TptAnonExcludedChild>();
+
+        public DbSet<TptCompositePkBase> TptCompositeBases => Set<TptCompositePkBase>();
+
+        public DbSet<TptCompositePkChild> TptCompositeChildren => Set<TptCompositePkChild>();
 
         public DbSet<TpcAnonAlpha> TpcAlphas => Set<TpcAnonAlpha>();
 
@@ -2457,6 +2499,25 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
             modelBuilder.Entity<TptAnonExcludedChild>(e =>
             {
                 e.ToTable("anon_tpt_children");
+            });
+
+            modelBuilder.Entity<TptCompositePkBase>(e =>
+            {
+                e.ToTable("anon_tpt_comp_bases");
+                e.HasKey(x => new
+                {
+                    x.Key1,
+                    x.Key2,
+                    x.Key3,
+                    x.Key4,
+                });
+                e.Property(x => x.AnonymisedAt).HasColumnName("anonymised_at");
+                e.UseTptMappingStrategy();
+            });
+
+            modelBuilder.Entity<TptCompositePkChild>(e =>
+            {
+                e.ToTable("anon_tpt_comp_children");
             });
 
             modelBuilder.Entity<TpcAnonBase>(e =>

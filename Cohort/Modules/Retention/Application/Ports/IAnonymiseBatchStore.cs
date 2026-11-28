@@ -6,13 +6,12 @@ namespace Cohort.Modules.Retention.Application.Ports;
 
 internal sealed record AnonymiseEntityWorkItem(
     RetainedEntityMetadata Entity,
-    RetentionRule Rule,
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
     string AnonymisedAtPropertyName,
     IReadOnlyList<ColumnAssignment> HookAssignments,
-    TimeZoneInfo? TimeZone = null,
-    IReadOnlyDictionary<Type, IAnonymiseValueFactory>? ResolvedFactories = null,
+    TimeZoneInfo TimeZone,
+    IReadOnlyDictionary<Type, IAnonymiseValueFactory> ResolvedFactories,
     ErasureFilter? ErasureFilter = null,
     bool RecordRowKeys = true
 );

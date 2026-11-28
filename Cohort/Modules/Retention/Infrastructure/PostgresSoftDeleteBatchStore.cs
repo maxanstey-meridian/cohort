@@ -1,7 +1,6 @@
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
-using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application;
@@ -31,12 +30,9 @@ internal sealed class PostgresSoftDeleteBatchStore(
         ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
         ArgumentNullException.ThrowIfNull(item);
 
-        var entity = item.Entity;
-        var timeZone = item.TimeZone ?? TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
-
         return PostgresBatchSweepEngine.ExecuteEntityAsync(
             dbContextAccessor,
-            entity,
+            item.Entity,
             RetentionStrategy.SoftDelete,
             tenantId,
             executeSingleTableAsync: (dbContext, lease, target, tphFilter, scopedTenantId, ct) =>
@@ -46,7 +42,6 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
-                    timeZone,
                     item,
                     target,
                     tphFilter,
@@ -60,7 +55,6 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     cohortSchema,
                     runId,
                     asOf,
-                    timeZone,
                     item,
                     scopedTenantId,
                     ct
@@ -75,7 +69,6 @@ internal sealed class PostgresSoftDeleteBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
-        TimeZoneInfo timeZone,
         SoftDeleteEntityWorkItem item,
         PhysicalTableTarget target,
         TphFilterMetadata? tphFilter,
@@ -94,127 +87,41 @@ internal sealed class PostgresSoftDeleteBatchStore(
         var setClause = ColumnAssignmentSql.BuildSetClause(
             resolvedAssignments,
             parameterPrefix: "sd",
-            timeZone: timeZone
+            timeZone: item.TimeZone
         );
 
-        var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(markerColumn);
+        var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(
+            markerColumn,
+            tableAlias: "t"
+        );
         var eligibility = new EligibilityPredicate(
-            WinSql: notSoftDeleted.Sql,
-            LockedSql: $"t.{notSoftDeleted.Sql}",
+            Sql: notSoftDeleted.Sql,
             CreateParameter: notSoftDeleted.Parameter is { } markerParam
                 ? () => markerParam.Clone()
                 : null
         );
 
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
-        var qualifiedRunRowsTable = PostgresBatchSweepEngine.QualifyTable(
-            cohortSchema,
-            CohortTableSchema.RetentionRunRowsTable
-        );
-        var pkColumns = target.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
-        var pkColsOnP = new string[pkCount];
-        for (var i = 0; i < pkCount; i++)
-        {
-            pkColsOnP[i] = $"p.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[i].ColumnName)}";
-        }
-
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
-
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
-        var (loggedCteSql, loggedCountSelectSql) = PostgresBatchSweepEngine.BuildLoggedRunRowsCte(
-            qualifiedRunRowsTable,
-            "updated",
-            "u",
-            recordRowKeys: true
-        );
 
-        var statement2Sql = !hasSteps
-            ? $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held
-                    FROM locked
-                ),
-                updated AS (
-                    UPDATE {qualifiedTable} t
-                    SET {setClause.SetSql}
-                    FROM classified c
-                    WHERE t.tableoid = c.row_tableoid
-                      AND t.ctid = c.row_ctid
-                      AND NOT c.__cohort_is_held
-                    RETURNING c.__cohort_record_key
-                ){loggedCteSql}
-                SELECT
-                    (SELECT COUNT(*) FROM updated)::bigint,
-                    (SELECT COUNT(*) FROM classified WHERE __cohort_is_held)::bigint{loggedCountSelectSql};
-                """
-            : string.Empty;
-
-        var classifySql = hasSteps
-            ? $"""
-                WITH locked AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                classified AS (
-                    SELECT locked.row_tableoid,
-                           locked.row_ctid,
-                           locked.__cohort_record_key,
-                           {activeHoldExists} AS __cohort_is_held
-                    FROM locked
-                )
-                SELECT
-                    c.__cohort_is_held,
-                    c.row_tableoid::text,
-                    c.row_ctid::text,
-                    c.__cohort_record_key,
-                    {string.Join(", ", pkColsOnP)}
-                FROM classified c
-                JOIN {qualifiedTable} p
-                  ON p.tableoid = c.row_tableoid
-                 AND p.ctid = c.row_ctid;
-                """
-            : string.Empty;
-
-        var stepUpdateSql = hasSteps
-            ? $"""
-                WITH targets AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                updated AS (
-                    UPDATE {qualifiedTable} t
-                    SET {setClause.SetSql}
-                    FROM targets tg
-                    WHERE t.tableoid = tg.row_tableoid
-                      AND t.ctid = tg.row_ctid
-                    RETURNING tg.__cohort_record_key
-                ){loggedCteSql}
-                SELECT
-                    COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]){loggedCountSelectSql};
-                """
-            : string.Empty;
+        var updateSql = $"""
+            WITH targets AS (
+                SELECT u.row_tableoid::oid AS row_tableoid,
+                       u.row_ctid::tid AS row_ctid,
+                       u.__cohort_record_key
+                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
+                    AS u(row_tableoid, row_ctid, __cohort_record_key)
+            ),
+            updated AS (
+                UPDATE {qualifiedTable} t
+                SET {setClause.SetSql}
+                FROM targets tg
+                WHERE t.tableoid = tg.row_tableoid
+                  AND t.ctid = tg.row_ctid
+                RETURNING tg.__cohort_record_key
+            )
+            SELECT COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]);
+            """;
 
         return PostgresBatchSweepEngine.ExecuteSingleTableAsync(
             dbContext,
@@ -233,107 +140,23 @@ internal sealed class PostgresSoftDeleteBatchStore(
                 // Statement 2 runs in its own statement after Statement 1's FOR UPDATE locks are
                 // held so READ COMMITTED takes a fresh snapshot and sees any PlaceHold committed
                 // before locking.
-                if (!hasSteps)
-                {
-                    await using var updateCmd = new NpgsqlCommand(
-                        statement2Sql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
-                    );
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        updateCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                    );
-                    PostgresBatchSweepEngine.AddClonedParameters(updateCmd, setClause.Parameters);
-
-                    await using var reader = await updateCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    if (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        return new BatchMutationResult(
-                            Affected: reader.GetInt64(0),
-                            Held: reader.GetInt64(1)
-                        );
-                    }
-
-                    return new BatchMutationResult(0, 0);
-                }
-
-                long held = 0;
-                var retiringTableOids = new List<string>(s1.LockedCtids.Length);
-                var retiringCtids = new List<string>(s1.LockedCtids.Length);
-                var retiringKeys = new List<string>(s1.LockedCtids.Length);
-                var retiringKeyedPkRows = new List<(string RecordKey, object[] PkValues)>(
-                    s1.LockedCtids.Length
-                );
-
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        qualifiedTable,
+                        pkColumns: hasSteps ? target.PrimaryKeyColumns : null,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        var recordKey = reader.GetString(3);
-                        retiringTableOids.Add(reader.GetString(1));
-                        retiringCtids.Add(reader.GetString(2));
-                        retiringKeys.Add(recordKey);
-                        var rowPkValues = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            rowPkValues[i] = reader.GetValue(4 + i);
-                        }
-
-                        retiringKeyedPkRows.Add((recordKey, rowPkValues));
-                    }
-                }
-
-                if (retiringTableOids.Count == 0)
-                {
-                    return new BatchMutationResult(0, held);
+                    return new BatchMutationResult(0, classification.HeldCount);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -342,16 +165,29 @@ internal sealed class PostgresSoftDeleteBatchStore(
                         dbContext,
                         unitOfWork,
                         target.ConcreteClrType ?? entity.EntityType,
-                        hasSteps: true,
-                        retiringKeyedPkRows,
+                        hasSteps,
+                        classification.EligibleRows,
+                        static row => (row.RecordKey, row.PkValues),
                         ct
                     )
                     .ConfigureAwait(false);
 
+                var count = classification.EligibleRows.Count;
+                var retiringTableOids = new string[count];
+                var retiringCtids = new string[count];
+                var retiringKeys = new string[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var row = classification.EligibleRows[i];
+                    retiringTableOids[i] = row.TableOid;
+                    retiringCtids[i] = row.Ctid;
+                    retiringKeys[i] = row.RecordKey;
+                }
+
                 string[] confirmedKeys = [];
                 await using (
                     var updateCmd = new NpgsqlCommand(
-                        stepUpdateSql,
+                        updateSql,
                         unitOfWork.Connection,
                         unitOfWork.Transaction
                     )
@@ -363,28 +199,19 @@ internal sealed class PostgresSoftDeleteBatchStore(
                             NpgsqlDbType.Array | NpgsqlDbType.Text
                         )
                         {
-                            Value = retiringTableOids.ToArray(),
+                            Value = retiringTableOids,
                         }
                     );
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("retiringCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
                         {
-                            Value = retiringCtids.ToArray(),
+                            Value = retiringCtids,
                         }
                     );
                     updateCmd.Parameters.Add(
                         new NpgsqlParameter("retiringKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
                         {
-                            Value = retiringKeys.ToArray(),
-                        }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
+                            Value = retiringKeys,
                         }
                     );
                     PostgresBatchSweepEngine.AddClonedParameters(updateCmd, setClause.Parameters);
@@ -399,22 +226,24 @@ internal sealed class PostgresSoftDeleteBatchStore(
                 }
 
                 await PostgresBatchSweepEngine
-                    .ExecuteConfirmedStepsAsync(
+                    .LogConfirmedRowsAndExecuteStepsAsync(
                         stepExecutor,
                         dbContext,
                         unitOfWork,
+                        cohortSchema,
                         entity,
                         RetentionStrategy.SoftDelete,
                         runId,
                         scopedTenantId,
                         asOf,
-                        loadedEntities,
                         confirmedKeys,
+                        static key => key,
+                        loadedEntities,
                         ct
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedKeys.Length, held);
+                return new BatchMutationResult(confirmedKeys.Length, classification.HeldCount);
             },
             cancellationToken
         );
@@ -426,25 +255,20 @@ internal sealed class PostgresSoftDeleteBatchStore(
         string cohortSchema,
         Guid runId,
         DateTimeOffset asOf,
-        TimeZoneInfo timeZone,
         SoftDeleteEntityWorkItem item,
         Guid? scopedTenantId,
         CancellationToken cancellationToken
     )
     {
         var entity = item.Entity;
-        if (
-            entity.TptHierarchy is not { } hierarchy
-            || entity.Schema is null
-            || entity.TableName is null
-        )
+        var hierarchy = entity.TptHierarchy
+            ?? throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing TPT hierarchy metadata."
+            );
+        if (entity.Schema is null || entity.TableName is null)
         {
-            return Task.FromResult(
-                PostgresBatchSweepEngine.ZeroCount(
-                    entity,
-                    RetentionStrategy.SoftDelete,
-                    scopedTenantId
-                )
+            throw new InvalidOperationException(
+                $"Entity '{entity.EntityType.Name}' is missing schema or table metadata."
             );
         }
 
@@ -460,7 +284,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
             hierarchy,
             item.MarkerPropertyName,
             item.Assignments,
-            timeZone
+            item.TimeZone
         );
 
         var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(
@@ -468,49 +292,13 @@ internal sealed class PostgresSoftDeleteBatchStore(
             tableAlias: plan.MarkerAlias
         );
         var eligibility = new EligibilityPredicate(
-            WinSql: notSoftDeleted.Sql,
-            LockedSql: notSoftDeleted.Sql,
+            Sql: notSoftDeleted.Sql,
             CreateParameter: notSoftDeleted.Parameter is { } markerParam
                 ? () => markerParam.Clone()
                 : null
         );
 
-        var pkColumns = entity.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
-
-        var activeHoldExists = holdSqlContract.ActiveHoldExistsPredicate(
-            cohortSchema,
-            "entityId",
-            "locked.__cohort_record_key",
-            "asOf"
-        );
-
-        var classifySql = $"""
-            WITH locked AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@lockedTableOids, @lockedCtids, @lockedKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            classified AS (
-                SELECT locked.row_tableoid,
-                       locked.row_ctid,
-                       locked.__cohort_record_key,
-                       {activeHoldExists} AS __cohort_is_held
-                FROM locked
-            )
-            SELECT
-                c.__cohort_is_held,
-                c.__cohort_record_key,
-                {plan.OwningPkOnTList}
-            FROM classified c
-            LEFT JOIN {plan.QualifiedOwningTable} t
-              ON NOT c.__cohort_is_held
-             AND t.tableoid = c.row_tableoid
-             AND t.ctid = c.row_ctid;
-            """;
 
         return PostgresBatchSweepEngine.ExecuteTptEntityAsync(
             dbContext,
@@ -518,6 +306,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
             options,
             cohortSchema,
             entity,
+            hierarchy,
             RetentionStrategy.SoftDelete,
             plan,
             scopedTenantId,
@@ -526,66 +315,26 @@ internal sealed class PostgresSoftDeleteBatchStore(
             eligibility,
             executeStatement2Async: async (unitOfWork, s1, ct) =>
             {
-                long held = 0;
-                var unheldRows = new List<TptUnheldRow>(s1.LockedCtids.Length);
-
                 // Statement 2a runs in its own statement after Statement 1's FOR UPDATE locks are
                 // held so READ COMMITTED takes a fresh snapshot and sees any PlaceHold committed
                 // before locking.
-                await using (
-                    var classifyCmd = new NpgsqlCommand(
-                        classifySql,
-                        unitOfWork.Connection,
-                        unitOfWork.Transaction
+                var classification = await PostgresBatchSweepEngine
+                    .ClassifyLockedRowsAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        entity.EntityId,
+                        asOfUtc,
+                        s1,
+                        holdSqlContract,
+                        plan.QualifiedOwningTable,
+                        pkColumns: entity.PrimaryKeyColumns,
+                        cancellationToken: ct
                     )
-                )
+                    .ConfigureAwait(false);
+
+                if (classification.EligibleRows.Count == 0)
                 {
-                    PostgresBatchSweepEngine.AddLockedRowArrayParameters(
-                        classifyCmd,
-                        s1.LockedTableOids,
-                        s1.LockedCtids,
-                        s1.LockedKeys
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("entityId", NpgsqlDbType.Uuid)
-                        {
-                            Value = entity.EntityId,
-                        }
-                    );
-                    classifyCmd.Parameters.Add(
-                        new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
-                    );
-
-                    await using var reader = await classifyCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        if (reader.GetBoolean(0))
-                        {
-                            held++;
-                            continue;
-                        }
-
-                        if (reader.IsDBNull(2))
-                        {
-                            continue;
-                        }
-
-                        var recordKey = reader.GetString(1);
-                        var rowPkValues = new object[pkCount];
-                        for (var i = 0; i < pkCount; i++)
-                        {
-                            rowPkValues[i] = reader.GetValue(2 + i);
-                        }
-
-                        unheldRows.Add(new TptUnheldRow(recordKey, rowPkValues));
-                    }
-                }
-
-                if (unheldRows.Count == 0)
-                {
-                    return new BatchMutationResult(0, held);
+                    return new BatchMutationResult(0, classification.HeldCount);
                 }
 
                 var loadedEntities = await PostgresBatchSweepEngine
@@ -595,7 +344,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                         unitOfWork,
                         entity.EntityType,
                         hasSteps,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => (row.RecordKey, row.PkValues),
                         ct
                     )
@@ -605,7 +354,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     .ExecuteMultiTableTptWithSavepointAsync(
                         unitOfWork,
                         groupedUpdates.Length,
-                        unheldRows,
+                        classification.EligibleRows,
                         static row => row.RecordKey,
                         (tableIndex, rows, token) =>
                         {
@@ -655,7 +404,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                return new BatchMutationResult(confirmedRows.Count, held);
+                return new BatchMutationResult(confirmedRows.Count, classification.HeldCount);
             },
             cancellationToken
         );

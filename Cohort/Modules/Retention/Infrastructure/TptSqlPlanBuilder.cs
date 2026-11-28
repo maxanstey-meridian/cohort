@@ -5,6 +5,13 @@ using Cohort.Modules.Retention.Application;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+internal enum TptTableRole
+{
+    Owning = 0,
+    Ancestor = 1,
+    OwnedDescendant = 2,
+}
+
 internal sealed record TptSqlPlan(
     string QualifiedOwningTable,
     string[] QuotedPkOnT,
@@ -41,9 +48,6 @@ internal static class TptSqlPlanBuilder
         string? markerPropertyName = null
     )
     {
-        ArgumentNullException.ThrowIfNull(entity);
-        ArgumentNullException.ThrowIfNull(hierarchy);
-
         var qualifiedOwningTable = PostgresBatchSweepEngine.QualifyTable(
             entity.Schema!,
             entity.TableName!
@@ -178,22 +182,25 @@ internal static class TptSqlPlanBuilder
         );
     }
 
-    internal static string ResolveTptTableAlias(
+    internal static bool TryResolveTptTable(
         RetainedEntityMetadata entity,
         TptHierarchyMetadata hierarchy,
         string? schema,
-        string? tableName
+        string? tableName,
+        out TptTableRole role,
+        out int index,
+        out string alias
     )
     {
-        ArgumentNullException.ThrowIfNull(entity);
-        ArgumentNullException.ThrowIfNull(hierarchy);
-
         if (
             string.Equals(schema, entity.Schema, StringComparison.Ordinal)
             && string.Equals(tableName, entity.TableName, StringComparison.Ordinal)
         )
         {
-            return "t";
+            role = TptTableRole.Owning;
+            index = -1;
+            alias = "t";
+            return true;
         }
 
         for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
@@ -204,8 +211,54 @@ internal static class TptSqlPlanBuilder
                 && string.Equals(tableName, ancestor.TableName, StringComparison.Ordinal)
             )
             {
-                return $"a{i.ToString(CultureInfo.InvariantCulture)}";
+                role = TptTableRole.Ancestor;
+                index = i;
+                alias = $"a{i.ToString(CultureInfo.InvariantCulture)}";
+                return true;
             }
+        }
+
+        for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
+        {
+            var descendant = hierarchy.OwnedDescendantTables[j];
+            if (
+                string.Equals(schema, descendant.Schema, StringComparison.Ordinal)
+                && string.Equals(tableName, descendant.TableName, StringComparison.Ordinal)
+            )
+            {
+                role = TptTableRole.OwnedDescendant;
+                index = j;
+                alias = $"d{j.ToString(CultureInfo.InvariantCulture)}";
+                return true;
+            }
+        }
+
+        role = default;
+        index = -1;
+        alias = string.Empty;
+        return false;
+    }
+
+    internal static string ResolveTptTableAlias(
+        RetainedEntityMetadata entity,
+        TptHierarchyMetadata hierarchy,
+        string? schema,
+        string? tableName
+    )
+    {
+        if (
+            TryResolveTptTable(
+                entity,
+                hierarchy,
+                schema,
+                tableName,
+                out var role,
+                out _,
+                out var alias
+            ) && role is TptTableRole.Owning or TptTableRole.Ancestor
+        )
+        {
+            return alias;
         }
 
         throw new InvalidOperationException(
@@ -221,42 +274,20 @@ internal static class TptSqlPlanBuilder
         out int? ownedDescendantIndex
     )
     {
-        ArgumentNullException.ThrowIfNull(entity);
-        ArgumentNullException.ThrowIfNull(hierarchy);
-
         if (
-            string.Equals(schema, entity.Schema, StringComparison.Ordinal)
-            && string.Equals(tableName, entity.TableName, StringComparison.Ordinal)
+            TryResolveTptTable(
+                entity,
+                hierarchy,
+                schema,
+                tableName,
+                out var role,
+                out var index,
+                out var alias
+            )
         )
         {
-            ownedDescendantIndex = null;
-            return "t";
-        }
-
-        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
-        {
-            var ancestor = hierarchy.AncestorTables[i];
-            if (
-                string.Equals(schema, ancestor.Schema, StringComparison.Ordinal)
-                && string.Equals(tableName, ancestor.TableName, StringComparison.Ordinal)
-            )
-            {
-                ownedDescendantIndex = null;
-                return $"a{i.ToString(CultureInfo.InvariantCulture)}";
-            }
-        }
-
-        for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
-        {
-            var descendant = hierarchy.OwnedDescendantTables[j];
-            if (
-                string.Equals(schema, descendant.Schema, StringComparison.Ordinal)
-                && string.Equals(tableName, descendant.TableName, StringComparison.Ordinal)
-            )
-            {
-                ownedDescendantIndex = j;
-                return $"d{j.ToString(CultureInfo.InvariantCulture)}";
-            }
+            ownedDescendantIndex = role == TptTableRole.OwnedDescendant ? index : null;
+            return alias;
         }
 
         throw new InvalidOperationException(
@@ -270,8 +301,6 @@ internal static class TptSqlPlanBuilder
         string propertyName
     )
     {
-        ArgumentNullException.ThrowIfNull(target);
-        ArgumentNullException.ThrowIfNull(entity);
         ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
 
         if (
@@ -313,9 +342,6 @@ internal static class TptSqlPlanBuilder
         SortedSet<int> referencedDescendants
     )
     {
-        ArgumentNullException.ThrowIfNull(hierarchy);
-        ArgumentNullException.ThrowIfNull(referencedDescendants);
-
         var result = new SortedSet<int>(referencedDescendants);
         var queue = new Queue<(string Schema, string Table)>();
         foreach (var idx in referencedDescendants)
@@ -376,8 +402,6 @@ internal static class TptSqlPlanBuilder
         string targetTable
     )
     {
-        ArgumentNullException.ThrowIfNull(entity);
-
         if (SchemaTableComparer.Equals(targetSchema, targetTable, owningSchema, owningTable))
         {
             return ("p", string.Empty);
@@ -388,43 +412,27 @@ internal static class TptSqlPlanBuilder
             return null;
         }
 
-        PhysicalTableTarget? matched = null;
-        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
-        {
-            var ancestor = hierarchy.AncestorTables[i];
-            if (
-                SchemaTableComparer.Equals(
-                    targetSchema,
-                    targetTable,
-                    ancestor.Schema,
-                    ancestor.TableName
-                )
+        if (
+            !TryResolveTptTable(
+                entity,
+                hierarchy,
+                targetSchema,
+                targetTable,
+                out var role,
+                out var index,
+                out _
             )
-            {
-                matched = ancestor;
-                break;
-            }
+        )
+        {
+            return null;
         }
 
-        if (matched is null)
+        var matched = role switch
         {
-            for (var i = 0; i < hierarchy.OwnedDescendantTables.Count; i++)
-            {
-                var owned = hierarchy.OwnedDescendantTables[i];
-                if (
-                    SchemaTableComparer.Equals(
-                        targetSchema,
-                        targetTable,
-                        owned.Schema,
-                        owned.TableName
-                    )
-                )
-                {
-                    matched = owned;
-                    break;
-                }
-            }
-        }
+            TptTableRole.Ancestor => hierarchy.AncestorTables[index],
+            TptTableRole.OwnedDescendant => hierarchy.OwnedDescendantTables[index],
+            _ => null,
+        };
 
         if (matched is null)
         {

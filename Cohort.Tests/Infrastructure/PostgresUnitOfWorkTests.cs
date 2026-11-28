@@ -1,12 +1,17 @@
 using System.Data;
+using System.Diagnostics;
 using System.Globalization;
 using System.Transactions;
+using Cohort.Domain;
+using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql;
@@ -1205,6 +1210,312 @@ public sealed class PostgresUnitOfWorkTests(
         pObjToStr.Should().BeNull();
     }
 
+    [Fact]
+    public async Task PostgresRetentionRunLedger_AutoCommitsWithoutCallerTx_EnlistsInCallerTx_AndRejectsInvalidStrategy()
+    {
+        await using var db = await CreateTestDatabaseAsync();
+        await using (var setupConn = new NpgsqlConnection(db.MigratorConnectionString))
+        {
+            await setupConn.OpenAsync();
+            await ExecuteNonQueryAsync(
+                setupConn,
+                null,
+                """
+                CREATE TABLE public.retention_runs (
+                    run_id uuid PRIMARY KEY,
+                    tenant_id uuid NULL,
+                    run_kind text NOT NULL,
+                    status text NOT NULL,
+                    started_at timestamptz NOT NULL,
+                    completed_at timestamptz NULL
+                );
+
+                CREATE TABLE public.retention_run_entity_summaries (
+                    run_id uuid NOT NULL,
+                    entity_id uuid NOT NULL,
+                    category text NOT NULL,
+                    strategy text NOT NULL,
+                    affected bigint NOT NULL,
+                    held bigint NOT NULL,
+                    blocked bigint NOT NULL,
+                    deferred bigint NOT NULL,
+                    null_anchor bigint NOT NULL
+                );
+                """
+            );
+        }
+
+        var entityId = Guid.NewGuid();
+        var tenantId = Guid.NewGuid();
+        var entity = new RetainedEntityMetadata(
+            EntityType: typeof(StrongTenantId),
+            EntityId: entityId,
+            Category: "ledger-test",
+            TableName: "uow_items",
+            Schema: "public",
+            PrimaryKeyColumns: [new ColumnMetadata("id", typeof(Guid), "uuid", null)],
+            AnchorColumn: new ColumnMetadata("due_at", typeof(DateTimeOffset), "timestamptz", null),
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            MappingKind: EntityMappingKind.Plain,
+            PhysicalTables: [],
+            TphFilter: null,
+            TptHierarchy: null,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
+        );
+
+        var sweepCount = new EntitySweepCount(
+            EntityType: typeof(StrongTenantId),
+            Category: "ledger-test",
+            TenantId: tenantId,
+            Strategy: RetentionStrategy.SoftDelete,
+            Affected: 3,
+            HeldCount: 1,
+            SkippedCount: 0,
+            NullAnchorCount: 0,
+            RetainedCount: 4,
+            DeferredCount: 1,
+            BlockedCount: 2
+        );
+
+        var now = new DateTimeOffset(2026, 6, 15, 10, 0, 0, TimeSpan.Zero);
+
+        // 1. Auto-commit path (no active caller transaction): commits without BEGIN/COMMIT.
+        var capture = new StatementLogCapture(postgres);
+        var capturedConnString = capture.BuildCapturedConnectionString(db.MigratorConnectionString);
+        Guid completedRunId;
+        Guid failedRunId;
+        var cohortOptions = new CohortOptionsBuilder().Build();
+
+        await using (var autoCommitContext = CreateDbContext(capturedConnString))
+        {
+            var ledger = new PostgresRetentionRunLedger(
+                new FixedDbContextAccessor(autoCommitContext),
+                cohortOptions
+            );
+
+            completedRunId = await ledger.BeginRunAsync("public", tenantId, "sweep", now);
+            await ledger.RecordEntitySummaryAsync("public", completedRunId, entity, sweepCount);
+            await ledger.CompleteRunAsync("public", completedRunId, now.AddMinutes(1));
+
+            failedRunId = await ledger.BeginRunAsync("public", null, "erasure", now.AddMinutes(2));
+            await ledger.FailRunAsync("public", failedRunId, now.AddMinutes(3));
+        }
+
+        var statements = await capture.ReadStatementsAsync();
+        statements.Should().Contain(s => s.Contains("INSERT INTO \"public\".\"retention_runs\""));
+        statements
+            .Should()
+            .Contain(s => s.Contains("INSERT INTO \"public\".\"retention_run_entity_summaries\""));
+        statements.Should().Contain(s => s.Contains("UPDATE \"public\".\"retention_runs\""));
+        statements
+            .Should()
+            .NotContain(s =>
+                s.TrimStart().StartsWith("BEGIN", StringComparison.OrdinalIgnoreCase)
+                || s.TrimStart().StartsWith("COMMIT", StringComparison.OrdinalIgnoreCase)
+                || s.TrimStart().StartsWith("SAVEPOINT", StringComparison.OrdinalIgnoreCase)
+                || s.Contains("SET LOCAL lock_timeout", StringComparison.OrdinalIgnoreCase)
+            );
+
+        var committedRuns = await ReadRunStatusesAsync(db.MigratorConnectionString);
+        committedRuns.Should().ContainKey(completedRunId).WhoseValue.Should().Be("completed");
+        committedRuns.Should().ContainKey(failedRunId).WhoseValue.Should().Be("failed");
+
+        var summaryStrategies = await ReadSummaryStrategiesAsync(db.MigratorConnectionString);
+        summaryStrategies.Should().ContainKey(completedRunId).WhoseValue.Should().Be("soft_delete");
+
+        // 2. Active caller transaction: enlists and rolls back with caller, or commits with caller.
+        Guid rolledBackRunId;
+        await using (var txContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            var ledger = new PostgresRetentionRunLedger(
+                new FixedDbContextAccessor(txContext),
+                cohortOptions
+            );
+
+            await using var efTx = await txContext.Database.BeginTransactionAsync();
+            rolledBackRunId = await ledger.BeginRunAsync("public", tenantId, "sweep", now);
+            await ledger.RecordEntitySummaryAsync("public", rolledBackRunId, entity, sweepCount);
+            await ledger.CompleteRunAsync("public", rolledBackRunId, now.AddMinutes(1));
+
+            (await ReadRunStatusesAsync(db.MigratorConnectionString))
+                .Should()
+                .NotContainKey(rolledBackRunId);
+
+            await efTx.RollbackAsync();
+        }
+
+        (await ReadRunStatusesAsync(db.MigratorConnectionString))
+            .Should()
+            .NotContainKey(rolledBackRunId);
+        (await ReadSummaryStrategiesAsync(db.MigratorConnectionString))
+            .Should()
+            .NotContainKey(rolledBackRunId);
+
+        Guid callerCommittedRunId;
+        await using (var txContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            var ledger = new PostgresRetentionRunLedger(
+                new FixedDbContextAccessor(txContext),
+                cohortOptions
+            );
+
+            await using var efTx = await txContext.Database.BeginTransactionAsync();
+            callerCommittedRunId = await ledger.BeginRunAsync("public", tenantId, "sweep", now);
+            await ledger.FailRunAsync("public", callerCommittedRunId, now.AddMinutes(1));
+            await efTx.CommitAsync();
+        }
+
+        (await ReadRunStatusesAsync(db.MigratorConnectionString))
+            .Should()
+            .ContainKey(callerCommittedRunId)
+            .WhoseValue.Should()
+            .Be("failed");
+
+        // 3. Undefined RetentionStrategy enum value throws UnreachableException.
+        await using (var invalidContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            var ledger = new PostgresRetentionRunLedger(
+                new FixedDbContextAccessor(invalidContext),
+                cohortOptions
+            );
+            var invalidCount = sweepCount with { Strategy = (RetentionStrategy)999 };
+
+            await FluentActions
+                .Awaiting(() =>
+                    ledger.RecordEntitySummaryAsync("public", completedRunId, entity, invalidCount)
+                )
+                .Should()
+                .ThrowAsync<UnreachableException>();
+        }
+    }
+
+    [Fact]
+    public void TptSqlPlanBuilder_TryResolveTptTable_ResolvesOwningAncestorOwnedDescendantAndMissing()
+    {
+        var pkCol = new ColumnMetadata("id", typeof(Guid), "uuid", null);
+        var anchorCol = new ColumnMetadata("due_at", typeof(DateTimeOffset), "timestamptz", null);
+        var ancestor = new PhysicalTableTarget("public", "base_items", [pkCol], anchorCol, null);
+        var descendant = new PhysicalTableTarget("public", "child_items", [pkCol], null, null);
+        var hierarchy = new TptHierarchyMetadata(
+            AncestorTables: [ancestor],
+            OwnedDescendantTables: [descendant],
+            ExcludedSubtypeTables: [],
+            InheritanceLinks: [],
+            AnchorTableIndex: 0,
+            TenantTableIndex: null
+        );
+        var entity = new RetainedEntityMetadata(
+            EntityType: typeof(StrongTenantId),
+            EntityId: Guid.NewGuid(),
+            Category: "tpt-test",
+            TableName: "mid_items",
+            Schema: "public",
+            PrimaryKeyColumns: [pkCol],
+            AnchorColumn: anchorCol,
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            MappingKind: EntityMappingKind.Tpt,
+            PhysicalTables: [ancestor, descendant],
+            TphFilter: null,
+            TptHierarchy: hierarchy,
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
+        );
+
+        TptSqlPlanBuilder
+            .TryResolveTptTable(
+                entity,
+                hierarchy,
+                "public",
+                "mid_items",
+                out var ownRole,
+                out var ownIdx,
+                out var ownAlias
+            )
+            .Should()
+            .BeTrue();
+        ownRole.Should().Be(TptTableRole.Owning);
+        ownIdx.Should().Be(-1);
+        ownAlias.Should().Be("t");
+
+        TptSqlPlanBuilder
+            .TryResolveTptTable(
+                entity,
+                hierarchy,
+                "public",
+                "base_items",
+                out var ancRole,
+                out var ancIdx,
+                out var ancAlias
+            )
+            .Should()
+            .BeTrue();
+        ancRole.Should().Be(TptTableRole.Ancestor);
+        ancIdx.Should().Be(0);
+        ancAlias.Should().Be("a0");
+
+        TptSqlPlanBuilder
+            .TryResolveTptTable(
+                entity,
+                hierarchy,
+                "public",
+                "child_items",
+                out var descRole,
+                out var descIdx,
+                out var descAlias
+            )
+            .Should()
+            .BeTrue();
+        descRole.Should().Be(TptTableRole.OwnedDescendant);
+        descIdx.Should().Be(0);
+        descAlias.Should().Be("d0");
+
+        TptSqlPlanBuilder
+            .TryResolveTptTable(
+                entity,
+                hierarchy,
+                "public",
+                "other_items",
+                out _,
+                out var missIdx,
+                out var missAlias
+            )
+            .Should()
+            .BeFalse();
+        missIdx.Should().Be(-1);
+        missAlias.Should().BeEmpty();
+
+        // ResolveTptTableAlias excludes OwnedDescendant; ResolveTptSubjectTableAlias accepts it.
+        FluentActions
+            .Invoking(() =>
+                TptSqlPlanBuilder.ResolveTptTableAlias(entity, hierarchy, "public", "child_items")
+            )
+            .Should()
+            .Throw<InvalidOperationException>();
+
+        TptSqlPlanBuilder
+            .ResolveTptSubjectTableAlias(
+                entity,
+                hierarchy,
+                "public",
+                "child_items",
+                out var ownedDescendantIdx
+            )
+            .Should()
+            .Be("d0");
+        ownedDescendantIdx.Should().Be(0);
+    }
+
     private async Task<TestPostgresDatabase> CreateTestDatabaseAsync()
     {
         var db = await postgres.CreateDatabaseAsync();
@@ -1282,6 +1593,55 @@ public sealed class PostgresUnitOfWorkTests(
     {
         await using var cmd = new NpgsqlCommand(sql, connection, transaction);
         await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<Dictionary<Guid, string>> ReadRunStatusesAsync(
+        string connectionString
+    )
+    {
+        var result = new Dictionary<Guid, string>();
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT run_id, status FROM public.retention_runs;",
+            conn
+        );
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            result[reader.GetGuid(0)] = reader.GetString(1);
+        }
+
+        return result;
+    }
+
+    private static async Task<Dictionary<Guid, string>> ReadSummaryStrategiesAsync(
+        string connectionString
+    )
+    {
+        var result = new Dictionary<Guid, string>();
+        await using var conn = new NpgsqlConnection(connectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT run_id, strategy FROM public.retention_run_entity_summaries;",
+            conn
+        );
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            result[reader.GetGuid(0)] = reader.GetString(1);
+        }
+
+        return result;
+    }
+
+    private sealed class FixedDbContextAccessor(DbContext dbContext) : ICohortDbContextAccessor
+    {
+        public DbContext GetRequiredDbContext() => dbContext;
+
+        public IDbContextOptions? GetDbContextOptions() => null;
+
+        public DbContext? TryGetDbContext() => dbContext;
     }
 
     private sealed class ScratchDbContext(DbContextOptions<ScratchDbContext> options)

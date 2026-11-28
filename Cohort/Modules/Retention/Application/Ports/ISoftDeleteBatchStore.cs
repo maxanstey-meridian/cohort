@@ -5,12 +5,11 @@ namespace Cohort.Modules.Retention.Application.Ports;
 
 internal sealed record SoftDeleteEntityWorkItem(
     RetainedEntityMetadata Entity,
-    RetentionRule Rule,
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
     string MarkerPropertyName,
     IReadOnlyList<ColumnAssignment> Assignments,
-    TimeZoneInfo? TimeZone = null
+    TimeZoneInfo TimeZone
 );
 
 internal interface ISoftDeleteBatchStore

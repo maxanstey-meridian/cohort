@@ -162,7 +162,6 @@ internal sealed class RetentionErasureService(
                             if (
                                 AnonymiseWorkItemBuilder.TryBuild(
                                     entity,
-                                    rule,
                                     legalMinCutoffUtc,
                                     legalMinCutoffDate,
                                     scopedTenantId,
@@ -186,7 +185,6 @@ internal sealed class RetentionErasureService(
                                 new PurgeRetentionWorkItem(
                                     new PurgeEntityWorkItem(
                                         entity,
-                                        rule,
                                         legalMinCutoffUtc,
                                         legalMinCutoffDate,
                                         BlockingPaths: [],

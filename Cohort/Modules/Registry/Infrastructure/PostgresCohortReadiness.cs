@@ -646,7 +646,8 @@ internal sealed class PostgresCohortReadiness(
                 var functionsSql = CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql(
                     cohortSchema
                 );
-                await ExecuteNonQueryAsync(
+                await PostgresUnitOfWork
+                    .ExecuteNonQueryAsync(
                         uow.Connection,
                         uow.Transaction,
                         functionsSql,
@@ -664,7 +665,8 @@ internal sealed class PostgresCohortReadiness(
                     target.Schema,
                     cohortSchema
                 );
-                await ExecuteNonQueryAsync(
+                await PostgresUnitOfWork
+                    .ExecuteNonQueryAsync(
                         uow.Connection,
                         uow.Transaction,
                         triggerSql,
@@ -710,17 +712,6 @@ internal sealed class PostgresCohortReadiness(
                 $"Failed to install Cohort hold-guard objects for '{currentTarget}' (SQLSTATE {ex.SqlState}): {ex.MessageText}",
             ]);
         }
-    }
-
-    private static async Task ExecuteNonQueryAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        string sql,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var cmd = new NpgsqlCommand(sql, connection, transaction);
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private readonly record struct CacheKey(

@@ -11,7 +11,6 @@ internal static class AnonymiseWorkItemBuilder
 {
     internal static bool TryBuild(
         RetainedEntityMetadata entity,
-        RetentionRule rule,
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? scopedTenantId,
@@ -115,7 +114,6 @@ internal static class AnonymiseWorkItemBuilder
 
         workItem = new AnonymiseEntityWorkItem(
             entity,
-            rule,
             effectiveCutoffUtc,
             effectiveCutoffDate,
             anonymisedAtPropertyName,

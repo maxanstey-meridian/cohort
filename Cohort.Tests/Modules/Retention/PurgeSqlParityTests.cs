@@ -4477,7 +4477,7 @@ public sealed class PurgeSqlParityTests(
                 runId,
                 tenantId: null,
                 asOf,
-                new PurgeEntityWorkItem(entity, rule, cutoffUtc, cutoffDate, BlockingPaths: [])
+                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingPaths: [])
             );
 
             count.Affected.Should().Be(1);
@@ -4607,7 +4607,7 @@ public sealed class PurgeSqlParityTests(
                 runId,
                 tenantId: null,
                 asOf,
-                new PurgeEntityWorkItem(entity, rule, cutoffUtc, cutoffDate, BlockingPaths: [])
+                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingPaths: [])
             );
 
             count.Affected.Should().Be(2);

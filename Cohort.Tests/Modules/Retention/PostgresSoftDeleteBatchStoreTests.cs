@@ -1111,7 +1111,12 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             runId,
             null,
             lateUtcAsOf,
-            CreateWorkItem(dateFlagEntity, dateFlagWriter.MarkerPropertyName, dateFlagAssignments)
+            CreateWorkItem(
+                dateFlagEntity,
+                dateFlagWriter.MarkerPropertyName,
+                dateFlagAssignments,
+                timeZone: tokyoTz
+            )
         );
         dateFlagCount.Affected.Should().Be(1);
 
@@ -1532,12 +1537,11 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
     ) =>
         new(
             entity,
-            new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete),
             _cutoff,
             _cutoffDate,
             markerPropertyName,
             assignments,
-            timeZone
+            timeZone ?? TimeZoneInfo.Utc
         );
 
     private static async Task ExecuteSqlAsync(string connectionString, string sql)

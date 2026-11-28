@@ -17,7 +17,8 @@ namespace Cohort.Domain;
 /// </param>
 /// <param name="RetainedCount">The number of rows not yet due for retirement.</param>
 /// <param name="DeferredCount">
-/// The number of rows deferred by a foreign-key dependency cycle or ordering constraint.
+/// The number of batches or table passes deferred due to a lock timeout, deadlock, or
+/// serialization conflict.
 /// </param>
 /// <param name="BlockedCount">
 /// The number of rows blocked by referencing rows under a restricting foreign key or by a protected

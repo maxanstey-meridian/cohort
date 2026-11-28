@@ -110,7 +110,6 @@ internal sealed class RetentionSweepService(
                                     new PurgeRetentionWorkItem(
                                         new PurgeEntityWorkItem(
                                             entity,
-                                            rule,
                                             effectiveCutoffUtc,
                                             effectiveCutoffDate,
                                             BlockingPaths: []
@@ -123,7 +122,6 @@ internal sealed class RetentionSweepService(
                                 if (
                                     TryBuildSoftDeleteWorkItem(
                                         entity,
-                                        rule,
                                         effectiveCutoffUtc,
                                         effectiveCutoffDate,
                                         scopedTenantId,
@@ -145,7 +143,6 @@ internal sealed class RetentionSweepService(
                                 if (
                                     AnonymiseWorkItemBuilder.TryBuild(
                                         entity,
-                                        rule,
                                         effectiveCutoffUtc,
                                         effectiveCutoffDate,
                                         scopedTenantId,
@@ -206,7 +203,6 @@ internal sealed class RetentionSweepService(
 
     private bool TryBuildSoftDeleteWorkItem(
         RetainedEntityMetadata entity,
-        RetentionRule rule,
         DateTimeOffset effectiveCutoffUtc,
         DateOnly effectiveCutoffDate,
         Guid? scopedTenantId,
@@ -289,7 +285,6 @@ internal sealed class RetentionSweepService(
 
         workItem = new SoftDeleteEntityWorkItem(
             entity,
-            rule,
             effectiveCutoffUtc,
             effectiveCutoffDate,
             writer.MarkerPropertyName,

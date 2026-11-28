@@ -11,7 +11,6 @@ internal sealed record ErasureFilter(
 
 internal sealed record PurgeEntityWorkItem(
     RetainedEntityMetadata Entity,
-    RetentionRule Rule,
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
     IReadOnlyList<BlockingForeignKeyPath> BlockingPaths,

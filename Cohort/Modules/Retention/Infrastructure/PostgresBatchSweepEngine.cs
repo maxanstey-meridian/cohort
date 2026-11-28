@@ -97,7 +97,7 @@ internal sealed record SweepRowSource(
         Guid? scopedTenantId
     )
     {
-        var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
+        var qualifiedTable = PostgresRowLocatorSql.QualifyTable(target.Schema, target.TableName);
         var pkColumns = target.PrimaryKeyColumns;
         var pkCount = pkColumns.Count;
         var quotedPkCols = new string[pkCount];
@@ -1150,13 +1150,13 @@ internal static class PostgresBatchSweepEngine
             {
                 var desc = tptHierarchy.OwnedDescendantTables[descIdx];
                 var descAlias = $"d{descIdx.ToString(CultureInfo.InvariantCulture)}";
-                var joinCond = TptSqlPlanBuilder.BuildTptPkJoin(
+                var joinCond = PostgresRowLocatorSql.BuildTptPkJoin(
                     descAlias,
                     desc.PrimaryKeyColumns,
                     rowSource.QuotedPkOnT
                 );
                 joins.Add(
-                    $"LEFT JOIN {QualifyTable(desc.Schema, desc.TableName)} {descAlias} ON {joinCond}"
+                    $"LEFT JOIN {PostgresRowLocatorSql.QualifyTable(desc.Schema, desc.TableName)} {descAlias} ON {joinCond}"
                 );
             }
 
@@ -1230,40 +1230,12 @@ internal static class PostgresBatchSweepEngine
     internal static string BuildTphDiscriminatorPredicate(
         TphFilterMetadata filter,
         string? aliasPrefix
-    )
-    {
-        var quotedDisc = CohortHoldGuardSql.QuoteIdentifier(filter.DiscriminatorColumn.ColumnName);
-        var qualifiedDisc = aliasPrefix is null ? quotedDisc : $"{aliasPrefix}.{quotedDisc}";
-        var paramNames = new string[filter.IncludedDiscriminatorValues.Count];
-        for (var i = 0; i < filter.IncludedDiscriminatorValues.Count; i++)
-        {
-            paramNames[i] = $"@disc{i.ToString(CultureInfo.InvariantCulture)}";
-        }
-
-        return $"{qualifiedDisc} IN ({string.Join(", ", paramNames)})";
-    }
+    ) => PostgresRowLocatorSql.BuildTphDiscriminatorPredicate(filter, aliasPrefix);
 
     internal static void AddTphDiscriminatorParameters(
         NpgsqlCommand cmd,
         TphFilterMetadata? tphFilter
-    )
-    {
-        if (tphFilter is not { MatchesAllRows: false } filter)
-        {
-            return;
-        }
-
-        for (var i = 0; i < filter.IncludedDiscriminatorValues.Count; i++)
-        {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTypedParameter(
-                    filter.DiscriminatorColumn,
-                    $"disc{i.ToString(CultureInfo.InvariantCulture)}",
-                    filter.IncludedDiscriminatorValues[i]
-                )
-            );
-        }
-    }
+    ) => PostgresRowLocatorSql.AddTphDiscriminatorParameters(cmd, tphFilter);
 
     internal static string BuildKeysetPredicate(string[] pkExpressions, object[]? lastPkValues)
     {
@@ -1421,7 +1393,7 @@ internal static class PostgresBatchSweepEngine
         );
 
     internal static string QualifyTable(string schema, string table) =>
-        $"{CohortHoldGuardSql.QuoteIdentifier(schema)}.{CohortHoldGuardSql.QuoteIdentifier(table)}";
+        PostgresRowLocatorSql.QualifyTable(schema, table);
 
     private static async Task<Statement1Batch?> ExecuteStatement1Async(
         PostgresUnitOfWork unitOfWork,

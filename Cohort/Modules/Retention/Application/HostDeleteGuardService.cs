@@ -65,7 +65,7 @@ internal sealed class HostDeleteGuardService(
                         return;
                     }
 
-                    var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
+                    var timeZone = CohortTimeZone.Resolve(options.TimeZone);
                     var (fallbackSubtypesByEntityId, allPlanEntities) = DiscoverFallbackSubtypes(
                         distinctTargetEntities,
                         registry

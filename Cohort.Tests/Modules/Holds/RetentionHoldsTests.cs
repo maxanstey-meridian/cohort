@@ -1871,18 +1871,8 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             .Should()
             .Be("\"cohort_meta\".\"retention_holds\"");
 
-        contract
-            .ActiveHoldPredicate("h", "asOf")
-            .Should()
-            .Be(
-                "h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > LEAST(@asOf, clock_timestamp()))"
-            );
-        contract
-            .ActiveHoldPredicate("h", "@asOf")
-            .Should()
-            .Be(
-                "h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > LEAST(@asOf, clock_timestamp()))"
-            );
+        var expectedExistsSql =
+            "EXISTS (SELECT 1 FROM \"public\".\"retention_holds\" h WHERE h.entity_id = @entityId AND h.record_key = k.record_key AND h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > LEAST(@asOf, clock_timestamp())))";
 
         var existsSql = contract.ActiveHoldExistsPredicate(
             "public",
@@ -1890,11 +1880,12 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             "k.record_key",
             "asOf"
         );
-        existsSql
+        existsSql.Should().Be(expectedExistsSql);
+
+        contract
+            .ActiveHoldExistsPredicate("public", "@entityId", "k.record_key", "@asOf")
             .Should()
-            .Be(
-                "EXISTS (SELECT 1 FROM \"public\".\"retention_holds\" h WHERE h.entity_id = @entityId AND h.record_key = k.record_key AND h.removed_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > LEAST(@asOf, clock_timestamp())))"
-            );
+            .Be(expectedExistsSql);
 
         // Verify DI resolves IHoldSqlContract from Holds.Infrastructure (not Holds.Contracts) and
         // verify predicate semantics against real PostgreSQL for active, expiring-at-asOf,

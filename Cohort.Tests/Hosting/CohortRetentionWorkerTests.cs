@@ -759,9 +759,11 @@ public sealed class CohortRetentionWorkerTests
         var startUtc = new DateTimeOffset(2026, 6, 15, 0, 0, 0, TimeSpan.Zero);
         var clock = new ObservableFakeTimeProvider(startUtc);
         var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
 
         var services = new ServiceCollection();
         services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
         services.AddCohort<TenantedOnlyContext>(options =>
             options.SingleTenant().Schedule("0 0 31 2 *").TimeZone("UTC")
         );
@@ -780,6 +782,66 @@ public sealed class CohortRetentionWorkerTests
 
         clock.TimerRegistrations.Should().Be(0);
         recorder.CallsCount.Should().Be(0);
+        logger
+            .Entries.Should()
+            .ContainSingle(e =>
+                e.Level == LogLevel.Warning
+                && e.Message.Contains("0 0 31 2 *", StringComparison.Ordinal)
+            );
+    }
+
+    [Fact]
+    public async Task Logs_error_for_each_entity_failure_returned_by_sweep()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddCohort<TenantedOnlyContext>(options =>
+            options.SingleTenant().Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+        services.AddCohortWorker();
+
+        await using var provider = services.BuildServiceProvider();
+        await WithStartedWorkerAsync(provider, clock, recorder, async () =>
+        {
+            clock.Advance(TimeSpan.FromMinutes(6));
+            var first = await recorder.WaitForCallAsync(0, _timeout);
+            var timersBeforeRelease = clock.TimerRegistrations;
+            first.Release.TrySetResult(
+                new RetentionSweepResult(
+                    Guid.NewGuid(),
+                    startUtc,
+                    startUtc,
+                    [],
+                    [
+                        "No retention rule resolved for category 'audit' (entity 'AuditLog').",
+                        "SoftDelete writer returned no column assignments for entity 'Note'.",
+                    ]
+                )
+            );
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            var errors = logger.Entries.Where(e => e.Level == LogLevel.Error).ToList();
+            errors.Should().HaveCount(2);
+            errors[0].Message.Should().Contain("untenanted");
+            errors[0]
+                .Message.Should()
+                .Contain("No retention rule resolved for category 'audit' (entity 'AuditLog').");
+            errors[1].Message.Should().Contain("untenanted");
+            errors[1]
+                .Message.Should()
+                .Contain("SoftDelete writer returned no column assignments for entity 'Note'.");
+        });
     }
 
     private static async Task AssertDstPairAsync(

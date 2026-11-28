@@ -1553,6 +1553,311 @@ public sealed class PostgresUnitOfWorkTests(
         ownedDescendantIdx.Should().Be(0);
     }
 
+    [Fact]
+    public void ConvertProviderValueToModel_HandlesNullTemporalEnumsAndValueConverters()
+    {
+        var tsCol = new ColumnMetadata(
+            "occurred_at",
+            typeof(DateTime),
+            "timestamp without time zone",
+            null
+        );
+        var tstzCol = new ColumnMetadata(
+            "occurred_at",
+            typeof(DateTime),
+            "timestamp with time zone",
+            null
+        );
+
+        PostgresParameterBinder.ConvertProviderValueToModel(tsCol, null).Should().BeNull();
+        PostgresParameterBinder.ConvertProviderValueToModel(tsCol, DBNull.Value).Should().BeNull();
+
+        var utcInput = new DateTime(2026, 3, 15, 12, 30, 0, DateTimeKind.Utc);
+        var tsResult = (DateTime)
+            PostgresParameterBinder.ConvertProviderValueToModel(tsCol, utcInput)!;
+        tsResult.Kind.Should().Be(DateTimeKind.Unspecified);
+        tsResult.Should().Be(new DateTime(2026, 3, 15, 12, 30, 0, DateTimeKind.Unspecified));
+
+        var unspecifiedInput = new DateTime(2026, 3, 15, 12, 30, 0, DateTimeKind.Unspecified);
+        var tstzResult = (DateTime)
+            PostgresParameterBinder.ConvertProviderValueToModel(tstzCol, unspecifiedInput)!;
+        tstzResult.Kind.Should().Be(DateTimeKind.Utc);
+        tstzResult.Should().Be(utcInput);
+
+        var dtoInput = new DateTimeOffset(2026, 3, 15, 14, 30, 0, TimeSpan.FromHours(2));
+        var coercedTs = (DateTime)
+            PostgresParameterBinder.ConvertProviderValueToModel(tsCol, dtoInput)!;
+        coercedTs.Kind.Should().Be(DateTimeKind.Unspecified);
+        coercedTs.Should().Be(new DateTime(2026, 3, 15, 12, 30, 0, DateTimeKind.Unspecified));
+
+        var coercedTstz = (DateTime)
+            PostgresParameterBinder.ConvertProviderValueToModel(tstzCol, dtoInput)!;
+        coercedTstz.Kind.Should().Be(DateTimeKind.Utc);
+        coercedTstz.Should().Be(utcInput);
+
+        var enumCol = new ColumnMetadata("status", typeof(SampleStatus), "integer", null);
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(enumCol, 2)
+            .Should()
+            .Be(SampleStatus.Archived);
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(enumCol, SampleStatus.Active)
+            .Should()
+            .Be(SampleStatus.Active);
+
+        var strongIdConverter = new ValueConverter<StrongTenantId, Guid>(
+            v => v.Value,
+            v => new StrongTenantId(v)
+        );
+        var strongIdCol = new ColumnMetadata(
+            "tenant_id",
+            typeof(StrongTenantId),
+            "uuid",
+            strongIdConverter
+        );
+        var id = Guid.NewGuid();
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(strongIdCol, id)
+            .Should()
+            .Be(new StrongTenantId(id));
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(strongIdCol, new StrongTenantId(id))
+            .Should()
+            .Be(new StrongTenantId(id));
+
+        var enumStringConverter = new ValueConverter<SampleStatus, string>(
+            v => v.ToString(),
+            v => Enum.Parse<SampleStatus>(v)
+        );
+        var enumStringCol = new ColumnMetadata(
+            "status_name",
+            typeof(SampleStatus),
+            "text",
+            enumStringConverter
+        );
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(enumStringCol, "Archived")
+            .Should()
+            .Be(SampleStatus.Archived);
+
+        var wrappedDateConverter = new ValueConverter<DateOnly, DateTime>(
+            d => d.ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified),
+            dt => DateOnly.FromDateTime(dt)
+        );
+        var wrappedDateCol = new ColumnMetadata(
+            "due_on",
+            typeof(DateOnly),
+            "timestamp without time zone",
+            wrappedDateConverter
+        );
+        PostgresParameterBinder
+            .ConvertProviderValueToModel(wrappedDateCol, dtoInput)
+            .Should()
+            .Be(new DateOnly(2026, 3, 15));
+
+        var longCol = new ColumnMetadata("seq", typeof(long), "bigint", null);
+        PostgresParameterBinder.ConvertProviderValueToModel(longCol, 42).Should().Be(42L);
+    }
+
+    [Fact]
+    public void PostgresRowLocatorSql_BuildsSingleTableAndTptLockCommandsWithOptionalTenantProjection()
+    {
+        using var conn = new NpgsqlConnection();
+        var pkCol = new ColumnMetadata("id", typeof(int), "integer", null);
+        var tenantCol = new ColumnMetadata("tenant_id", typeof(Guid), "uuid", null);
+        var discCol = new ColumnMetadata("kind", typeof(string), "text", null);
+
+        var emptyTph = new TphFilterMetadata(discCol, MatchesAllRows: false, []);
+        PostgresRowLocatorSql
+            .BuildSingleTableRowLockCommand(
+                conn,
+                transaction: null,
+                "public",
+                "items",
+                [pkCol],
+                [7],
+                selectClause: "t.tableoid::text, t.ctid::text",
+                tenantColumn: tenantCol,
+                tenantId: null,
+                filterByTenant: false,
+                projectTenantColumn: true,
+                tphFilter: emptyTph
+            )
+            .Should()
+            .BeNull();
+
+        var activeTph = new TphFilterMetadata(discCol, MatchesAllRows: false, ["alpha", "beta"]);
+        using var singleCmd = PostgresRowLocatorSql.BuildSingleTableRowLockCommand(
+            conn,
+            transaction: null,
+            "public",
+            "items",
+            [pkCol],
+            [7],
+            selectClause: "t.tableoid::text, t.ctid::text",
+            tenantColumn: tenantCol,
+            tenantId: null,
+            filterByTenant: false,
+            projectTenantColumn: true,
+            tphFilter: activeTph
+        );
+
+        singleCmd.Should().NotBeNull();
+        singleCmd!
+            .CommandText.Should()
+            .Contain("SELECT t.tableoid::text, t.ctid::text, t.\"tenant_id\"")
+            .And.Contain("FROM \"public\".\"items\" t")
+            .And.Contain("t.\"id\" = @pk0")
+            .And.Contain("t.\"kind\" IN (@disc0, @disc1)")
+            .And.NotContain("@tenantId")
+            .And.Contain("FOR UPDATE OF t;");
+        singleCmd
+            .Parameters.Select(p => p.ParameterName)
+            .Should()
+            .BeEquivalentTo(["pk0", "disc0", "disc1"]);
+
+        var anchorCol = new ColumnMetadata(
+            "created_at",
+            typeof(DateTimeOffset),
+            "timestamptz",
+            null
+        );
+        var ancestor = new PhysicalTableTarget(
+            "public",
+            "base_items",
+            [pkCol],
+            anchorCol,
+            tenantCol
+        );
+        var excluded = new PhysicalTableTarget("public", "sub_items", [pkCol], anchorCol, null);
+        var tptEntity = new RetainedEntityMetadata(
+            EntityType: typeof(object),
+            EntityId: Guid.NewGuid(),
+            Category: "audit",
+            TableName: "child_items",
+            Schema: "public",
+            PrimaryKeyColumns: [pkCol],
+            AnchorColumn: anchorCol,
+            TenantColumn: tenantCol,
+            IsTenantless: false,
+            MappingKind: EntityMappingKind.Tpt,
+            PhysicalTables: [ancestor],
+            TphFilter: null,
+            TptHierarchy: new TptHierarchyMetadata(
+                AncestorTables: [ancestor],
+                OwnedDescendantTables: [],
+                ExcludedSubtypeTables: [excluded],
+                InheritanceLinks: [],
+                AnchorTableIndex: 0,
+                TenantTableIndex: 0
+            ),
+            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
+            AnonymiseMembers: [],
+            AnonymisedAtPropertyName: null,
+            ErasureSubjectColumns: []
+        );
+
+        using var tptCmd = PostgresRowLocatorSql.BuildTptRowLockCommand(
+            conn,
+            transaction: null,
+            tptEntity,
+            [7],
+            selectClause: "t.tableoid::text, t.ctid::text",
+            tenantId: null,
+            filterByTenant: false,
+            projectTenantColumn: true,
+            out var resolvedTenantCol
+        );
+
+        resolvedTenantCol.Should().Be(tenantCol);
+        tptCmd.Should().NotBeNull();
+        tptCmd!
+            .CommandText.Should()
+            .Contain("SELECT t.tableoid::text, t.ctid::text, a0.\"tenant_id\"")
+            .And.Contain("FROM \"public\".\"child_items\" t")
+            .And.Contain("JOIN \"public\".\"base_items\" a0 ON a0.\"id\" = t.\"id\"")
+            .And.Contain(
+                "NOT EXISTS (SELECT 1 FROM \"public\".\"sub_items\" ex0 WHERE ex0.\"id\" = t.\"id\")"
+            )
+            .And.NotContain("@tenantId")
+            .And.Contain("FOR UPDATE OF t, a0;");
+        tptCmd.Parameters.Select(p => p.ParameterName).Should().BeEquivalentTo(["pk0"]);
+
+        var nonTptEntity = tptEntity with { TptHierarchy = null };
+        PostgresRowLocatorSql
+            .BuildTptRowLockCommand(
+                conn,
+                transaction: null,
+                nonTptEntity,
+                [7],
+                selectClause: "t.tableoid::text, t.ctid::text",
+                tenantId: null,
+                filterByTenant: false,
+                projectTenantColumn: false,
+                out var missingTenantCol
+            )
+            .Should()
+            .BeNull();
+        missingTenantCol.Should().BeNull();
+    }
+
+    [Fact]
+    public void TryConvertProviderTenantId_HandlesRawGuidStringGuidStrongIdConverterAndNulls()
+    {
+        var guid = Guid.NewGuid();
+        var rawGuidCol = new ColumnMetadata("tenant_id", typeof(Guid), "uuid", null);
+        var stringGuidCol = new ColumnMetadata("tenant_id", typeof(string), "text", null);
+        var strongIdConverter = new ValueConverter<StrongTenantId, Guid>(
+            v => v.Value,
+            v => new StrongTenantId(v)
+        );
+        var strongIdCol = new ColumnMetadata(
+            "tenant_id",
+            typeof(StrongTenantId),
+            "uuid",
+            strongIdConverter
+        );
+
+        PostgresParameterBinder.TryConvertProviderTenantId(rawGuidCol, null).Should().BeNull();
+        PostgresParameterBinder
+            .TryConvertProviderTenantId(rawGuidCol, DBNull.Value)
+            .Should()
+            .BeNull();
+        PostgresParameterBinder.TryConvertProviderTenantId(rawGuidCol, guid).Should().Be(guid);
+        PostgresParameterBinder
+            .TryConvertProviderTenantId(rawGuidCol, guid.ToString("D"))
+            .Should()
+            .Be(guid);
+        PostgresParameterBinder
+            .TryConvertProviderTenantId(stringGuidCol, guid.ToString("D"))
+            .Should()
+            .Be(guid);
+        PostgresParameterBinder.TryConvertProviderTenantId(strongIdCol, guid).Should().Be(guid);
+
+        var invalidAct = () =>
+            PostgresParameterBinder.TryConvertProviderTenantId(stringGuidCol, "not-a-guid");
+        invalidAct.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task CommitAsync_ThrowsObjectDisposedException_AndRollbackIsNoOpAfterDispose()
+    {
+        await using var db = await CreateTestDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+
+        var uow = await PostgresUnitOfWork.BeginAsync(context, lease, TimeSpan.FromSeconds(1));
+        await uow.DisposeAsync();
+        await uow.DisposeAsync(); // idempotent
+
+        await FluentActions
+            .Awaiting(() => uow.CommitAsync())
+            .Should()
+            .ThrowAsync<ObjectDisposedException>();
+
+        await FluentActions.Awaiting(() => uow.RollbackAsync()).Should().NotThrowAsync();
+    }
+
     private async Task<TestPostgresDatabase> CreateTestDatabaseAsync()
     {
         var db = await postgres.CreateDatabaseAsync();
@@ -1685,4 +1990,10 @@ public sealed class PostgresUnitOfWorkTests(
         : DbContext(options);
 
     private readonly record struct StrongTenantId(Guid Value);
+
+    private enum SampleStatus
+    {
+        Active = 1,
+        Archived = 2,
+    }
 }

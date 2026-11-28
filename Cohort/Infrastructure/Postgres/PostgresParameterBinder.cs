@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Cohort.Modules.Registry.Contracts;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -490,13 +491,172 @@ internal static class PostgresParameterBinder
 
     private static object AdjustTemporalKind(object coercedValue, string storeType)
     {
-        if (coercedValue is DateTime coercedDateTime && IsTimestampWithoutTimeZone(storeType))
+        if (coercedValue is not DateTime coercedDateTime)
+        {
+            return coercedValue;
+        }
+
+        if (IsTimestampWithoutTimeZone(storeType))
         {
             return DateTime.SpecifyKind(coercedDateTime, DateTimeKind.Unspecified);
         }
 
-        return coercedValue;
+        if (IsTimestampWithTimeZone(storeType))
+        {
+            return coercedDateTime.Kind == DateTimeKind.Local
+                ? coercedDateTime.ToUniversalTime()
+                : DateTime.SpecifyKind(coercedDateTime, DateTimeKind.Utc);
+        }
+
+        return coercedDateTime;
     }
+
+    internal static object? ConvertProviderValueToModel(ColumnMetadata column, object? rawValue)
+    {
+        ArgumentNullException.ThrowIfNull(column);
+        return ConvertProviderValueToModel(
+            column.ClrType,
+            column.StoreType,
+            column.ValueConverter,
+            rawValue
+        );
+    }
+
+    internal static object? ConvertProviderValueToModel(
+        Type clrType,
+        string storeType,
+        ValueConverter? converter,
+        object? rawValue
+    )
+    {
+        ArgumentNullException.ThrowIfNull(clrType);
+
+        if (rawValue is null || rawValue is DBNull)
+        {
+            return null;
+        }
+
+        if (converter is not null)
+        {
+            if (converter.ProviderClrType.IsInstanceOfType(rawValue))
+            {
+                return converter.ConvertFromProvider(AdjustTemporalKind(rawValue, storeType));
+            }
+
+            if (converter.ModelClrType.IsInstanceOfType(rawValue))
+            {
+                return AdjustTemporalKind(rawValue, storeType);
+            }
+
+            var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
+                ?? converter.ProviderClrType;
+            object coercedProviderValue;
+            if (
+                TryCoerceTemporalValue(
+                    rawValue,
+                    targetProviderType,
+                    timeZone: null,
+                    out var temporalProviderValue
+                )
+            )
+            {
+                coercedProviderValue = AdjustTemporalKind(temporalProviderValue, storeType);
+            }
+            else if (targetProviderType.IsEnum)
+            {
+                coercedProviderValue = Enum.ToObject(targetProviderType, rawValue);
+            }
+            else if (
+                targetProviderType == typeof(Guid)
+                && rawValue is string providerGuidText
+                && Guid.TryParse(providerGuidText, out var parsedProviderGuid)
+            )
+            {
+                coercedProviderValue = parsedProviderGuid;
+            }
+            else
+            {
+                coercedProviderValue = Convert.ChangeType(
+                    rawValue,
+                    targetProviderType,
+                    CultureInfo.InvariantCulture
+                );
+            }
+
+            return converter.ConvertFromProvider(coercedProviderValue);
+        }
+
+        var underlyingType = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        if (underlyingType.IsInstanceOfType(rawValue))
+        {
+            return AdjustTemporalKind(rawValue, storeType);
+        }
+
+        if (underlyingType.IsEnum)
+        {
+            return Enum.ToObject(underlyingType, rawValue);
+        }
+
+        if (TryCoerceTemporalValue(rawValue, underlyingType, timeZone: null, out var temporalValue))
+        {
+            return AdjustTemporalKind(temporalValue, storeType);
+        }
+
+        if (
+            underlyingType == typeof(Guid)
+            && rawValue is string guidText
+            && Guid.TryParse(guidText, out var parsedGuid)
+        )
+        {
+            return parsedGuid;
+        }
+
+        return Convert.ChangeType(rawValue, underlyingType, CultureInfo.InvariantCulture);
+    }
+
+    internal static Guid? TryConvertProviderTenantId(ColumnMetadata tenantColumn, object? rawValue)
+    {
+        ArgumentNullException.ThrowIfNull(tenantColumn);
+
+        if (rawValue is null || rawValue is DBNull)
+        {
+            return null;
+        }
+
+        if (tenantColumn.ValueConverter is { } converter)
+        {
+            var underlyingModelType = Nullable.GetUnderlyingType(converter.ModelClrType)
+                ?? converter.ModelClrType;
+            var underlyingProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
+                ?? converter.ProviderClrType;
+            if (
+                underlyingModelType != typeof(Guid)
+                && underlyingProviderType == typeof(Guid)
+                && rawValue is Guid providerGuid
+            )
+            {
+                return providerGuid;
+            }
+        }
+
+        var modelValue = ConvertProviderValueToModel(tenantColumn, rawValue);
+        return modelValue switch
+        {
+            null => null,
+            Guid guid => guid,
+            string s when Guid.TryParse(s, out var parsed) => parsed,
+            _ => throw new InvalidOperationException(
+                $"Tenant column '{tenantColumn.ColumnName}' value '{modelValue}' of type '{modelValue.GetType().Name}' could not be converted to Guid."
+            ),
+        };
+    }
+
+    internal static bool IsTimestampWithTimeZone(string storeType) =>
+        !string.IsNullOrWhiteSpace(storeType)
+        && (
+            storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase)
+            || storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
+        );
 
     internal static NpgsqlParameter CreateCutoffParameter(
         ColumnMetadata anchorColumn,

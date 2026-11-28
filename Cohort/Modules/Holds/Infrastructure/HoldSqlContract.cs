@@ -14,14 +14,6 @@ internal sealed class HoldSqlContract : IHoldSqlContract
         return $"{quotedSchema}.{quotedTable}";
     }
 
-    public string ActiveHoldPredicate(string holdTableAlias, string asOfParameterName)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(holdTableAlias);
-        var asOfParam = NormalizeParameterName(asOfParameterName, nameof(asOfParameterName));
-
-        return $"{holdTableAlias}.removed_at IS NULL AND ({holdTableAlias}.expires_at IS NULL OR {holdTableAlias}.expires_at > LEAST({asOfParam}, clock_timestamp()))";
-    }
-
     public string ActiveHoldExistsPredicate(
         string cohortSchema,
         string entityIdParameterName,
@@ -42,6 +34,9 @@ internal sealed class HoldSqlContract : IHoldSqlContract
 
         return $"EXISTS (SELECT 1 FROM {qualifiedTable} h WHERE h.entity_id = {entityIdParam} AND h.record_key = {recordKeyExpression} AND {activePredicate})";
     }
+
+    private static string ActiveHoldPredicate(string holdTableAlias, string asOfParameterName) =>
+        $"{holdTableAlias}.removed_at IS NULL AND ({holdTableAlias}.expires_at IS NULL OR {holdTableAlias}.expires_at > LEAST({asOfParameterName}, clock_timestamp()))";
 
     private static string NormalizeParameterName(string parameterName, string argName)
     {

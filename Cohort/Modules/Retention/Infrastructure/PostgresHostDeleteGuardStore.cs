@@ -313,67 +313,28 @@ internal sealed class PostgresHostDeleteGuardStore(
         CancellationToken cancellationToken
     )
     {
-        if (
-            tphFilter is { MatchesAllRows: false } emptyFilter
-            && emptyFilter.IncludedDiscriminatorValues.Count == 0
-        )
-        {
-            return (TargetLockOutcome.NotFound, null);
-        }
-
-        var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(
-            physicalTarget.Schema,
-            physicalTarget.TableName
-        );
-        var pkColumns = physicalTarget.PrimaryKeyColumns;
         var tenantColumn = isTenanted
             ? physicalTarget.TenantColumn ?? target.Entity.TenantColumn
             : null;
 
-        var predicates = new List<string>(pkColumns.Count + 1);
-        for (var i = 0; i < pkColumns.Count; i++)
-        {
-            var quotedCol = CohortHoldGuardSql.QuoteIdentifier(pkColumns[i].ColumnName);
-            predicates.Add($"t.{quotedCol} = @pk{i.ToString(CultureInfo.InvariantCulture)}");
-        }
-
-        if (tphFilter is { MatchesAllRows: false } activeFilter)
-        {
-            predicates.Add(
-                PostgresBatchSweepEngine.BuildTphDiscriminatorPredicate(
-                    activeFilter,
-                    aliasPrefix: "t"
-                )
-            );
-        }
-
-        var selectColumns = tenantColumn is not null
-            ? $"t.tableoid::text, t.ctid::text, t.{CohortHoldGuardSql.QuoteIdentifier(tenantColumn.ColumnName)}"
-            : "t.tableoid::text, t.ctid::text";
-
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            SELECT {selectColumns}
-            FROM {qualifiedTable} t
-            WHERE {string.Join(" AND ", predicates)}
-            FOR UPDATE OF t;
-            """,
+        await using var cmd = PostgresRowLocatorSql.BuildSingleTableRowLockCommand(
             unitOfWork.Connection,
-            unitOfWork.Transaction
+            unitOfWork.Transaction,
+            physicalTarget.Schema,
+            physicalTarget.TableName,
+            physicalTarget.PrimaryKeyColumns,
+            target.Row.KeyValues,
+            selectClause: "t.tableoid::text, t.ctid::text",
+            tenantColumn: tenantColumn,
+            tenantId: null,
+            filterByTenant: false,
+            projectTenantColumn: tenantColumn is not null,
+            tphFilter: tphFilter
         );
-
-        for (var i = 0; i < pkColumns.Count; i++)
+        if (cmd is null)
         {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTypedParameter(
-                    pkColumns[i],
-                    $"pk{i.ToString(CultureInfo.InvariantCulture)}",
-                    target.Row.KeyValues[i]
-                )
-            );
+            return (TargetLockOutcome.NotFound, null);
         }
-
-        PostgresBatchSweepEngine.AddTphDiscriminatorParameters(cmd, tphFilter);
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -385,7 +346,10 @@ internal sealed class PostgresHostDeleteGuardStore(
         if (tenantColumn is not null)
         {
             var rawTenant = reader.IsDBNull(2) ? null : reader.GetValue(2);
-            var rowTenantId = TryConvertProviderTenantId(tenantColumn, rawTenant);
+            var rowTenantId = PostgresParameterBinder.TryConvertProviderTenantId(
+                tenantColumn,
+                rawTenant
+            );
             if (rowTenantId != target.Row.TenantId)
             {
                 return (TargetLockOutcome.TenantMismatch, null);
@@ -424,50 +388,20 @@ internal sealed class PostgresHostDeleteGuardStore(
             return (TargetLockOutcome.NotFound, null);
         }
 
-        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(
-            entity,
-            hierarchy,
-            isTenanted: isTenanted || target.ResolveTenantLegalMinCutoff is not null
-        );
-        var pkColumns = entity.PrimaryKeyColumns;
-
-        var predicates = new List<string>(pkColumns.Count + plan.ExcludedPredicates.Count);
-        for (var i = 0; i < pkColumns.Count; i++)
-        {
-            predicates.Add(
-                $"{plan.QuotedPkOnT[i]} = @pk{i.ToString(CultureInfo.InvariantCulture)}"
-            );
-        }
-
-        predicates.AddRange(plan.ExcludedPredicates);
-
-        var checkTenant =
-            isTenanted && plan.TenantExpr is not null && plan.TenantColumn is not null;
-        var selectColumns = checkTenant
-            ? $"t.tableoid::text, t.ctid::text, {plan.TenantExpr}"
-            : "t.tableoid::text, t.ctid::text";
-
-        await using var cmd = new NpgsqlCommand(
-            $"""
-            SELECT {selectColumns}
-            FROM {plan.QualifiedOwningTable} t
-            {plan.AncestorJoinClause}
-            WHERE {string.Join(" AND ", predicates)}
-            FOR UPDATE OF {plan.LockTargetsList};
-            """,
+        await using var cmd = PostgresRowLocatorSql.BuildTptRowLockCommand(
             unitOfWork.Connection,
-            unitOfWork.Transaction
+            unitOfWork.Transaction,
+            entity,
+            target.Row.KeyValues,
+            selectClause: "t.tableoid::text, t.ctid::text",
+            tenantId: null,
+            filterByTenant: false,
+            projectTenantColumn: isTenanted,
+            out var resolvedTenantColumn
         );
-
-        for (var i = 0; i < pkColumns.Count; i++)
+        if (cmd is null)
         {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTypedParameter(
-                    pkColumns[i],
-                    $"pk{i.ToString(CultureInfo.InvariantCulture)}",
-                    target.Row.KeyValues[i]
-                )
-            );
+            return (TargetLockOutcome.NotFound, null);
         }
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
@@ -477,16 +411,24 @@ internal sealed class PostgresHostDeleteGuardStore(
             return (TargetLockOutcome.NotFound, null);
         }
 
-        if (checkTenant)
+        if (isTenanted && resolvedTenantColumn is not null)
         {
             var rawTenant = reader.IsDBNull(2) ? null : reader.GetValue(2);
-            var rowTenantId = TryConvertProviderTenantId(plan.TenantColumn!, rawTenant);
+            var rowTenantId = PostgresParameterBinder.TryConvertProviderTenantId(
+                resolvedTenantColumn,
+                rawTenant
+            );
             if (rowTenantId != target.Row.TenantId)
             {
                 return (TargetLockOutcome.TenantMismatch, null);
             }
         }
 
+        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(
+            entity,
+            hierarchy,
+            isTenanted: isTenanted || target.ResolveTenantLegalMinCutoff is not null
+        );
         var owningPhysical = ResolveOwningPhysicalTable(entity);
         return (
             TargetLockOutcome.Locked,
@@ -555,7 +497,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             foreach (var descIdx in descendantsToLock.Reverse())
             {
                 var desc = hierarchy.OwnedDescendantTables[descIdx];
-                var descJoin = TptSqlPlanBuilder.BuildTptPkJoin(
+                var descJoin = PostgresRowLocatorSql.BuildTptPkJoin(
                     "d",
                     desc.PrimaryKeyColumns,
                     plan.QuotedPkOnT
@@ -564,7 +506,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                     $"""
                     SELECT 1
                     FROM {plan.QualifiedOwningTable} t
-                    JOIN {PostgresBatchSweepEngine.QualifyTable(desc.Schema, desc.TableName)} d
+                    JOIN {PostgresRowLocatorSql.QualifyTable(desc.Schema, desc.TableName)} d
                       ON {descJoin}
                     WHERE t.tableoid = @tableOid::oid
                       AND t.ctid = @ctid::tid
@@ -599,7 +541,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                 continue;
             }
 
-            var qualifiedOwning = PostgresBatchSweepEngine.QualifyTable(
+            var qualifiedOwning = PostgresRowLocatorSql.QualifyTable(
                 locked.PhysicalTarget.Schema,
                 locked.PhysicalTarget.TableName
             );
@@ -713,7 +655,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             foreach (var (nodeId, (oids, ctids)) in pendingByNode)
             {
                 var (nodeSchema, nodeTable) = graph.Nodes[nodeId];
-                var qualifiedNode = PostgresBatchSweepEngine.QualifyTable(nodeSchema, nodeTable);
+                var qualifiedNode = PostgresRowLocatorSql.QualifyTable(nodeSchema, nodeTable);
                 var lockNodeSql = BuildLockTuplesSql(qualifiedNode);
 
                 await using var lockCmd = new NpgsqlCommand(
@@ -775,7 +717,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             }
 
             var (leafSchema, leafTable) = graph.Nodes[descendant.NodeId];
-            var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(leafSchema, leafTable);
+            var qualifiedLeaf = PostgresRowLocatorSql.QualifyTable(leafSchema, leafTable);
             await LockTptDescendantAncestorsAsync(
                     unitOfWork,
                     qualifiedLeaf,
@@ -941,10 +883,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         else
         {
             var physical = locked.PhysicalTarget;
-            qualifiedFrom = PostgresBatchSweepEngine.QualifyTable(
-                physical.Schema,
-                physical.TableName
-            );
+            qualifiedFrom = PostgresRowLocatorSql.QualifyTable(physical.Schema, physical.TableName);
             extraJoinClause = string.Empty;
             quotedPkOnT = new string[physical.PrimaryKeyColumns.Count];
             for (var i = 0; i < physical.PrimaryKeyColumns.Count; i++)
@@ -989,7 +928,10 @@ internal sealed class PostgresHostDeleteGuardStore(
             var rawTenant = await tenantCmd
                 .ExecuteScalarAsync(cancellationToken)
                 .ConfigureAwait(false);
-            var rowTenantId = TryConvertProviderTenantId(tenantColumn, rawTenant);
+            var rowTenantId = PostgresParameterBinder.TryConvertProviderTenantId(
+                tenantColumn,
+                rawTenant
+            );
             legalMinCutoff = await resolveTargetTenantCutoff(rowTenantId, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1100,7 +1042,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                     leafTable
                 );
                 var leafAlias = isTptOwningLeaf ? "t" : "leaf";
-                var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(leafSchema, leafTable);
+                var qualifiedLeaf = PostgresRowLocatorSql.QualifyTable(leafSchema, leafTable);
                 var fromAndJoins =
                     $"cascade_walk leaf_ref JOIN {qualifiedLeaf} {leafAlias} ON {leafAlias}.tableoid = leaf_ref.row_tableoid AND {leafAlias}.ctid = leaf_ref.row_ctid";
                 var baseWhere =
@@ -1211,7 +1153,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                 tenantCmd.Parameters.Add(
                     new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid }
                 );
-                PostgresBatchSweepEngine.AddTphDiscriminatorParameters(tenantCmd, clause.TphFilter);
+                PostgresRowLocatorSql.AddTphDiscriminatorParameters(tenantCmd, clause.TphFilter);
 
                 await using var reader = await tenantCmd
                     .ExecuteReaderAsync(cancellationToken)
@@ -1225,7 +1167,10 @@ internal sealed class PostgresHostDeleteGuardStore(
                     }
 
                     var rawTenant = reader.GetValue(0);
-                    var converted = TryConvertProviderTenantId(clause.TenantColumn, rawTenant);
+                    var converted = PostgresParameterBinder.TryConvertProviderTenantId(
+                        clause.TenantColumn,
+                        rawTenant
+                    );
                     if (converted is { } tid)
                     {
                         distinctTenantIds.Add(tid);
@@ -1395,7 +1340,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             );
         }
 
-        PostgresBatchSweepEngine.AddTphDiscriminatorParameters(cmd, clause.TphFilter);
+        PostgresRowLocatorSql.AddTphDiscriminatorParameters(cmd, clause.TphFilter);
 
         return await ExecuteExistsAsync(cmd, cancellationToken).ConfigureAwait(false);
     }
@@ -1429,7 +1374,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                         $"{leafAlias}.{CohortHoldGuardSql.QuoteIdentifier(leafPhysical.PrimaryKeyColumns[k].ColumnName)}";
                 }
 
-                var owningJoin = TptSqlPlanBuilder.BuildTptPkJoin(
+                var owningJoin = PostgresRowLocatorSql.BuildTptPkJoin(
                     "t",
                     descendant.PrimaryKeyColumns,
                     leafPkExprs
@@ -1502,7 +1447,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         if (tphFilter is { MatchesAllRows: false } activeFilter)
         {
             filterPredicates.Add(
-                PostgresBatchSweepEngine.BuildTphDiscriminatorPredicate(activeFilter, leafAlias)
+                PostgresRowLocatorSql.BuildTphDiscriminatorPredicate(activeFilter, leafAlias)
             );
         }
 
@@ -1556,7 +1501,7 @@ internal sealed class PostgresHostDeleteGuardStore(
 
             var edge = graph.Edges[i];
             var (fromSchema, fromTable) = graph.Nodes[edge.FromNodeId];
-            var qualifiedFrom = PostgresBatchSweepEngine.QualifyTable(fromSchema, fromTable);
+            var qualifiedFrom = PostgresRowLocatorSql.QualifyTable(fromSchema, fromTable);
 
             sb.Append("SELECT ");
             sb.Append(edge.ToNodeId.ToString(CultureInfo.InvariantCulture));
@@ -1610,15 +1555,13 @@ internal sealed class PostgresHostDeleteGuardStore(
             }
 
             owningAlias = "dt";
-            var owningJoin = TptSqlPlanBuilder.BuildTptPkJoin(
+            var owningJoin = PostgresRowLocatorSql.BuildTptPkJoin(
                 owningAlias,
                 descendant.PrimaryKeyColumns,
                 leafPkExprs
             );
             sql.Append(" JOIN ");
-            sql.Append(
-                PostgresBatchSweepEngine.QualifyTable(descendant.Schema, descendant.TableName)
-            );
+            sql.Append(PostgresRowLocatorSql.QualifyTable(descendant.Schema, descendant.TableName));
             sql.Append(" dt ON ");
             sql.Append(owningJoin);
             lockTargets.Add(owningAlias);
@@ -1635,13 +1578,13 @@ internal sealed class PostgresHostDeleteGuardStore(
         {
             var ancestor = hierarchy.AncestorTables[a];
             var ancestorAlias = $"da{a.ToString(CultureInfo.InvariantCulture)}";
-            var joinCond = TptSqlPlanBuilder.BuildTptPkJoin(
+            var joinCond = PostgresRowLocatorSql.BuildTptPkJoin(
                 ancestorAlias,
                 ancestor.PrimaryKeyColumns,
                 owningPkExprs
             );
             sql.Append(" JOIN ");
-            sql.Append(PostgresBatchSweepEngine.QualifyTable(ancestor.Schema, ancestor.TableName));
+            sql.Append(PostgresRowLocatorSql.QualifyTable(ancestor.Schema, ancestor.TableName));
             sql.Append(' ');
             sql.Append(ancestorAlias);
             sql.Append(" ON ");
@@ -1699,47 +1642,6 @@ internal sealed class PostgresHostDeleteGuardStore(
         throw new InvalidOperationException(
             $"Physical table '{schema}.{tableName}' was not found for entity '{entity.EntityType.Name}'."
         );
-    }
-
-    private static Guid? TryConvertProviderTenantId(ColumnMetadata tenantColumn, object? rawValue)
-    {
-        if (rawValue is null || rawValue is DBNull)
-        {
-            return null;
-        }
-
-        object? modelValue;
-        if (tenantColumn.ValueConverter is { } converter)
-        {
-            var underlyingModelType = Nullable.GetUnderlyingType(converter.ModelClrType)
-                ?? converter.ModelClrType;
-            var underlyingProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
-                ?? converter.ProviderClrType;
-            if (
-                underlyingModelType != typeof(Guid)
-                && underlyingProviderType == typeof(Guid)
-                && rawValue is Guid providerGuid
-            )
-            {
-                return providerGuid;
-            }
-
-            modelValue = converter.ConvertFromProvider(rawValue);
-        }
-        else
-        {
-            modelValue = rawValue;
-        }
-
-        return modelValue switch
-        {
-            null => null,
-            Guid guid => guid,
-            string s when Guid.TryParse(s, out var parsed) => parsed,
-            _ => throw new InvalidOperationException(
-                $"Tenant column '{tenantColumn.ColumnName}' value '{modelValue}' of type '{modelValue.GetType().Name}' could not be converted to Guid."
-            ),
-        };
     }
 
     private static bool IsTptOwningLeaf(

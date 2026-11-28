@@ -284,7 +284,7 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
-    public async Task LoadEntitiesKeyedAsync_CompositePk_EmitsIdenticalParameterizedSqlAcrossBatchesWithoutCrossProduct()
+    public async Task LoadEntitiesKeyedAsync_CompositePk_MatchesExactTuplesWithoutCrossProduct()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
@@ -398,15 +398,115 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
             .ToList();
 
         compositeSelects.Should().HaveCount(2);
-        compositeSelects[0].Should().Be(compositeSelects[1]);
-        compositeSelects[0].Should().Contain("= ANY ($1)");
-        compositeSelects[0].Should().Contain("= ANY ($2)");
-        compositeSelects[0].Should().NotContain("'A'");
-        compositeSelects[0].Should().NotContain("'B'");
-        compositeSelects[0].Should().NotContain("'C'");
-        compositeSelects[0].Should().NotContain("'D'");
-        compositeSelects[0].Should().NotContain("'E'");
-        compositeSelects[0].Should().NotContain(" OR ");
+        foreach (var sql in compositeSelects)
+        {
+            sql.Should().NotContain("= ANY");
+            sql.Should().Contain(" AND ");
+            sql.Should().Contain(" OR ");
+            sql.Should().Contain("$1");
+            sql.Should().NotContain("'A'");
+            sql.Should().NotContain("'B'");
+            sql.Should().NotContain("'C'");
+            sql.Should().NotContain("'D'");
+            sql.Should().NotContain("'E'");
+        }
+    }
+
+    [Fact]
+    public async Task LoadEntitiesKeyedAsync_CompositePk_ChunksOver100TuplesAndPreservesGlobalPkOrderWithoutCrossProduct()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        const int totalRequested = 125;
+
+        await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            await setupContext.Database.EnsureCreatedAsync();
+
+            for (var i = 1; i <= totalRequested; i++)
+            {
+                var partition = $"P{i:D3}";
+                setupContext.CompositePkItems.Add(
+                    new CompositePkItem
+                    {
+                        Partition = new PartitionCode(partition),
+                        Sequence = i,
+                        Note = $"target-{i:D3}",
+                    }
+                );
+
+                // Cross-product decoys: same Partition with a different requested Sequence.
+                var crossSequence = i == totalRequested ? 1 : i + 1;
+                setupContext.CompositePkItems.Add(
+                    new CompositePkItem
+                    {
+                        Partition = new PartitionCode(partition),
+                        Sequence = crossSequence,
+                        Note = $"cross-{i:D3}-{crossSequence:D3}",
+                    }
+                );
+            }
+
+            await setupContext.SaveChangesAsync();
+        }
+
+        var capture = new StatementLogCapture(postgres);
+        var capturedConnectionString = capture.BuildCapturedConnectionString(
+            db.MigratorConnectionString
+        );
+
+        await using var context = CreateDbContext(capturedConnectionString);
+        var executor = new RetentionStepBatchExecutor([]);
+
+        // Deliberately supply the 125 tuples out of order (descending interleaved).
+        var unsortedInput = Enumerable
+            .Range(1, totalRequested)
+            .OrderByDescending(i => i % 2)
+            .ThenByDescending(i => i)
+            .Select(i => ($"rk-{i:D3}", new object[] { $"P{i:D3}", i }))
+            .ToList();
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        var loaded = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(CompositePkItem),
+            unsortedInput
+        );
+        await uow.CommitAsync();
+
+        var expected = Enumerable
+            .Range(1, totalRequested)
+            .Select(i => ($"rk-{i:D3}", $"P{i:D3}", i, $"target-{i:D3}"))
+            .ToList();
+
+        loaded.Should().HaveCount(totalRequested);
+        loaded
+            .Select(x =>
+            {
+                var item = (CompositePkItem)x.Entity;
+                return (x.RecordKey, item.Partition.Value, item.Sequence, item.Note);
+            })
+            .Should()
+            .Equal(expected);
+
+        var statements = await capture.ReadStatementsAsync();
+        var compositeSelects = statements
+            .Where(s => s.Contains("composite_pk_items", StringComparison.Ordinal))
+            .ToList();
+
+        compositeSelects.Should().HaveCount(2);
+        foreach (var sql in compositeSelects)
+        {
+            sql.Should().NotContain("= ANY");
+            sql.Should().Contain(" AND ");
+            sql.Should().Contain(" OR ");
+        }
     }
 
     [Fact]

@@ -2,10 +2,8 @@ using Cohort.Application;
 using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
-using Cohort.Modules.Registry.Application;
 using Cohort.Modules.Registry.Contracts;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
@@ -16,7 +14,8 @@ namespace Cohort.Modules.Registry.Infrastructure;
 internal sealed class PostgresCohortReadiness(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,
-    IRetentionExecutionScope executionScope
+    IRetentionExecutionScope executionScope,
+    CohortReadinessCache? cache = null
 ) : ICohortReadiness
 {
     private static readonly string[] _requiredFunctionNames =
@@ -27,8 +26,7 @@ internal sealed class PostgresCohortReadiness(
         CohortHoldGuardSql.TruncateGuardFunctionName,
     ];
 
-    private CacheKey? _cachedKey;
-    private IRetentionRegistry? _cachedRegistry;
+    private readonly CohortReadinessCache _cache = cache ?? new CohortReadinessCache();
 
     public async Task<IRetentionRegistry> EnsureReadyAsync(
         CancellationToken cancellationToken = default
@@ -56,37 +54,43 @@ internal sealed class PostgresCohortReadiness(
 
         var dbContext = dbContextAccessor.GetRequiredDbContext();
 
-        // Step A (pre-SQL, zero DB I/O): validate options, provider, and EF Core model.
+        // Step A (pre-SQL, zero DB I/O): inspect provider first so non-PostgreSQL providers never
+        // touch GetDbConnection(), then check the singleton readiness cache before walking IModel.
         var (isNpgsql, describedProvider) = EfRetentionRegistry.InspectProvider(dbContext);
-        var modelSnapshot = isNpgsql
-            ? EfRetentionRegistry.BuildReadinessSnapshot(dbContext.Model)
-            : null;
+        ReadinessCacheKey? cacheKey = null;
+        if (isNpgsql)
+        {
+            var model = dbContext.Model;
+            var cohortSchema =
+                model.FindAnnotation(CohortTableSchema.SchemaAnnotationKey)?.Value as string
+                ?? CohortTableSchema.DefaultSchema;
+            var connection = dbContext.Database.GetDbConnection();
+            cacheKey = new ReadinessCacheKey(
+                model,
+                connection.DataSource,
+                connection.Database,
+                cohortSchema,
+                options
+            );
+
+            if (_cache.TryGet(cacheKey.Value, out var cachedRegistry))
+            {
+                return cachedRegistry;
+            }
+        }
+
         var preSqlErrors = CohortReadinessValidator.Validate(
             options,
             isNpgsql,
             describedProvider,
-            modelSnapshot
+            isNpgsql ? dbContext.Model : null
         );
         if (preSqlErrors.Count > 0)
         {
             throw new CohortReadinessException(preSqlErrors);
         }
 
-        var model = dbContext.Model;
-        var registry = EfRetentionRegistry.Build(model, options);
-
-        var connection = dbContext.Database.GetDbConnection();
-        var cacheKey = new CacheKey(
-            model,
-            connection.DataSource,
-            connection.Database,
-            registry.CohortSchema
-        );
-
-        if (_cachedRegistry is not null && _cachedKey == cacheKey)
-        {
-            return _cachedRegistry;
-        }
+        var registry = EfRetentionRegistry.Build(dbContext.Model, options);
 
         // Step B: verify PostgreSQL version, Cohort tables/columns, and hold-guard triggers.
         var canCache = false;
@@ -106,10 +110,9 @@ internal sealed class PostgresCohortReadiness(
             )
             .ConfigureAwait(false);
 
-        if (canCache)
+        if (canCache && cacheKey is { } resolvedKey)
         {
-            _cachedKey = cacheKey;
-            _cachedRegistry = registry;
+            _cache.Set(resolvedKey, registry);
         }
 
         return registry;
@@ -162,6 +165,7 @@ internal sealed class PostgresCohortReadiness(
         var checkResult = await FindTargetsNeedingTriggersAsync(
                 npgsqlConnection,
                 existingTransaction,
+                registry.CohortSchema,
                 registry.Entities,
                 cancellationToken
             )
@@ -301,6 +305,7 @@ internal sealed class PostgresCohortReadiness(
     )> FindTargetsNeedingTriggersAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
+        string cohortSchema,
         IReadOnlyList<RetainedEntityMetadata> entities,
         CancellationToken cancellationToken
     )
@@ -453,13 +458,15 @@ internal sealed class PostgresCohortReadiness(
             }
         }
 
-        var triggersByOid = new Dictionary<uint, Dictionary<string, string>>();
+        var triggersByOid = new Dictionary<uint, Dictionary<string, TriggerState>>();
         if (checkedTableOids.Count > 0)
         {
             await using var triggerCmd = new NpgsqlCommand(
                 """
-                SELECT t.tgrelid, t.tgname, t.tgenabled::text
+                SELECT t.tgrelid, t.tgname, t.tgenabled::text, fn.nspname, p.proname
                 FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+                JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
                 WHERE t.tgrelid = ANY(@tableOids)
                   AND NOT t.tgisinternal;
                 """,
@@ -480,14 +487,20 @@ internal sealed class PostgresCohortReadiness(
             {
                 var relOid = reader.GetFieldValue<uint>(0);
                 var triggerName = reader.GetString(1);
-                var enabledState = reader.IsDBNull(2) ? "O" : reader.GetString(2);
+                var enabledState = reader.GetString(2);
+                var functionSchema = reader.GetString(3);
+                var functionName = reader.GetString(4);
                 if (!triggersByOid.TryGetValue(relOid, out var triggers))
                 {
-                    triggers = new Dictionary<string, string>(StringComparer.Ordinal);
+                    triggers = new Dictionary<string, TriggerState>(StringComparer.Ordinal);
                     triggersByOid[relOid] = triggers;
                 }
 
-                triggers[triggerName] = enabledState;
+                triggers[triggerName] = new TriggerState(
+                    enabledState,
+                    functionSchema,
+                    functionName
+                );
             }
         }
 
@@ -503,7 +516,9 @@ internal sealed class PostgresCohortReadiness(
                 var needsInstall = !HasActiveTrigger(
                     triggersByOid,
                     identity.Oid,
-                    deleteTriggerName
+                    deleteTriggerName,
+                    cohortSchema,
+                    CohortHoldGuardSql.DeleteGuardFunctionName
                 );
 
                 if (
@@ -522,9 +537,16 @@ internal sealed class PostgresCohortReadiness(
                                 triggersByOid,
                                 descendant.Oid,
                                 deleteTriggerName,
-                                truncateTriggerName
+                                truncateTriggerName,
+                                cohortSchema
                             )
-                            : HasActiveTrigger(triggersByOid, descendant.Oid, deleteTriggerName);
+                            : HasActiveTrigger(
+                                triggersByOid,
+                                descendant.Oid,
+                                deleteTriggerName,
+                                cohortSchema,
+                                CohortHoldGuardSql.DeleteGuardFunctionName
+                            );
 
                         if (!hasRequiredGuards)
                         {
@@ -544,7 +566,8 @@ internal sealed class PostgresCohortReadiness(
                     triggersByOid,
                     identity.Oid,
                     deleteTriggerName,
-                    truncateTriggerName
+                    truncateTriggerName,
+                    cohortSchema
                 )
             )
             {
@@ -556,22 +579,39 @@ internal sealed class PostgresCohortReadiness(
     }
 
     private static bool HasActiveTrigger(
-        Dictionary<uint, Dictionary<string, string>> triggersByOid,
+        Dictionary<uint, Dictionary<string, TriggerState>> triggersByOid,
         uint tableOid,
-        string triggerName
+        string triggerName,
+        string expectedFunctionSchema,
+        string expectedFunctionName
     ) =>
         triggersByOid.TryGetValue(tableOid, out var triggers)
-        && triggers.TryGetValue(triggerName, out var enabled)
-        && !string.Equals(enabled, "D", StringComparison.Ordinal);
+        && triggers.TryGetValue(triggerName, out var state)
+        && !string.Equals(state.EnabledState, "D", StringComparison.Ordinal)
+        && string.Equals(state.FunctionSchema, expectedFunctionSchema, StringComparison.Ordinal)
+        && string.Equals(state.FunctionName, expectedFunctionName, StringComparison.Ordinal);
 
     private static bool HasActiveGuards(
-        Dictionary<uint, Dictionary<string, string>> triggersByOid,
+        Dictionary<uint, Dictionary<string, TriggerState>> triggersByOid,
         uint tableOid,
         string deleteTriggerName,
-        string truncateTriggerName
+        string truncateTriggerName,
+        string cohortSchema
     ) =>
-        HasActiveTrigger(triggersByOid, tableOid, deleteTriggerName)
-        && HasActiveTrigger(triggersByOid, tableOid, truncateTriggerName);
+        HasActiveTrigger(
+            triggersByOid,
+            tableOid,
+            deleteTriggerName,
+            cohortSchema,
+            CohortHoldGuardSql.DeleteGuardFunctionName
+        )
+        && HasActiveTrigger(
+            triggersByOid,
+            tableOid,
+            truncateTriggerName,
+            cohortSchema,
+            CohortHoldGuardSql.TruncateGuardFunctionName
+        );
 
     private async Task<bool> InstallMissingHoldGuardsAsync(
         DbContext dbContext,
@@ -612,6 +652,7 @@ internal sealed class PostgresCohortReadiness(
             var checkResult = await FindTargetsNeedingTriggersAsync(
                     uow.Connection,
                     uow.Transaction,
+                    cohortSchema,
                     entities,
                     cancellationToken
                 )
@@ -642,7 +683,6 @@ internal sealed class PostgresCohortReadiness(
 
             if (needsFunctions)
             {
-                currentTarget = $"{cohortSchema} hold-guard functions";
                 var functionsSql = CohortHoldGuardSql.BuildCreateHoldGuardFunctionsSql(
                     cohortSchema
                 );
@@ -714,11 +754,10 @@ internal sealed class PostgresCohortReadiness(
         }
     }
 
-    private readonly record struct CacheKey(
-        IModel Model,
-        string DataSource,
-        string Database,
-        string CohortSchema
+    private readonly record struct TriggerState(
+        string EnabledState,
+        string FunctionSchema,
+        string FunctionName
     );
 
     private readonly record struct TriggerTarget(

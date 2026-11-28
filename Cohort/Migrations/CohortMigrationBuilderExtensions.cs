@@ -28,18 +28,6 @@ public static class CohortMigrationBuilderExtensions
     )
     {
         ArgumentNullException.ThrowIfNull(migrationBuilder);
-        ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        if (entityId == Guid.Empty)
-        {
-            throw new ArgumentException("Entity ID cannot be empty.", nameof(entityId));
-        }
-
-        if (schema is not null && string.IsNullOrWhiteSpace(schema))
-        {
-            throw new ArgumentException("Schema cannot be empty or whitespace.", nameof(schema));
-        }
-
-        ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
 
         migrationBuilder.Sql(
             CohortHoldGuardSql.BuildGuardHeldRowsSql(table, entityId, schema, cohortSchema)

@@ -4,8 +4,6 @@ internal interface IHoldSqlContract
 {
     public string QualifiedHoldsTable(string cohortSchema);
 
-    public string ActiveHoldPredicate(string holdTableAlias, string asOfParameterName);
-
     public string ActiveHoldExistsPredicate(
         string cohortSchema,
         string entityIdParameterName,

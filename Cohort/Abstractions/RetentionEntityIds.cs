@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 
 namespace Cohort.Domain;
@@ -10,29 +11,49 @@ public static class RetentionEntityIds
     /// </summary>
     public static Guid Of<TEntity>()
     {
-        var entityType = typeof(TEntity);
+        if (!TryGetEntityId(typeof(TEntity), out var id, out var errorMessage))
+        {
+            throw new InvalidOperationException(errorMessage);
+        }
+
+        return id;
+    }
+
+    internal static bool TryGetEntityId(
+        Type entityType,
+        out Guid entityId,
+        [NotNullWhen(false)] out string? errorMessage
+    )
+    {
+        ArgumentNullException.ThrowIfNull(entityType);
+
         var attribute = entityType.GetCustomAttribute<RetentionEntityIdAttribute>(inherit: false);
         if (attribute is null)
         {
-            throw new InvalidOperationException(
-                $"Entity type '{entityType.Name}' is missing a [{nameof(RetentionEntityIdAttribute)}] attribute."
-            );
+            entityId = Guid.Empty;
+            errorMessage =
+                $"Entity type '{entityType.Name}' is missing a [{nameof(RetentionEntityIdAttribute)}] attribute.";
+            return false;
         }
 
         if (string.IsNullOrWhiteSpace(attribute.Id))
         {
-            throw new InvalidOperationException(
-                $"Entity type '{entityType.Name}' has a blank [{nameof(RetentionEntityIdAttribute)}] value."
-            );
+            entityId = Guid.Empty;
+            errorMessage =
+                $"Entity type '{entityType.Name}' has a blank [{nameof(RetentionEntityIdAttribute)}] value.";
+            return false;
         }
 
         if (!Guid.TryParse(attribute.Id, out var id) || id == Guid.Empty)
         {
-            throw new InvalidOperationException(
-                $"Entity type '{entityType.Name}' has an invalid or empty [{nameof(RetentionEntityIdAttribute)}] value '{attribute.Id}'."
-            );
+            entityId = Guid.Empty;
+            errorMessage =
+                $"Entity type '{entityType.Name}' has an invalid or empty [{nameof(RetentionEntityIdAttribute)}] value '{attribute.Id}'.";
+            return false;
         }
 
-        return id;
+        entityId = id;
+        errorMessage = null;
+        return true;
     }
 }

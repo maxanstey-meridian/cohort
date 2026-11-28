@@ -1,7 +1,7 @@
-using System.Reflection;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Registry.Infrastructure;
 using Cronos;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -20,6 +20,7 @@ internal sealed class CohortRetentionWorker : BackgroundService
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<CohortRetentionWorker> _logger;
     private readonly TenancyMode _tenancyMode;
+    private readonly string _schedule;
     private readonly CronExpression _cron;
     private readonly TimeZoneInfo _timeZone;
 
@@ -61,8 +62,9 @@ internal sealed class CohortRetentionWorker : BackgroundService
         _timeProvider = timeProvider;
         _logger = logger ?? NullLogger<CohortRetentionWorker>.Instance;
         _tenancyMode = options.TenancyMode;
+        _schedule = options.Schedule;
         _cron = ParseCron(options.Schedule);
-        _timeZone = ResolveTimeZone(options.TimeZone);
+        _timeZone = CohortTimeZone.Resolve(options.TimeZone);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -73,6 +75,12 @@ internal sealed class CohortRetentionWorker : BackgroundService
             var nextUtc = _cron.GetNextOccurrence(nowUtc, _timeZone, inclusive: false);
             if (nextUtc is null)
             {
+                _logger.LogWarning(
+                    "Scheduled retention sweep cron expression '{Schedule}' in time zone '{TimeZone}' has no future occurrence after {NowUtc}; stopping worker.",
+                    _schedule,
+                    _timeZone.Id,
+                    nowUtc
+                );
                 return;
             }
 
@@ -174,7 +182,18 @@ internal sealed class CohortRetentionWorker : BackgroundService
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            _ = await sweep.ExecuteAsync(request, stoppingToken).ConfigureAwait(false);
+            var result = await sweep.ExecuteAsync(request, stoppingToken).ConfigureAwait(false);
+            if (result?.EntityFailures is { Count: > 0 } entityFailures)
+            {
+                foreach (var failure in entityFailures)
+                {
+                    _logger.LogError(
+                        "Scheduled retention sweep for {Scope} recorded entity failure: {Failure}",
+                        scopeLabel,
+                        failure
+                    );
+                }
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -206,26 +225,7 @@ internal sealed class CohortRetentionWorker : BackgroundService
                 return false;
             }
 
-            var hasTenantless = false;
-            foreach (var entityType in dbContext.Model.GetEntityTypes())
-            {
-                if (entityType.IsOwned())
-                {
-                    continue;
-                }
-
-                var clrType = entityType.ClrType;
-                if (
-                    clrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
-                    && clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
-                        is not null
-                )
-                {
-                    hasTenantless = true;
-                    break;
-                }
-            }
-
+            var hasTenantless = EfRetentionRegistry.HasRetainedTenantlessEntities(dbContext.Model);
             _hasRetainedTenantlessEntities = hasTenantless;
             return hasTenantless;
         }
@@ -257,21 +257,6 @@ internal sealed class CohortRetentionWorker : BackgroundService
         {
             throw new InvalidOperationException(
                 $"CohortOptions.Schedule '{schedule}' is not a valid cron expression.",
-                ex
-            );
-        }
-    }
-
-    private static TimeZoneInfo ResolveTimeZone(string timeZoneId)
-    {
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
-        }
-        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
-        {
-            throw new InvalidOperationException(
-                $"CohortOptions.TimeZone '{timeZoneId}' is not a valid time zone identifier.",
                 ex
             );
         }

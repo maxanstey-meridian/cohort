@@ -39,8 +39,7 @@ internal sealed class DbContextTransactionEnlistment : IAsyncDisposable
             disableAutoTransactionForRawCallerTx
             && !enlisted
             && unitOfWork.HasCallerTransaction
-            && dbContext.Database.CurrentTransaction is null
-            && unitOfWork.Transaction is null;
+            && dbContext.Database.CurrentTransaction is null;
         var previousAutoTransactionBehavior = dbContext.Database.AutoTransactionBehavior;
 
         if (enlisted)

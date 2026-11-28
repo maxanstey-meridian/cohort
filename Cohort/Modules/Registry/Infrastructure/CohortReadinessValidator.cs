@@ -3,34 +3,10 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 
-namespace Cohort.Modules.Registry.Application;
-
-internal sealed record MappedTableSnapshot(
-    string Schema,
-    string TableName,
-    IReadOnlySet<string> Columns
-);
-
-internal sealed record MappedPropertySnapshot(Type ClrType, Type? ProviderClrType);
-
-internal sealed record EntityModelSnapshot(
-    Type ClrType,
-    bool IsAbstract,
-    string? TableName,
-    string? Schema,
-    bool HasPrimaryKey,
-    bool IsRetainedInHierarchy,
-    Type RootClrType,
-    bool RootHasDiscriminator,
-    IReadOnlyDictionary<string, MappedPropertySnapshot> MappedProperties
-);
-
-internal sealed record ReadinessModelSnapshot(
-    string? CohortSchemaAnnotation,
-    IReadOnlyList<MappedTableSnapshot> MappedTables,
-    IReadOnlyList<EntityModelSnapshot> Entities
-);
+namespace Cohort.Modules.Registry.Infrastructure;
 
 internal static class CohortReadinessValidator
 {
@@ -59,7 +35,7 @@ internal static class CohortReadinessValidator
         CohortOptions options,
         bool isNpgsql,
         string? describedProvider,
-        ReadinessModelSnapshot? model
+        IModel? model
     )
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -120,18 +96,9 @@ internal static class CohortReadinessValidator
         {
             errors.Add("Cohort TimeZone cannot be empty or whitespace.");
         }
-        else
+        else if (!CohortTimeZone.TryResolve(options.TimeZone, out _))
         {
-            try
-            {
-                _ = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
-            }
-            catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
-            {
-                errors.Add(
-                    $"Cohort TimeZone '{options.TimeZone}' is not a valid system time zone."
-                );
-            }
+            errors.Add($"Cohort TimeZone '{options.TimeZone}' is not a valid system time zone.");
         }
 
         if (
@@ -145,22 +112,24 @@ internal static class CohortReadinessValidator
         }
     }
 
-    private static void ValidateModel(
-        ReadinessModelSnapshot model,
-        CohortOptions options,
-        List<string> errors
-    )
+    private static void ValidateModel(IModel model, CohortOptions options, List<string> errors)
     {
-        ValidateCohortTables(model, errors);
+        var defaultSchema = model.GetDefaultSchema() ?? CohortTableSchema.DefaultSchema;
+        ValidateCohortTables(model, defaultSchema, errors);
 
-        var modelEntityClrTypes = model.Entities.Select(e => e.ClrType).ToHashSet();
+        var nonOwnedEntities = model
+            .GetEntityTypes()
+            .Where(et => !EfRetentionRegistry.IsCohortInternalOrOwned(et))
+            .ToList();
+
+        var modelEntityClrTypes = nonOwnedEntities.Select(e => e.ClrType).ToHashSet();
         var seenEntityIds = new Dictionary<Guid, string>();
         var retainedTableOwners =
-            new Dictionary<(string Schema, string Table), List<EntityModelSnapshot>>();
+            new Dictionary<(string Schema, string Table), List<IEntityType>>();
 
-        foreach (var entity in model.Entities)
+        foreach (var entityType in nonOwnedEntities)
         {
-            var clrType = entity.ClrType;
+            var clrType = entityType.ClrType;
             var retainAttr = clrType.GetCustomAttribute<RetainAttribute>(inherit: false);
             var exemptAttr = clrType.GetCustomAttribute<ExemptFromRetentionAttribute>(
                 inherit: false
@@ -175,7 +144,7 @@ internal static class CohortReadinessValidator
 
             ValidatePropertyAttributes(
                 clrType,
-                entity.IsRetainedInHierarchy,
+                EfRetentionRegistry.IsRetainedInHierarchy(entityType),
                 modelEntityClrTypes,
                 errors
             );
@@ -186,7 +155,8 @@ internal static class CohortReadinessValidator
             }
 
             ValidateRetainedEntity(
-                entity,
+                entityType,
+                defaultSchema,
                 retainAttr,
                 options,
                 seenEntityIds,
@@ -198,9 +168,14 @@ internal static class CohortReadinessValidator
         ValidateSharedTables(retainedTableOwners, errors);
     }
 
-    private static void ValidateCohortTables(ReadinessModelSnapshot model, List<string> errors)
+    private static void ValidateCohortTables(
+        IModel model,
+        string defaultSchema,
+        List<string> errors
+    )
     {
-        var schemaAnnotation = model.CohortSchemaAnnotation;
+        var schemaAnnotation =
+            model.FindAnnotation(CohortTableSchema.SchemaAnnotationKey)?.Value as string;
         if (string.IsNullOrWhiteSpace(schemaAnnotation))
         {
             errors.Add(
@@ -209,21 +184,32 @@ internal static class CohortReadinessValidator
             return;
         }
 
-        var columnsByTable = model
-            .MappedTables.GroupBy(t => (t.Schema, t.TableName))
-            .ToDictionary(
-                g => g.Key,
-                g =>
-                {
-                    var union = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var snapshot in g)
-                    {
-                        union.UnionWith(snapshot.Columns);
-                    }
+        var columnsByTable = new Dictionary<(string Schema, string TableName), HashSet<string>>();
+        foreach (var entityType in model.GetEntityTypes())
+        {
+            var tableName = entityType.GetTableName();
+            if (tableName is null)
+            {
+                continue;
+            }
 
-                    return union;
-                }
-            );
+            var resolvedSchema = entityType.GetSchema() ?? defaultSchema;
+            var key = (resolvedSchema, tableName);
+            if (!columnsByTable.TryGetValue(key, out var union))
+            {
+                union = new HashSet<string>(StringComparer.Ordinal);
+                columnsByTable[key] = union;
+            }
+
+            var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+            foreach (var property in entityType.GetProperties())
+            {
+                var columnName = storeObject is { } so
+                    ? property.GetColumnName(so) ?? property.GetColumnName()
+                    : property.GetColumnName();
+                union.Add(columnName);
+            }
+        }
 
         foreach (var tableDef in CohortTableSchema.Tables)
         {
@@ -336,15 +322,16 @@ internal static class CohortReadinessValidator
     }
 
     private static void ValidateRetainedEntity(
-        EntityModelSnapshot entity,
+        IEntityType entityType,
+        string defaultSchema,
         RetainAttribute retainAttr,
         CohortOptions options,
         Dictionary<Guid, string> seenEntityIds,
-        Dictionary<(string Schema, string Table), List<EntityModelSnapshot>> retainedTableOwners,
+        Dictionary<(string Schema, string Table), List<IEntityType>> retainedTableOwners,
         List<string> errors
     )
     {
-        var clrType = entity.ClrType;
+        var clrType = entityType.ClrType;
 
         if (string.IsNullOrWhiteSpace(retainAttr.Category))
         {
@@ -355,33 +342,36 @@ internal static class CohortReadinessValidator
 
         ValidateEntityId(clrType, seenEntityIds, errors);
 
-        if (!entity.HasPrimaryKey)
+        var pk = entityType.FindPrimaryKey();
+        if (pk is null || pk.Properties.Count == 0)
         {
             errors.Add(
                 $"Retained entity '{clrType.Name}' has no primary key; keyless entities cannot be retained."
             );
         }
 
-        if (entity.TableName is null && !entity.IsAbstract)
+        var tableName = entityType.GetTableName();
+        if (tableName is null && !clrType.IsAbstract)
         {
             errors.Add(
                 $"Retained entity '{clrType.Name}' is not mapped to a database table; tableless or view-mapped entities cannot be retained."
             );
         }
 
-        ValidateAnchor(entity, retainAttr, errors);
-        ValidateTenancy(entity, options, errors);
+        ValidateAnchor(entityType, retainAttr, errors);
+        ValidateTenancy(entityType, options, errors);
 
-        if (entity.TableName is not null && entity.Schema is not null)
+        if (tableName is not null)
         {
-            var key = (entity.Schema, entity.TableName);
+            var resolvedSchema = entityType.GetSchema() ?? defaultSchema;
+            var key = (resolvedSchema, tableName);
             if (!retainedTableOwners.TryGetValue(key, out var owners))
             {
                 owners = [];
                 retainedTableOwners[key] = owners;
             }
 
-            owners.Add(entity);
+            owners.Add(entityType);
         }
     }
 
@@ -391,28 +381,9 @@ internal static class CohortReadinessValidator
         List<string> errors
     )
     {
-        var entityIdAttr = clrType.GetCustomAttribute<RetentionEntityIdAttribute>(inherit: false);
-        if (entityIdAttr is null)
+        if (!RetentionEntityIds.TryGetEntityId(clrType, out var entityId, out var errorMessage))
         {
-            errors.Add(
-                $"Retained entity '{clrType.Name}' is missing a [{nameof(RetentionEntityIdAttribute)}] attribute."
-            );
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(entityIdAttr.Id))
-        {
-            errors.Add(
-                $"Retained entity '{clrType.Name}' has a blank [{nameof(RetentionEntityIdAttribute)}] value."
-            );
-            return;
-        }
-
-        if (!Guid.TryParse(entityIdAttr.Id, out var entityId) || entityId == Guid.Empty)
-        {
-            errors.Add(
-                $"Retained entity '{clrType.Name}' has an invalid or empty [{nameof(RetentionEntityIdAttribute)}] value '{entityIdAttr.Id}'."
-            );
+            errors.Add(errorMessage);
             return;
         }
 
@@ -429,12 +400,12 @@ internal static class CohortReadinessValidator
     }
 
     private static void ValidateAnchor(
-        EntityModelSnapshot entity,
+        IEntityType entityType,
         RetainAttribute retainAttr,
         List<string> errors
     )
     {
-        var clrType = entity.ClrType;
+        var clrType = entityType.ClrType;
         if (string.IsNullOrWhiteSpace(retainAttr.AnchorMember))
         {
             errors.Add(
@@ -443,7 +414,8 @@ internal static class CohortReadinessValidator
             return;
         }
 
-        if (!entity.MappedProperties.TryGetValue(retainAttr.AnchorMember, out var anchorProperty))
+        var anchorProperty = entityType.FindProperty(retainAttr.AnchorMember);
+        if (anchorProperty is null)
         {
             errors.Add(
                 $"Retained entity '{clrType.Name}' specifies anchor member '{retainAttr.AnchorMember}', which was not found on the entity."
@@ -500,12 +472,12 @@ internal static class CohortReadinessValidator
     }
 
     private static void ValidateTenancy(
-        EntityModelSnapshot entity,
+        IEntityType entityType,
         CohortOptions options,
         List<string> errors
     )
     {
-        var clrType = entity.ClrType;
+        var clrType = entityType.ClrType;
         var isTenantless =
             clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false) is not null;
         var annotatedTenantProperties = FindAnnotatedTenantProperties(clrType);
@@ -534,7 +506,8 @@ internal static class CohortReadinessValidator
         if (annotatedTenantProperties.Count == 1)
         {
             var tenantPropName = annotatedTenantProperties[0].Name;
-            if (!entity.MappedProperties.TryGetValue(tenantPropName, out var mappedTenantProp))
+            var mappedTenantProp = entityType.FindProperty(tenantPropName);
+            if (mappedTenantProp is null)
             {
                 errors.Add(
                     $"Retained entity '{clrType.Name}' marks '{tenantPropName}' with [{nameof(RetentionTenantAttribute)}], but it is not mapped in EF Core."
@@ -548,10 +521,7 @@ internal static class CohortReadinessValidator
 
         if (
             !string.IsNullOrWhiteSpace(options.TenantPropertyName)
-            && entity.MappedProperties.TryGetValue(
-                options.TenantPropertyName,
-                out var conventionTenantProp
-            )
+            && entityType.FindProperty(options.TenantPropertyName) is { } conventionTenantProp
         )
         {
             ValidateTenantPropertyType(
@@ -571,13 +541,15 @@ internal static class CohortReadinessValidator
     private static void ValidateTenantPropertyType(
         Type clrType,
         string tenantPropName,
-        MappedPropertySnapshot property,
+        IProperty property,
         List<string> errors
     )
     {
         var underlyingClrType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
-        var underlyingProviderType = property.ProviderClrType is not null
-            ? Nullable.GetUnderlyingType(property.ProviderClrType) ?? property.ProviderClrType
+        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+        var providerClrType = converter?.ProviderClrType;
+        var underlyingProviderType = providerClrType is not null
+            ? Nullable.GetUnderlyingType(providerClrType) ?? providerClrType
             : null;
 
         if (underlyingClrType != typeof(Guid) && underlyingProviderType != typeof(Guid))
@@ -589,7 +561,7 @@ internal static class CohortReadinessValidator
     }
 
     private static void ValidateSharedTables(
-        Dictionary<(string Schema, string Table), List<EntityModelSnapshot>> retainedTableOwners,
+        Dictionary<(string Schema, string Table), List<IEntityType>> retainedTableOwners,
         List<string> errors
     )
     {
@@ -600,9 +572,10 @@ internal static class CohortReadinessValidator
                 continue;
             }
 
-            var rootClrType = owners[0].RootClrType;
+            var rootType = owners[0].GetRootType();
             var isSameTphHierarchy =
-                owners.All(o => o.RootClrType == rootClrType) && owners[0].RootHasDiscriminator;
+                owners.All(o => o.GetRootType().ClrType == rootType.ClrType)
+                && rootType.FindDiscriminatorProperty() is not null;
 
             if (!isSameTphHierarchy)
             {

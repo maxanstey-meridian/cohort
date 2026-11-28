@@ -54,7 +54,7 @@ internal sealed class RetentionSweepService(
         );
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
-        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
+        var timeZone = CohortTimeZone.Resolve(options.TimeZone);
 
         var entityFailures = new List<string>();
         RetentionRunOutcome? outcome = null;

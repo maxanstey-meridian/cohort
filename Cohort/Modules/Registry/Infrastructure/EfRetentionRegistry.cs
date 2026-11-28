@@ -3,7 +3,6 @@ using System.Reflection;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
-using Cohort.Modules.Registry.Application;
 using Cohort.Modules.Registry.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -108,77 +107,36 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         return (false, providerName);
     }
 
-    internal static ReadinessModelSnapshot BuildReadinessSnapshot(IModel model)
+    internal static bool IsCohortInternalOrOwned(IEntityType entityType) =>
+        _cohortInternalEntityTypes.Contains(entityType.ClrType) || entityType.IsOwned();
+
+    internal static bool IsRetainedInHierarchy(IEntityType entityType) =>
+        FindNearestRetainOwner(entityType) is not null;
+
+    internal static bool HasRetainedTenantlessEntities(IModel model)
     {
         ArgumentNullException.ThrowIfNull(model);
 
-        var schemaAnnotation =
-            model.FindAnnotation(CohortTableSchema.SchemaAnnotationKey)?.Value as string;
-        var defaultSchema = model.GetDefaultSchema() ?? CohortTableSchema.DefaultSchema;
-
-        var mappedTables = new List<MappedTableSnapshot>();
-        var entities = new List<EntityModelSnapshot>();
-
         foreach (var entityType in model.GetEntityTypes())
         {
-            var tableName = entityType.GetTableName();
-            var resolvedSchema = tableName is not null
-                ? entityType.GetSchema() ?? defaultSchema
-                : null;
-
-            if (tableName is not null && resolvedSchema is not null)
-            {
-                var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
-                var columns = entityType
-                    .GetProperties()
-                    .Select(p =>
-                        storeObject is { } so
-                            ? p.GetColumnName(so) ?? p.GetColumnName()
-                            : p.GetColumnName()
-                    )
-                    .ToHashSet(StringComparer.Ordinal);
-                mappedTables.Add(new MappedTableSnapshot(resolvedSchema, tableName, columns));
-            }
-
-            if (_cohortInternalEntityTypes.Contains(entityType.ClrType) || entityType.IsOwned())
+            if (IsCohortInternalOrOwned(entityType))
             {
                 continue;
             }
 
-            var rootType = entityType.GetRootType();
-            var pk = entityType.FindPrimaryKey();
-            var mappedProperties = entityType
-                .GetProperties()
-                .ToDictionary(
-                    p => p.Name,
-                    p =>
-                    {
-                        var converter = p.GetValueConverter() ?? p.FindTypeMapping()?.Converter;
-                        return new MappedPropertySnapshot(p.ClrType, converter?.ProviderClrType);
-                    },
-                    StringComparer.Ordinal
-                );
-
-            entities.Add(
-                new EntityModelSnapshot(
-                    ClrType: entityType.ClrType,
-                    IsAbstract: entityType.ClrType.IsAbstract,
-                    TableName: tableName,
-                    Schema: resolvedSchema,
-                    HasPrimaryKey: pk is not null && pk.Properties.Count > 0,
-                    IsRetainedInHierarchy: IsRetainedInHierarchy(entityType),
-                    RootClrType: rootType.ClrType,
-                    RootHasDiscriminator: rootType.FindDiscriminatorProperty() is not null,
-                    MappedProperties: mappedProperties
-                )
-            );
+            var clrType = entityType.ClrType;
+            if (
+                clrType.GetCustomAttribute<RetainAttribute>(inherit: false) is not null
+                && clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
+                    is not null
+            )
+            {
+                return true;
+            }
         }
 
-        return new ReadinessModelSnapshot(schemaAnnotation, mappedTables, entities);
+        return false;
     }
-
-    private static bool IsRetainedInHierarchy(IEntityType entityType) =>
-        FindNearestRetainOwner(entityType) is not null;
 
     private static IEntityType? FindNearestRetainOwner(IEntityType entityType)
     {
@@ -216,7 +174,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
 
         var nonOwnedEntities = model
             .GetEntityTypes()
-            .Where(et => !_cohortInternalEntityTypes.Contains(et.ClrType) && !et.IsOwned())
+            .Where(et => !IsCohortInternalOrOwned(et))
             .ToList();
 
         var entities = new List<RetainedEntityMetadata>();
@@ -230,10 +188,10 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                 continue;
             }
 
-            var entityIdAttr = clrType.GetCustomAttribute<RetentionEntityIdAttribute>(
-                inherit: false
-            )!;
-            var entityId = Guid.Parse(entityIdAttr.Id);
+            if (!RetentionEntityIds.TryGetEntityId(clrType, out var entityId, out var idError))
+            {
+                throw new InvalidOperationException(idError);
+            }
             var isTenantless =
                 clrType.GetCustomAttribute<RetentionTenantlessAttribute>(inherit: false)
                 is not null;
@@ -720,24 +678,123 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         ColumnMetadata? tenantColumn
     )
     {
-        var tableName = entityType.GetTableName()!;
-        var resolvedSchema = entityType.GetSchema() ?? defaultSchema;
-        var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+        var tableLocation = TryGetTableLocation(entityType, defaultSchema)
+            ?? throw new InvalidOperationException(
+                $"Entity '{entityType.ClrType.Name}' is not mapped to a table."
+            );
         var pkColumns = entityType
             .FindPrimaryKey()!
-            .Properties.Select(p => CreateColumnMetadata(p, storeObject))
+            .Properties.Select(p => CreateColumnMetadata(p, tableLocation.StoreObject))
             .ToList();
-        var mappedProperties = BuildTableMappedProperties(entityType, storeObject);
+        var mappedProperties = BuildTableMappedProperties(entityType, tableLocation.StoreObject);
 
         return new PhysicalTableTarget(
-            resolvedSchema,
-            tableName,
+            tableLocation.Schema,
+            tableLocation.TableName,
             pkColumns,
             anchorColumn,
             tenantColumn,
             mappedProperties,
             entityType.ClrType
         );
+    }
+
+    private static (
+        string Schema,
+        string TableName,
+        StoreObjectIdentifier? StoreObject
+    )? TryGetTableLocation(IEntityType entityType, string defaultSchema)
+    {
+        var tableName = entityType.GetTableName();
+        if (tableName is null)
+        {
+            return null;
+        }
+
+        var resolvedSchema = entityType.GetSchema() ?? defaultSchema;
+        var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+        return (resolvedSchema, tableName, storeObject);
+    }
+
+    private static (
+        string? Schema,
+        string? TableName,
+        ColumnMetadata Column
+    ) ResolvePropertyTableAndColumn(
+        IProperty property,
+        IEntityType fallbackEntity,
+        EntityMappingKind mappingKind,
+        string? owningTableName,
+        string? owningSchema,
+        StoreObjectIdentifier? owningStoreObject,
+        string defaultSchema,
+        PhysicalTableTarget? matchingTableTarget,
+        PhysicalTableTarget? firstConcreteTarget
+    )
+    {
+        if (mappingKind == EntityMappingKind.Tpt)
+        {
+            var declaringEntity = property.DeclaringType as IEntityType ?? fallbackEntity;
+            if (TryGetTableLocation(declaringEntity, defaultSchema) is { } declaringLocation)
+            {
+                return (
+                    declaringLocation.Schema,
+                    declaringLocation.TableName,
+                    CreateColumnMetadata(property, declaringLocation.StoreObject)
+                );
+            }
+
+            if (owningTableName is not null && owningSchema is not null)
+            {
+                return (
+                    owningSchema,
+                    owningTableName,
+                    CreateColumnMetadata(property, owningStoreObject)
+                );
+            }
+
+            return (null, null, CreateColumnMetadata(property, storeObject: null));
+        }
+
+        if (owningTableName is not null && owningSchema is not null)
+        {
+            if (
+                matchingTableTarget?.MappedProperties is { } matchingMap
+                && matchingMap.TryGetValue(property.Name, out var matchingColumn)
+            )
+            {
+                return (owningSchema, owningTableName, matchingColumn);
+            }
+
+            var targetStoreObject = owningStoreObject
+                ?? StoreObjectIdentifier.Create(fallbackEntity, StoreObjectType.Table);
+            return (
+                owningSchema,
+                owningTableName,
+                CreateColumnMetadata(property, targetStoreObject)
+            );
+        }
+
+        if (firstConcreteTarget is not null)
+        {
+            var column =
+                firstConcreteTarget.MappedProperties is { } firstMap
+                && firstMap.TryGetValue(property.Name, out var firstColumn)
+                    ? firstColumn
+                    : CreateColumnMetadata(property, storeObject: null);
+            return (firstConcreteTarget.Schema, firstConcreteTarget.TableName, column);
+        }
+
+        if (TryGetTableLocation(fallbackEntity, defaultSchema) is { } fallbackLocation)
+        {
+            return (
+                fallbackLocation.Schema,
+                fallbackLocation.TableName,
+                CreateColumnMetadata(property, fallbackLocation.StoreObject)
+            );
+        }
+
+        return (null, null, CreateColumnMetadata(property, storeObject: null));
     }
 
     private static Dictionary<string, ColumnMetadata> BuildTableMappedProperties(
@@ -781,75 +838,17 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
 
         foreach (var property in entityType.GetProperties())
         {
-            string? propSchema;
-            string? propTable;
-            ColumnMetadata column;
-
-            if (mappingKind == EntityMappingKind.Tpt)
-            {
-                var declaringEntity = property.DeclaringType as IEntityType ?? entityType;
-                var declaringTable = declaringEntity.GetTableName();
-                if (declaringTable is not null)
-                {
-                    propTable = declaringTable;
-                    propSchema = declaringEntity.GetSchema() ?? defaultSchema;
-                    var declaringStoreObject = StoreObjectIdentifier.Create(
-                        declaringEntity,
-                        StoreObjectType.Table
-                    );
-                    column = CreateColumnMetadata(property, declaringStoreObject);
-                }
-                else if (tableName is not null && resolvedSchema is not null)
-                {
-                    propTable = tableName;
-                    propSchema = resolvedSchema;
-                    column = CreateColumnMetadata(property, entityStoreObject);
-                }
-                else
-                {
-                    propTable = null;
-                    propSchema = null;
-                    column = CreateColumnMetadata(property, storeObject: null);
-                }
-            }
-            else if (tableName is not null && resolvedSchema is not null)
-            {
-                propTable = tableName;
-                propSchema = resolvedSchema;
-                if (
-                    matchingTableTarget?.MappedProperties is { } matchingMap
-                    && matchingMap.TryGetValue(property.Name, out var matchingColumn)
-                )
-                {
-                    column = matchingColumn;
-                }
-                else
-                {
-                    column = CreateColumnMetadata(property, entityStoreObject);
-                }
-            }
-            else if (firstConcreteTarget is not null)
-            {
-                propTable = firstConcreteTarget.TableName;
-                propSchema = firstConcreteTarget.Schema;
-                if (
-                    firstConcreteTarget.MappedProperties is { } firstMap
-                    && firstMap.TryGetValue(property.Name, out var firstColumn)
-                )
-                {
-                    column = firstColumn;
-                }
-                else
-                {
-                    column = CreateColumnMetadata(property, storeObject: null);
-                }
-            }
-            else
-            {
-                propTable = null;
-                propSchema = null;
-                column = CreateColumnMetadata(property, storeObject: null);
-            }
+            var (propSchema, propTable, column) = ResolvePropertyTableAndColumn(
+                property,
+                entityType,
+                mappingKind,
+                tableName,
+                resolvedSchema,
+                entityStoreObject,
+                defaultSchema,
+                matchingTableTarget,
+                firstConcreteTarget
+            );
 
             mapped[property.Name] = new MappedPropertyMetadata(
                 property.Name,
@@ -960,8 +959,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     continue;
                 }
 
-                var candidateTable = candidate.GetTableName();
-                if (candidateTable is null)
+                if (TryGetTableLocation(candidate, defaultSchema) is not { } candidateLocation)
                 {
                     continue;
                 }
@@ -971,12 +969,10 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     continue;
                 }
 
-                var candidateSchema = candidate.GetSchema() ?? defaultSchema;
-                var candidateStoreObject = StoreObjectIdentifier.Create(
-                    candidate,
-                    StoreObjectType.Table
+                targetsByTable.TryGetValue(
+                    (candidateLocation.Schema, candidateLocation.TableName),
+                    out var target
                 );
-                targetsByTable.TryGetValue((candidateSchema, candidateTable), out var target);
 
                 foreach (var property in candidate.GetProperties())
                 {
@@ -989,7 +985,10 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                         continue;
                     }
 
-                    if (candidateStoreObject is { } so && property.GetColumnName(so) is null)
+                    if (
+                        candidateLocation.StoreObject is { } so
+                        && property.GetColumnName(so) is null
+                    )
                     {
                         continue;
                     }
@@ -998,15 +997,15 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                         target?.MappedProperties is { } targetMap
                         && targetMap.TryGetValue(property.Name, out var targetColumn)
                             ? targetColumn
-                            : CreateColumnMetadata(property, candidateStoreObject);
+                            : CreateColumnMetadata(property, candidateLocation.StoreObject);
 
                     columns.Add(
                         new ErasureSubjectColumnMetadata(
                             attr.Kind,
                             property.Name,
                             column,
-                            candidateSchema,
-                            candidateTable
+                            candidateLocation.Schema,
+                            candidateLocation.TableName
                         )
                     );
                 }
@@ -1055,65 +1054,17 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                         continue;
                     }
 
-                    string? propSchema;
-                    string? propTable;
-                    ColumnMetadata column;
-
-                    if (mappingKind == EntityMappingKind.Tpt)
-                    {
-                        var declaringEntity = property.DeclaringType as IEntityType ?? derived;
-                        var declaringTable = declaringEntity.GetTableName();
-                        if (declaringTable is not null)
-                        {
-                            propTable = declaringTable;
-                            propSchema = declaringEntity.GetSchema() ?? defaultSchema;
-                            var declaringStoreObject = StoreObjectIdentifier.Create(
-                                declaringEntity,
-                                StoreObjectType.Table
-                            );
-                            column = CreateColumnMetadata(property, declaringStoreObject);
-                        }
-                        else if (tableName is not null && resolvedSchema is not null)
-                        {
-                            propTable = tableName;
-                            propSchema = resolvedSchema;
-                            column = CreateColumnMetadata(property, owningStoreObject);
-                        }
-                        else
-                        {
-                            propTable = null;
-                            propSchema = null;
-                            column = CreateColumnMetadata(property, storeObject: null);
-                        }
-                    }
-                    else if (tableName is not null && resolvedSchema is not null)
-                    {
-                        propTable = tableName;
-                        propSchema = resolvedSchema;
-                        var targetStoreObject = owningStoreObject
-                            ?? StoreObjectIdentifier.Create(derived, StoreObjectType.Table);
-                        column = CreateColumnMetadata(property, targetStoreObject);
-                    }
-                    else
-                    {
-                        var derivedTable = derived.GetTableName();
-                        if (derivedTable is not null)
-                        {
-                            propTable = derivedTable;
-                            propSchema = derived.GetSchema() ?? defaultSchema;
-                            var derivedStoreObject = StoreObjectIdentifier.Create(
-                                derived,
-                                StoreObjectType.Table
-                            );
-                            column = CreateColumnMetadata(property, derivedStoreObject);
-                        }
-                        else
-                        {
-                            propTable = null;
-                            propSchema = null;
-                            column = CreateColumnMetadata(property, storeObject: null);
-                        }
-                    }
+                    var (propSchema, propTable, column) = ResolvePropertyTableAndColumn(
+                        property,
+                        derived,
+                        mappingKind,
+                        tableName,
+                        resolvedSchema,
+                        owningStoreObject,
+                        defaultSchema,
+                        matchingTableTarget: null,
+                        firstConcreteTarget: null
+                    );
 
                     columns.Add(
                         new ErasureSubjectColumnMetadata(

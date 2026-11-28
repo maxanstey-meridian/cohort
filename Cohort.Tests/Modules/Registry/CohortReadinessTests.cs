@@ -6,7 +6,6 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
-using Cohort.Modules.Registry.Application;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
 using Cohort.Tests.Support.Postgres;
@@ -1820,12 +1819,11 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
                 .Options
         );
         var options = BuildOptions(o => o.MultiTenant("TenantId"));
-        var snapshot = EfRetentionRegistry.BuildReadinessSnapshot(validContext.Model);
         var validErrors = CohortReadinessValidator.Validate(
             options,
             isNpgsql: true,
             CohortReadinessValidator.NpgsqlProviderName,
-            snapshot
+            validContext.Model
         );
         validErrors.Should().BeEmpty();
 
@@ -1850,46 +1848,32 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     [Fact]
     public void ValidateCohortTables_unions_columns_across_duplicate_table_snapshots()
     {
-        var holdsDef = CohortTableSchema.Tables.Single(t =>
-            t.Name == CohortTableSchema.RetentionHoldsTable
-        );
-        var midpoint = holdsDef.Columns.Count / 2;
-        var firstHalf = holdsDef.Columns.Take(midpoint).ToHashSet(StringComparer.Ordinal);
-        var secondHalf = holdsDef.Columns.Skip(midpoint).ToHashSet(StringComparer.Ordinal);
-
-        var mappedTables = new List<MappedTableSnapshot>
-        {
-            new("public", holdsDef.Name, firstHalf),
-            new("public", holdsDef.Name, secondHalf),
-        };
-        foreach (var tableDef in CohortTableSchema.Tables.Where(t => t.Name != holdsDef.Name))
-        {
-            mappedTables.Add(
-                new MappedTableSnapshot(
-                    "public",
-                    tableDef.Name,
-                    tableDef.Columns.ToHashSet(StringComparer.Ordinal)
-                )
-            );
-        }
-
         var options = BuildOptions(o => o.SingleTenant());
+
+        using var validContext = new SplitCohortHoldsValidContext(
+            new DbContextOptionsBuilder<SplitCohortHoldsValidContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .Options
+        );
         var errors = CohortReadinessValidator.Validate(
             options,
             isNpgsql: true,
             CohortReadinessValidator.NpgsqlProviderName,
-            new ReadinessModelSnapshot("public", mappedTables, [])
+            validContext.Model
         );
         errors.Should().BeEmpty();
 
-        // Dropping one column from both halves still fails validation.
-        secondHalf.Remove("reason");
-        firstHalf.Remove("reason");
+        // Dropping 'reason' from both table-split entities still fails validation.
+        using var missingReasonContext = new SplitCohortHoldsMissingReasonContext(
+            new DbContextOptionsBuilder<SplitCohortHoldsMissingReasonContext>()
+                .UseNpgsql(UnreachableConnectionString)
+                .Options
+        );
         var missingErrors = CohortReadinessValidator.Validate(
             options,
             isNpgsql: true,
             CohortReadinessValidator.NpgsqlProviderName,
-            new ReadinessModelSnapshot("public", mappedTables, [])
+            missingReasonContext.Model
         );
         missingErrors
             .Should()
@@ -1897,6 +1881,227 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
                 e.Contains(CohortTableSchema.RetentionHoldsTable, StringComparison.Ordinal)
                 && e.Contains("reason", StringComparison.Ordinal)
             );
+    }
+
+    [Fact]
+    public void CohortTimeZone_resolves_valid_and_rejects_invalid_identifiers()
+    {
+        CohortTimeZone.TryResolve("UTC", out var utc).Should().BeTrue();
+        utc.Should().NotBeNull();
+        utc!.BaseUtcOffset.Should().Be(TimeSpan.Zero);
+
+        CohortTimeZone.Resolve("UTC").BaseUtcOffset.Should().Be(TimeSpan.Zero);
+
+        CohortTimeZone.TryResolve("Not/A_Real_Zone", out var invalid).Should().BeFalse();
+        invalid.Should().BeNull();
+
+        CohortTimeZone.TryResolve(null, out var nullZone).Should().BeFalse();
+        nullZone.Should().BeNull();
+
+        CohortTimeZone.TryResolve("   ", out var blankZone).Should().BeFalse();
+        blankZone.Should().BeNull();
+
+        var invalidAct = () => CohortTimeZone.Resolve("Not/A_Real_Zone");
+        invalidAct.Should().Throw<InvalidOperationException>().WithMessage("*Not/A_Real_Zone*");
+
+        var blankAct = () => CohortTimeZone.Resolve("   ");
+        blankAct.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task Decoy_trigger_calling_different_function_is_detected_and_replaced_with_cohort_guard()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        // First run installs real hold-guard functions and triggers.
+        await using (
+            var bootstrapContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            var bootstrapReadiness = CreateReadiness(
+                bootstrapContext,
+                o => o.SingleTenant(),
+                new RecordingExecutionScope()
+            );
+            await bootstrapReadiness.EnsureReadyAsync();
+        }
+
+        // Replace Cohort's delete trigger with a decoy trigger of the exact same name calling
+        // an unrelated no-op function.
+        var deleteTriggerName = CohortHoldGuardSql.DeleteTriggerName(_entityIdA);
+        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var decoyCmd = new NpgsqlCommand(
+                $"""
+                CREATE OR REPLACE FUNCTION public.decoy_noop_trigger()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    RETURN NULL;
+                END;
+                $$;
+
+                DROP TRIGGER "{deleteTriggerName}" ON public.plain_items;
+                CREATE TRIGGER "{deleteTriggerName}"
+                    AFTER DELETE ON public.plain_items
+                    FOR EACH STATEMENT
+                    EXECUTE FUNCTION public.decoy_noop_trigger();
+                """,
+                admin
+            );
+            await decoyCmd.ExecuteNonQueryAsync();
+        }
+
+        // A fresh readiness check must inspect pg_trigger.tgfoid, detect the decoy, and
+        // reinstall Cohort's real guard trigger.
+        await using (
+            var verifyContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            var freshReadiness = CreateReadiness(
+                verifyContext,
+                o => o.SingleTenant(),
+                new RecordingExecutionScope()
+            );
+            await freshReadiness.EnsureReadyAsync();
+        }
+
+        await using var verify = new NpgsqlConnection(database.AdminConnectionString);
+        await verify.OpenAsync();
+
+        await using (
+            var inspectCmd = new NpgsqlCommand(
+                $"""
+                SELECT fn.nspname, p.proname
+                FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+                JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = 'plain_items'
+                  AND t.tgname = '{deleteTriggerName}'
+                  AND NOT t.tgisinternal;
+                """,
+                verify
+            )
+        )
+        {
+            await using var reader = await inspectCmd.ExecuteReaderAsync();
+            (await reader.ReadAsync()).Should().BeTrue();
+            reader.GetString(0).Should().Be("public");
+            reader.GetString(1).Should().Be(CohortHoldGuardSql.DeleteGuardFunctionName);
+        }
+
+        // Confirm the restored trigger actually enforces CH001 on a held row.
+        await using (
+            var seedCmd = new NpgsqlCommand(
+                """
+                INSERT INTO public.plain_items ("Id", "CreatedAt")
+                VALUES (99, '2026-06-15T00:00:00Z');
+
+                INSERT INTO public.retention_holds (hold_id, entity_id, record_key, tenant_id, reason, created_at, expires_at, removed_at)
+                VALUES (
+                    @holdId,
+                    @entityId,
+                    public.cohort_key_text(public.cohort_key_value(99)),
+                    NULL,
+                    'decoy replacement hold',
+                    clock_timestamp(),
+                    NULL,
+                    NULL
+                );
+                """,
+                verify
+            )
+        )
+        {
+            seedCmd.Parameters.AddWithValue("holdId", Guid.NewGuid());
+            seedCmd.Parameters.AddWithValue("entityId", _entityIdA);
+            await seedCmd.ExecuteNonQueryAsync();
+        }
+
+        var deleteEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var del = new NpgsqlCommand(
+                    """DELETE FROM public.plain_items WHERE "Id" = 99;""",
+                    verify
+                );
+                await del.ExecuteNonQueryAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        deleteEx.Which.SqlState.Should().Be(HoldGuard.SqlState);
+    }
+
+    [Fact]
+    public async Task Singleton_readiness_cache_avoids_catalog_queries_across_di_scopes()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await using (
+            var initContext = new PlainHostContext(
+                new DbContextOptionsBuilder<PlainHostContext>()
+                    .UseNpgsql(database.MigratorConnectionString)
+                    .Options
+            )
+        )
+        {
+            await initContext.Database.EnsureCreatedAsync();
+        }
+
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            database.MigratorConnectionString
+        );
+
+        var services = new ServiceCollection();
+        services.AddDbContext<PlainHostContext>(o => o.UseNpgsql(capturedConnString));
+        services.AddCohort<PlainHostContext>(o => o.SingleTenant());
+
+        await using var provider = services.BuildServiceProvider();
+
+        IRetentionRegistry firstRegistry;
+        await using (var scope1 = provider.CreateAsyncScope())
+        {
+            var readiness1 = scope1.ServiceProvider.GetRequiredService<ICohortReadiness>();
+            firstRegistry = await readiness1.EnsureReadyAsync();
+        }
+
+        var statementsAfterScope1 = await capture.ReadStatementsAsync();
+        statementsAfterScope1.Should().NotBeEmpty();
+
+        IRetentionRegistry secondRegistry;
+        await using (var scope2 = provider.CreateAsyncScope())
+        {
+            var readiness2 = scope2.ServiceProvider.GetRequiredService<ICohortReadiness>();
+            secondRegistry = await readiness2.EnsureReadyAsync();
+        }
+
+        secondRegistry.Should().BeSameAs(firstRegistry);
+
+        var statementsAfterScope2 = await capture.ReadStatementsAsync();
+        statementsAfterScope2.Count.Should().Be(statementsAfterScope1.Count);
     }
 
     private static Task<long> CountDeleteGuardFunctionsAsync(NpgsqlConnection connection) =>
@@ -2748,6 +2953,83 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         public DateTimeOffset CreatedAt { get; set; }
     }
+
+    private sealed class SplitHoldPrincipal
+    {
+        public Guid HoldId { get; set; }
+        public Guid EntityId { get; set; }
+        public string RecordKey { get; set; } = string.Empty;
+        public Guid? TenantId { get; set; }
+        public SplitHoldDependent Dependent { get; set; } = null!;
+    }
+
+    private sealed class SplitHoldDependent
+    {
+        public Guid HoldId { get; set; }
+        public string Reason { get; set; } = string.Empty;
+        public DateTimeOffset CreatedAt { get; set; }
+        public DateTimeOffset? ExpiresAt { get; set; }
+        public DateTimeOffset? RemovedAt { get; set; }
+    }
+
+    private abstract class SplitCohortHoldsModelContextBase(
+        DbContextOptions options,
+        bool includeReasonColumn
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Ignore<CohortTableSchema.CohortRetentionHoldRecord>();
+
+            modelBuilder.Entity<SplitHoldPrincipal>(entity =>
+            {
+                entity.ToTable(
+                    CohortTableSchema.RetentionHoldsTable,
+                    CohortTableSchema.DefaultSchema
+                );
+                entity.HasKey(e => e.HoldId);
+                entity.Property(e => e.HoldId).HasColumnName("hold_id");
+                entity.Property(e => e.EntityId).HasColumnName("entity_id");
+                entity.Property(e => e.RecordKey).HasColumnName("record_key");
+                entity.Property(e => e.TenantId).HasColumnName("tenant_id");
+                entity
+                    .HasOne(e => e.Dependent)
+                    .WithOne()
+                    .HasForeignKey<SplitHoldDependent>(d => d.HoldId);
+            });
+
+            modelBuilder.Entity<SplitHoldDependent>(entity =>
+            {
+                entity.ToTable(
+                    CohortTableSchema.RetentionHoldsTable,
+                    CohortTableSchema.DefaultSchema
+                );
+                entity.HasKey(e => e.HoldId);
+                entity.Property(e => e.HoldId).HasColumnName("hold_id");
+                if (includeReasonColumn)
+                {
+                    entity.Property(e => e.Reason).HasColumnName("reason");
+                }
+                else
+                {
+                    entity.Ignore(e => e.Reason);
+                }
+
+                entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+                entity.Property(e => e.ExpiresAt).HasColumnName("expires_at");
+                entity.Property(e => e.RemovedAt).HasColumnName("removed_at");
+            });
+        }
+    }
+
+    private sealed class SplitCohortHoldsValidContext(
+        DbContextOptions<SplitCohortHoldsValidContext> options
+    ) : SplitCohortHoldsModelContextBase(options, includeReasonColumn: true);
+
+    private sealed class SplitCohortHoldsMissingReasonContext(
+        DbContextOptions<SplitCohortHoldsMissingReasonContext> options
+    ) : SplitCohortHoldsModelContextBase(options, includeReasonColumn: false);
 
     private sealed class ComplexMappingsReadinessContext(
         DbContextOptions<ComplexMappingsReadinessContext> options

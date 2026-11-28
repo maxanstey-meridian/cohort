@@ -1,6 +1,5 @@
 using System.Collections;
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Linq.Expressions;
 using System.Reflection;
 using Cohort.Application;
@@ -35,6 +34,8 @@ internal sealed record LoadedRetentionEntity(string RecordKey, object Entity);
 
 internal sealed class RetentionStepBatchExecutor
 {
+    private const int CompositePkChunkSize = 100;
+
     private static readonly MethodInfo _loadEntitiesKeyedTypedMethod =
         typeof(RetentionStepBatchExecutor).GetMethod(
             nameof(LoadEntitiesKeyedTypedAsync),
@@ -44,6 +45,12 @@ internal sealed class RetentionStepBatchExecutor
     private static readonly MethodInfo _createKeyListBoxMethod =
         typeof(RetentionStepBatchExecutor).GetMethod(
             nameof(CreateKeyListBox),
+            BindingFlags.Static | BindingFlags.NonPublic
+        )!;
+
+    private static readonly MethodInfo _createKeyValueBoxMethod =
+        typeof(RetentionStepBatchExecutor).GetMethod(
+            nameof(CreateKeyValueBox),
             BindingFlags.Static | BindingFlags.NonPublic
         )!;
 
@@ -211,7 +218,7 @@ internal sealed class RetentionStepBatchExecutor
             );
 
         var pkProperties = primaryKey.Properties;
-        var convertedRows = new List<object[]>(retiringRows.Count);
+        var deduplicatedRows = new List<(object[] Converted, object[] Raw)>(retiringRows.Count);
         var recordKeyByPk = new Dictionary<PkTupleKey, string>(retiringRows.Count);
 
         foreach (var (recordKey, rawRow) in retiringRows)
@@ -231,18 +238,16 @@ internal sealed class RetentionStepBatchExecutor
                 converted[i] = ConvertPkValue(pkProperties[i], rawRow[i]);
             }
 
-            convertedRows.Add(converted);
-            recordKeyByPk.TryAdd(new PkTupleKey(converted), recordKey);
+            if (recordKeyByPk.TryAdd(new PkTupleKey(converted), recordKey))
+            {
+                deduplicatedRows.Add((converted, rawRow));
+            }
         }
 
-        IQueryable<TQueryEntity> query = dbContext
+        IQueryable<TQueryEntity> baseQuery = dbContext
             .Set<TQueryEntity>()
             .AsNoTracking()
             .IgnoreQueryFilters();
-
-        var predicate = BuildPkPredicate<TQueryEntity>(pkProperties, convertedRows);
-        query = query.Where(predicate);
-        query = ApplyPkOrdering(query, pkProperties);
 
         var hasShadowPk = false;
         for (var i = 0; i < pkProperties.Count; i++)
@@ -254,8 +259,76 @@ internal sealed class RetentionStepBatchExecutor
             }
         }
 
-        var result = new List<LoadedRetentionEntity>(retiringRows.Count);
+        IClrPropertyGetter[]? getters = null;
+        if (!hasShadowPk)
+        {
+            getters = new IClrPropertyGetter[pkProperties.Count];
+            for (var i = 0; i < pkProperties.Count; i++)
+            {
+                getters[i] = pkProperties[i].GetGetter();
+            }
+        }
 
+        var result = new List<LoadedRetentionEntity>(deduplicatedRows.Count);
+
+        if (pkProperties.Count == 1)
+        {
+            var predicate = BuildSinglePkPredicate<TQueryEntity>(pkProperties[0], deduplicatedRows);
+            var query = ApplyPkOrdering(baseQuery.Where(predicate), pkProperties);
+            await ExecuteChunkQueryAsync(
+                    query,
+                    pkProperties,
+                    hasShadowPk,
+                    getters,
+                    recordKeyByPk,
+                    result,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            return result;
+        }
+
+        if (deduplicatedRows.Count > CompositePkChunkSize)
+        {
+            deduplicatedRows.Sort(ComparePkTuples);
+        }
+
+        for (var offset = 0; offset < deduplicatedRows.Count; offset += CompositePkChunkSize)
+        {
+            var count = Math.Min(CompositePkChunkSize, deduplicatedRows.Count - offset);
+            var predicate = BuildCompositePkChunkPredicate<TQueryEntity>(
+                pkProperties,
+                deduplicatedRows,
+                offset,
+                count
+            );
+            var query = ApplyPkOrdering(baseQuery.Where(predicate), pkProperties);
+            await ExecuteChunkQueryAsync(
+                    query,
+                    pkProperties,
+                    hasShadowPk,
+                    getters,
+                    recordKeyByPk,
+                    result,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    private static async Task ExecuteChunkQueryAsync<TQueryEntity>(
+        IQueryable<TQueryEntity> query,
+        IReadOnlyList<IProperty> pkProperties,
+        bool hasShadowPk,
+        IClrPropertyGetter[]? getters,
+        Dictionary<PkTupleKey, string> recordKeyByPk,
+        List<LoadedRetentionEntity> result,
+        CancellationToken cancellationToken
+    )
+        where TQueryEntity : class
+    {
         if (hasShadowPk)
         {
             var projected = await ProjectWithPkValuesAsync(query, pkProperties, cancellationToken)
@@ -271,20 +344,14 @@ internal sealed class RetentionStepBatchExecutor
                 }
             }
 
-            return result;
+            return;
         }
 
         var loaded = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-        var getters = new IClrPropertyGetter[pkProperties.Count];
-        for (var i = 0; i < pkProperties.Count; i++)
-        {
-            getters[i] = pkProperties[i].GetGetter();
-        }
-
         foreach (var entity in loaded)
         {
             var values = new object?[pkProperties.Count];
-            for (var i = 0; i < getters.Length; i++)
+            for (var i = 0; i < getters!.Length; i++)
             {
                 values[i] = getters[i].GetClrValue(entity);
             }
@@ -297,8 +364,6 @@ internal sealed class RetentionStepBatchExecutor
                 result.Add(new LoadedRetentionEntity(recordKey, entity));
             }
         }
-
-        return result;
     }
 
     private static Task<List<ProjectedEntity<TQueryEntity>>> ProjectWithPkValuesAsync<TQueryEntity>(
@@ -348,50 +413,156 @@ internal sealed class RetentionStepBatchExecutor
         return true;
     }
 
-    private static Expression<Func<TQueryEntity, bool>> BuildPkPredicate<TQueryEntity>(
-        IReadOnlyList<IProperty> pkProperties,
-        List<object[]> pkRows
+    private static Expression<Func<TQueryEntity, bool>> BuildSinglePkPredicate<TQueryEntity>(
+        IProperty pkProperty,
+        List<(object[] Converted, object[] Raw)> pkRows
     )
     {
         var entityParam = Expression.Parameter(typeof(TQueryEntity), "e");
-        Expression? combined = null;
+        var keyType = pkProperty.ClrType;
+        var box = _createKeyListBoxMethod.MakeGenericMethod(keyType).Invoke(null, [pkRows])!;
+        var valuesExpr = Expression.Field(
+            Expression.Constant(box),
+            nameof(KeyListBox<object>.Values)
+        );
+        var efPropertyCall = BuildEfPropertyCall(entityParam, pkProperty);
+        var containsMethod = _enumerableContainsMethod.MakeGenericMethod(keyType);
+        var containsCall = Expression.Call(containsMethod, valuesExpr, efPropertyCall);
 
-        for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
-        {
-            var pkProperty = pkProperties[colIndex];
-            var keyType = pkProperty.ClrType;
-            var box = _createKeyListBoxMethod
-                .MakeGenericMethod(keyType)
-                .Invoke(null, [pkRows, colIndex])!;
-            var valuesExpr = Expression.Field(
-                Expression.Constant(box),
-                nameof(KeyListBox<object>.Values)
-            );
-            var efPropertyCall = BuildEfPropertyCall(entityParam, pkProperty);
-            var containsMethod = _enumerableContainsMethod.MakeGenericMethod(keyType);
-            var containsCall = Expression.Call(containsMethod, valuesExpr, efPropertyCall);
-
-            combined = combined is null ? containsCall : Expression.AndAlso(combined, containsCall);
-        }
-
-        return Expression.Lambda<Func<TQueryEntity, bool>>(combined!, entityParam);
+        return Expression.Lambda<Func<TQueryEntity, bool>>(containsCall, entityParam);
     }
 
-    private static KeyListBox<T> CreateKeyListBox<T>(List<object[]> pkRows, int colIndex)
+    private static Expression<
+        Func<TQueryEntity, bool>
+    > BuildCompositePkChunkPredicate<TQueryEntity>(
+        IReadOnlyList<IProperty> pkProperties,
+        List<(object[] Converted, object[] Raw)> pkRows,
+        int offset,
+        int count
+    )
     {
-        var seen = new HashSet<T>();
+        var entityParam = Expression.Parameter(typeof(TQueryEntity), "e");
+        var efPropertyCalls = new MethodCallExpression[pkProperties.Count];
+        var boxFactories = new MethodInfo[pkProperties.Count];
+        for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
+        {
+            efPropertyCalls[colIndex] = BuildEfPropertyCall(entityParam, pkProperties[colIndex]);
+            boxFactories[colIndex] = _createKeyValueBoxMethod.MakeGenericMethod(
+                pkProperties[colIndex].ClrType
+            );
+        }
+
+        var tuplePredicates = new Expression[count];
+        for (var rowIndex = 0; rowIndex < count; rowIndex++)
+        {
+            var convertedRow = pkRows[offset + rowIndex].Converted;
+            Expression? tupleExpr = null;
+            for (var colIndex = 0; colIndex < pkProperties.Count; colIndex++)
+            {
+                var box = boxFactories[colIndex].Invoke(null, [convertedRow[colIndex]])!;
+                var valueExpr = Expression.Field(
+                    Expression.Constant(box),
+                    nameof(KeyValueBox<object>.Value)
+                );
+                var eq = Expression.Equal(efPropertyCalls[colIndex], valueExpr);
+                tupleExpr = tupleExpr is null ? eq : Expression.AndAlso(tupleExpr, eq);
+            }
+
+            tuplePredicates[rowIndex] = tupleExpr!;
+        }
+
+        var body = CombineOrElseBalanced(tuplePredicates, 0, count);
+        return Expression.Lambda<Func<TQueryEntity, bool>>(body, entityParam);
+    }
+
+    private static Expression CombineOrElseBalanced(Expression[] expressions, int start, int length)
+    {
+        if (length == 1)
+        {
+            return expressions[start];
+        }
+
+        var mid = length / 2;
+        var left = CombineOrElseBalanced(expressions, start, mid);
+        var right = CombineOrElseBalanced(expressions, start + mid, length - mid);
+        return Expression.OrElse(left, right);
+    }
+
+    private static int ComparePkTuples(
+        (object[] Converted, object[] Raw) left,
+        (object[] Converted, object[] Raw) right
+    )
+    {
+        var count = left.Converted.Length;
+        for (var i = 0; i < count; i++)
+        {
+            var cmp = ComparePkComponent(
+                left.Converted[i],
+                right.Converted[i],
+                left.Raw[i],
+                right.Raw[i]
+            );
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+        }
+
+        return 0;
+    }
+
+    private static int ComparePkComponent(
+        object leftConverted,
+        object rightConverted,
+        object leftRaw,
+        object rightRaw
+    )
+    {
+        if (leftConverted is string leftStr && rightConverted is string rightStr)
+        {
+            return StringComparer.Ordinal.Compare(leftStr, rightStr);
+        }
+
+        if (
+            leftConverted is IComparable leftComparable
+            && leftConverted.GetType() == rightConverted.GetType()
+        )
+        {
+            return leftComparable.CompareTo(rightConverted);
+        }
+
+        if (leftRaw is string leftRawStr && rightRaw is string rightRawStr)
+        {
+            return StringComparer.Ordinal.Compare(leftRawStr, rightRawStr);
+        }
+
+        if (leftRaw is byte[] leftBytes && rightRaw is byte[] rightBytes)
+        {
+            return leftBytes.AsSpan().SequenceCompareTo(rightBytes);
+        }
+
+        if (leftRaw is IComparable leftRawComparable && leftRaw.GetType() == rightRaw.GetType())
+        {
+            return leftRawComparable.CompareTo(rightRaw);
+        }
+
+        return StringComparer.Ordinal.Compare(leftConverted.ToString(), rightConverted.ToString());
+    }
+
+    private static KeyListBox<T> CreateKeyListBox<T>(
+        List<(object[] Converted, object[] Raw)> pkRows
+    )
+    {
         var values = new List<T>(pkRows.Count);
         for (var i = 0; i < pkRows.Count; i++)
         {
-            var value = (T)pkRows[i][colIndex];
-            if (seen.Add(value))
-            {
-                values.Add(value);
-            }
+            values.Add((T)pkRows[i].Converted[0]);
         }
 
         return new KeyListBox<T>(values);
     }
+
+    private static KeyValueBox<T> CreateKeyValueBox<T>(object value) => new((T)value);
 
     private static IQueryable<TQueryEntity> ApplyPkOrdering<TQueryEntity>(
         IQueryable<TQueryEntity> query,
@@ -444,79 +615,25 @@ internal sealed class RetentionStepBatchExecutor
         ArgumentNullException.ThrowIfNull(property);
         ArgumentNullException.ThrowIfNull(rawValue);
 
-        if (property.GetValueConverter() is { } converter)
-        {
-            if (converter.ProviderClrType.IsInstanceOfType(rawValue))
-            {
-                return converter.ConvertFromProvider(rawValue)
-                    ?? throw new InvalidOperationException(
-                        $"ValueConverter for primary key property '{property.Name}' returned null."
-                    );
-            }
-
-            if (converter.ModelClrType.IsInstanceOfType(rawValue))
-            {
-                return rawValue;
-            }
-
-            var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
-                ?? converter.ProviderClrType;
-            var coercedProviderValue = PostgresParameterBinder.TryCoerceTemporalValue(
-                rawValue,
-                targetProviderType,
-                timeZone: null,
-                out var temporalProviderValue
-            )
-                ? AdjustTemporalKindForProperty(temporalProviderValue, property)
-                : Convert.ChangeType(rawValue, targetProviderType, CultureInfo.InvariantCulture);
-            return converter.ConvertFromProvider(coercedProviderValue)
-                ?? throw new InvalidOperationException(
-                    $"ValueConverter for primary key property '{property.Name}' returned null."
-                );
-        }
-
-        if (property.ClrType.IsInstanceOfType(rawValue))
-        {
-            return rawValue;
-        }
-
-        var underlyingType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
-        if (underlyingType.IsEnum)
-        {
-            return Enum.ToObject(underlyingType, rawValue);
-        }
-
-        if (
-            PostgresParameterBinder.TryCoerceTemporalValue(
-                rawValue,
-                underlyingType,
-                timeZone: null,
-                out var temporalValue
-            )
+        return PostgresParameterBinder.ConvertProviderValueToModel(
+            property.ClrType,
+            property.GetColumnType(),
+            property.GetValueConverter(),
+            rawValue
         )
-        {
-            return AdjustTemporalKindForProperty(temporalValue, property);
-        }
-
-        return Convert.ChangeType(rawValue, underlyingType, CultureInfo.InvariantCulture);
-    }
-
-    private static object AdjustTemporalKindForProperty(object value, IProperty property)
-    {
-        if (
-            value is DateTime dt
-            && PostgresParameterBinder.IsTimestampWithoutTimeZone(property.GetColumnType())
-        )
-        {
-            return DateTime.SpecifyKind(dt, DateTimeKind.Unspecified);
-        }
-
-        return value;
+            ?? throw new InvalidOperationException(
+                $"ValueConverter for primary key property '{property.Name}' returned null."
+            );
     }
 
     private sealed class KeyListBox<T>(List<T> values)
     {
         public readonly List<T> Values = values;
+    }
+
+    private sealed class KeyValueBox<T>(T value)
+    {
+        public readonly T Value = value;
     }
 
     private sealed record ProjectedEntity<TQueryEntity>(TQueryEntity Entity, object?[] KeyValues);

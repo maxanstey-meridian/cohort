@@ -1,4 +1,5 @@
 using System.Globalization;
+using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
 
@@ -47,7 +48,7 @@ internal static class TptSqlPlanBuilder
         string? markerPropertyName = null
     )
     {
-        var qualifiedOwningTable = PostgresBatchSweepEngine.QualifyTable(
+        var qualifiedOwningTable = PostgresRowLocatorSql.QualifyTable(
             entity.Schema!,
             entity.TableName!
         );
@@ -72,22 +73,12 @@ internal static class TptSqlPlanBuilder
             lastRowSelectCols[i] = $"lr.{q}";
         }
 
-        var ancestorJoins = new List<string>(hierarchy.AncestorTables.Count);
-        var classifyLeftJoins = new List<string>(hierarchy.AncestorTables.Count);
-        var lockTargets = new List<string>(1 + hierarchy.AncestorTables.Count) { "t" };
-
-        for (var i = 0; i < hierarchy.AncestorTables.Count; i++)
-        {
-            var ancestor = hierarchy.AncestorTables[i];
-            var alias = $"a{i.ToString(CultureInfo.InvariantCulture)}";
-            lockTargets.Add(alias);
-
-            var joinConditions = BuildTptPkJoin(alias, ancestor.PrimaryKeyColumns, quotedPkOnT);
-            var joinClause =
-                $"{PostgresBatchSweepEngine.QualifyTable(ancestor.Schema, ancestor.TableName)} {alias} ON {joinConditions}";
-            ancestorJoins.Add($"JOIN {joinClause}");
-            classifyLeftJoins.Add($"LEFT JOIN {joinClause}");
-        }
+        var tpt = PostgresRowLocatorSql.BuildTptAncestorsAndExclusions(
+            entity,
+            hierarchy,
+            quotedPkOnT,
+            resolveTenant: isTenanted
+        );
 
         string anchorAlias;
         ColumnMetadata anchorColumn;
@@ -106,30 +97,6 @@ internal static class TptSqlPlanBuilder
         var anchorExpr =
             $"{anchorAlias}.{CohortHoldGuardSql.QuoteIdentifier(anchorColumn.ColumnName)}";
 
-        string? tenantExpr = null;
-        ColumnMetadata? tenantColumn = null;
-        if (isTenanted)
-        {
-            string tenantAlias;
-            if (hierarchy.TenantTableIndex is { } tenantIdx and >= 0)
-            {
-                tenantAlias = $"a{tenantIdx.ToString(CultureInfo.InvariantCulture)}";
-                tenantColumn = hierarchy.AncestorTables[tenantIdx].TenantColumn
-                    ?? entity.TenantColumn;
-            }
-            else
-            {
-                tenantAlias = "t";
-                tenantColumn = entity.TenantColumn;
-            }
-
-            if (tenantColumn is not null)
-            {
-                tenantExpr =
-                    $"{tenantAlias}.{CohortHoldGuardSql.QuoteIdentifier(tenantColumn.ColumnName)}";
-            }
-        }
-
         string? markerAlias = null;
         ColumnMetadata? markerColumn = null;
         if (markerPropertyName is not null)
@@ -147,18 +114,6 @@ internal static class TptSqlPlanBuilder
             markerColumn = markerProp.Column;
         }
 
-        var excludedPredicates = new List<string>(hierarchy.ExcludedSubtypeTables.Count);
-        for (var j = 0; j < hierarchy.ExcludedSubtypeTables.Count; j++)
-        {
-            var excluded = hierarchy.ExcludedSubtypeTables[j];
-            var exAlias = $"ex{j.ToString(CultureInfo.InvariantCulture)}";
-            var exConditions = BuildTptPkJoin(exAlias, excluded.PrimaryKeyColumns, quotedPkOnT);
-
-            excludedPredicates.Add(
-                $"NOT EXISTS (SELECT 1 FROM {PostgresBatchSweepEngine.QualifyTable(excluded.Schema, excluded.TableName)} {exAlias} WHERE {exConditions})"
-            );
-        }
-
         return new TptSqlPlan(
             QualifiedOwningTable: qualifiedOwningTable,
             QuotedPkOnT: quotedPkOnT,
@@ -168,16 +123,16 @@ internal static class TptSqlPlanBuilder
             OrderAscOnT: string.Join(", ", orderAscOnTParts),
             OrderDesc: string.Join(", ", orderDescParts),
             LastRowColsList: string.Join(", ", lastRowSelectCols),
-            AncestorJoinClause: string.Join("\n", ancestorJoins),
-            ClassifyLeftJoinClause: string.Join("\n", classifyLeftJoins),
-            LockTargetsList: string.Join(", ", lockTargets),
+            AncestorJoinClause: tpt.AncestorJoinClause,
+            ClassifyLeftJoinClause: tpt.ClassifyLeftJoinClause,
+            LockTargetsList: tpt.LockTargetsList,
             AnchorExpr: anchorExpr,
             AnchorColumn: anchorColumn,
-            TenantExpr: tenantExpr,
-            TenantColumn: tenantColumn,
+            TenantExpr: tpt.TenantExpr,
+            TenantColumn: tpt.TenantColumn,
             MarkerAlias: markerAlias,
             MarkerColumn: markerColumn,
-            ExcludedPredicates: excludedPredicates
+            ExcludedPredicates: tpt.ExcludedPredicates
         );
     }
 
@@ -324,17 +279,7 @@ internal static class TptSqlPlanBuilder
         string targetAlias,
         IReadOnlyList<ColumnMetadata> targetPkColumns,
         string[] owningPkExpressions
-    )
-    {
-        var conditions = new string[owningPkExpressions.Length];
-        for (var k = 0; k < owningPkExpressions.Length; k++)
-        {
-            var col = CohortHoldGuardSql.QuoteIdentifier(targetPkColumns[k].ColumnName);
-            conditions[k] = $"{targetAlias}.{col} = {owningPkExpressions[k]}";
-        }
-
-        return string.Join(" AND ", conditions);
-    }
+    ) => PostgresRowLocatorSql.BuildTptPkJoin(targetAlias, targetPkColumns, owningPkExpressions);
 
     internal static SortedSet<int> ExpandOwnedDescendantsToLock(
         TptHierarchyMetadata hierarchy,
@@ -434,11 +379,12 @@ internal static class TptSqlPlanBuilder
                 $"p.{CohortHoldGuardSql.QuoteIdentifier(entity.PrimaryKeyColumns[k].ColumnName)}";
         }
 
-        var joinCond = BuildTptPkJoin("tgt", matched.PrimaryKeyColumns, pkOnP);
-        var qualifiedTarget = PostgresBatchSweepEngine.QualifyTable(
-            matched.Schema,
-            matched.TableName
+        var joinCond = PostgresRowLocatorSql.BuildTptPkJoin(
+            "tgt",
+            matched.PrimaryKeyColumns,
+            pkOnP
         );
+        var qualifiedTarget = PostgresRowLocatorSql.QualifyTable(matched.Schema, matched.TableName);
         return ("tgt", $"JOIN {qualifiedTarget} tgt ON {joinCond}");
     }
 }

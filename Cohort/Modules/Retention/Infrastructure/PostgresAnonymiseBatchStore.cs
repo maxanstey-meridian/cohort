@@ -103,7 +103,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                 )
                 : null;
 
-        var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
+        var qualifiedTable = PostgresRowLocatorSql.QualifyTable(target.Schema, target.TableName);
         var (originalValueSlots, originalSlotByFactorySlot, extraSelectExpressions) =
             CollectOriginalValueSelections([tablePlan]);
 
@@ -706,7 +706,7 @@ internal sealed class PostgresAnonymiseBatchStore(
                             var rawOriginal = row.ExtraValues[origIndex];
                             originalValue = rawOriginal is null
                                 ? null
-                                : ConvertOriginalValueFromProvider(
+                                : PostgresParameterBinder.ConvertProviderValueToModel(
                                     originalValueSlots[origIndex].Column,
                                     rawOriginal
                                 );
@@ -1035,68 +1035,6 @@ internal sealed class PostgresAnonymiseBatchStore(
                 $"Unsupported anonymise method '{member.Method}' on property '{member.PropertyName}'."
             ),
         };
-
-    private static object? ConvertOriginalValueFromProvider(ColumnMetadata column, object rawValue)
-    {
-        if (column.ValueConverter is { } converter)
-        {
-            if (converter.ProviderClrType.IsInstanceOfType(rawValue))
-            {
-                return converter.ConvertFromProvider(rawValue);
-            }
-
-            if (converter.ModelClrType.IsInstanceOfType(rawValue))
-            {
-                return rawValue;
-            }
-
-            var targetProviderType = Nullable.GetUnderlyingType(converter.ProviderClrType)
-                ?? converter.ProviderClrType;
-            if (
-                PostgresParameterBinder.TryCoerceTemporalValue(
-                    rawValue,
-                    targetProviderType,
-                    timeZone: null,
-                    out var coercedTemporal
-                )
-            )
-            {
-                return converter.ConvertFromProvider(coercedTemporal);
-            }
-
-            var coercedProviderValue = Convert.ChangeType(
-                rawValue,
-                targetProviderType,
-                CultureInfo.InvariantCulture
-            );
-            return converter.ConvertFromProvider(coercedProviderValue);
-        }
-
-        if (column.ClrType.IsInstanceOfType(rawValue))
-        {
-            return rawValue;
-        }
-
-        var underlyingType = Nullable.GetUnderlyingType(column.ClrType) ?? column.ClrType;
-        if (
-            PostgresParameterBinder.TryCoerceTemporalValue(
-                rawValue,
-                underlyingType,
-                timeZone: null,
-                out var coercedValue
-            )
-        )
-        {
-            return coercedValue;
-        }
-
-        if (underlyingType.IsEnum)
-        {
-            return Enum.ToObject(underlyingType, rawValue);
-        }
-
-        return rawValue;
-    }
 
     private static string FormatValuesParameterExpression(
         string paramName,

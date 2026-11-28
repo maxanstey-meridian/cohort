@@ -33,11 +33,12 @@ invariants:
       - CohortReadinessTests.Postgres_below_15_refuses_inside_readiness_scope
       - CohortReadinessTests.Missing_retained_table_throws_CohortReadinessException_listing_missing_table
   - id: REG-003
-    title: Readiness auto-install guards all five mapping shapes and partition hierarchies under a transaction-scoped advisory lock, skipping caching in caller transactions or partitioned models
-    rule: Readiness auto-install acquires pg_advisory_xact_lock on cohort:readiness:<schema> inside PostgresUnitOfWork, re-checks missing functions and triggers in deterministic (Schema, TableName, EntityId) order across every physical table of Plain, TableSplitting, TPH, TPT, and TPC entities, installs statement-level AFTER DELETE triggers on non-partitioned tables, partitioned parents (relkind = 'p'), intermediate sub-partitions (relkind = 'p'), and recursive leaf partitions (relkind = 'r') discovered via pg_catalog.pg_inherits (and BEFORE TRUNCATE triggers on non-partitioned tables and recursive leaf partitions), and skips per-scope caching whenever PostgresUnitOfWork.HasActiveCallerTransactionAsync detects an active caller transaction or any retained physical table is declaratively partitioned.
-    why: Transaction-scoped advisory locking prevents concurrent cold-start DDL deadlocks and duplicate-object races while remaining compatible with PgBouncer transaction pooling, recursive partition guarding ensures DELETE and TRUNCATE at any partition level enforce CH001, caller-transaction cache gating prevents a rolled-back caller transaction from leaving stale readiness state cached, and bypassing per-scope caching for partitioned models ensures newly attached partitions are auto-guarded on the next EnsureReadyAsync call.
+    title: Readiness auto-install guards all five mapping shapes and partition hierarchies under a transaction-scoped advisory lock, verifying trigger function identity and caching per IModel in a singleton cache except in caller transactions or partitioned models
+    rule: Readiness auto-install acquires pg_advisory_xact_lock on cohort:readiness:<schema> inside PostgresUnitOfWork, re-checks missing functions and triggers in deterministic (Schema, TableName, EntityId) order across every physical table of Plain, TableSplitting, TPH, TPT, and TPC entities — verifying via pg_trigger.tgfoid joined to pg_proc and pg_namespace that each enabled trigger points to Cohort's guard function in cohortSchema — installs statement-level AFTER DELETE triggers on non-partitioned tables, partitioned parents (relkind = 'p'), intermediate sub-partitions (relkind = 'p'), and recursive leaf partitions (relkind = 'r') discovered via pg_catalog.pg_inherits (and BEFORE TRUNCATE triggers on non-partitioned tables and recursive leaf partitions), caches verified readiness in singleton CohortReadinessCache keyed by (IModel, DataSource, Database, CohortSchema, CohortOptions), and skips caching whenever PostgresUnitOfWork.HasActiveCallerTransactionAsync detects an active caller transaction or any retained physical table is declaratively partitioned.
+    why: Transaction-scoped advisory locking prevents concurrent cold-start DDL deadlocks and duplicate-object races while remaining compatible with PgBouncer transaction pooling, verifying pg_trigger.tgfoid prevents decoy triggers with matching names from bypassing hold protection, recursive partition guarding ensures DELETE and TRUNCATE at any partition level enforce CH001, singleton caching eliminates redundant catalog queries across DI scopes, caller-transaction cache gating prevents a rolled-back caller transaction from leaving stale readiness state cached, and bypassing caching for partitioned models ensures newly attached partitions are auto-guarded on the next EnsureReadyAsync call.
     owner:
       - PostgresCohortReadiness.EnsureReadyAsync
+      - CohortReadinessCache
       - PostgresUnitOfWork.HasActiveCallerTransactionAsync
       - CohortHoldGuardSql.BuildGuardHeldRowsSql
     proof:
@@ -47,6 +48,8 @@ invariants:
       - CohortReadinessTests.Readiness_cache_gating_under_TransactionScope_reinstalls_after_rollback
       - CohortReadinessTests.Readiness_cache_gating_under_raw_NpgsqlTransaction_reinstalls_after_rollback
       - CohortReadinessTests.Happy_path_auto_installs_hold_guards_on_plain_and_partitioned_tables_and_caches_plain_per_scope
+      - CohortReadinessTests.Decoy_trigger_calling_different_function_is_detected_and_replaced_with_cohort_guard
+      - CohortReadinessTests.Singleton_readiness_cache_avoids_catalog_queries_across_di_scopes
       - CohortReadinessTests.Auto_installs_hold_guards_for_tph_tpt_tpc_table_splitting_and_subpartitioned_tables
       - CohortReadinessTests.Newly_attached_leaf_partition_is_auto_guarded_on_next_EnsureReadyAsync_in_same_scope_and_enforces_CH001
       - CohortHoldGuardSqlTests.GuardHeldRows_attaches_recursively_to_subpartitioned_hierarchy_and_enforces_CH001

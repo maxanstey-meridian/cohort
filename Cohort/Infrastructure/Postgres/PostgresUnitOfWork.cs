@@ -12,7 +12,6 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
     private readonly string? _savepointName;
     private readonly string? _previousLockTimeout;
     private UnitOfWorkState _state = UnitOfWorkState.Active;
-    private bool _disposed;
 
     private PostgresUnitOfWork(
         NpgsqlConnection connection,
@@ -111,11 +110,13 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
         }
 
         var connection = lease.Connection;
-        var efTransaction =
-            dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
-
-        if (efTransaction is not null)
+        if (
+            await HasActiveCallerTransactionAsync(dbContext, lease, cancellationToken)
+                .ConfigureAwait(false)
+        )
         {
+            var efTransaction =
+                dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
             return await BeginInCallerTransactionAsync(
                     connection,
                     efTransaction,
@@ -125,49 +126,9 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
                 .ConfigureAwait(false);
         }
 
-        if (System.Transactions.Transaction.Current is not null)
-        {
-            return await BeginInCallerTransactionAsync(
-                    connection,
-                    transaction: null,
-                    lockTimeout,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-
-        if (
-            !lease.OpenedByCohort
-            && await HasActiveCallerTransactionAsync(dbContext, lease, cancellationToken)
-                .ConfigureAwait(false)
-        )
-        {
-            return await BeginInCallerTransactionAsync(
-                    connection,
-                    transaction: null,
-                    lockTimeout,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-
-        NpgsqlTransaction? ownedTransaction;
-        try
-        {
-            ownedTransaction = await connection
-                .BeginTransactionAsync(DataIsolationLevel.ReadCommitted, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (InvalidOperationException) when (!lease.OpenedByCohort)
-        {
-            return await BeginInCallerTransactionAsync(
-                    connection,
-                    transaction: null,
-                    lockTimeout,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
+        var ownedTransaction = await connection
+            .BeginTransactionAsync(DataIsolationLevel.ReadCommitted, cancellationToken)
+            .ConfigureAwait(false);
 
         try
         {
@@ -198,7 +159,7 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
 
     public async Task CommitAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(_state == UnitOfWorkState.Disposed, this);
 
         if (_state != UnitOfWorkState.Active)
         {
@@ -241,7 +202,7 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
 
     public async Task RollbackAsync(CancellationToken cancellationToken = default)
     {
-        if (_state == UnitOfWorkState.RolledBack)
+        if (_state is UnitOfWorkState.RolledBack or UnitOfWorkState.Disposed)
         {
             return;
         }
@@ -258,22 +219,24 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (_state == UnitOfWorkState.Disposed)
         {
             return;
         }
 
-        _disposed = true;
+        var wasActive = _state == UnitOfWorkState.Active;
+        _state = UnitOfWorkState.Disposed;
 
         try
         {
-            if (_state == UnitOfWorkState.Active)
+            if (wasActive)
             {
                 await RollbackCoreAsync(CancellationToken.None).ConfigureAwait(false);
             }
         }
         finally
         {
+            _state = UnitOfWorkState.Disposed;
             if (_ownedTransaction is not null)
             {
                 await _ownedTransaction.DisposeAsync().ConfigureAwait(false);
@@ -453,5 +416,6 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
         Active = 0,
         Committed = 1,
         RolledBack = 2,
+        Disposed = 3,
     }
 }

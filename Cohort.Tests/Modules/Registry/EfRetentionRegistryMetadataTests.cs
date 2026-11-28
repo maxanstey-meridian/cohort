@@ -793,6 +793,66 @@ public sealed class EfRetentionRegistryMetadataTests
             );
     }
 
+    [Fact]
+    public void HasRetainedTenantlessEntities_detects_retained_tenantless_entities_and_ignores_others()
+    {
+        using var withTenantless = CreateContext<TenantlessDetectionWithContext>();
+        EfRetentionRegistry.HasRetainedTenantlessEntities(withTenantless.Model).Should().BeTrue();
+
+        using var withoutTenantless = CreateContext<TenantlessDetectionWithoutContext>();
+        EfRetentionRegistry
+            .HasRetainedTenantlessEntities(withoutTenantless.Model)
+            .Should()
+            .BeFalse();
+    }
+
+    private sealed class TenantlessDetectionWithContext(
+        DbContextOptions<TenantlessDetectionWithContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<RetainedTenantlessProbe>();
+        }
+    }
+
+    private sealed class TenantlessDetectionWithoutContext(
+        DbContextOptions<TenantlessDetectionWithoutContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<UnretainedTenantlessProbe>();
+            modelBuilder.Entity<RetainedTenantedProbe>();
+        }
+    }
+
+    [Retain("probe", "CreatedAt")]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000001")]
+    [RetentionTenantless]
+    private sealed class RetainedTenantlessProbe
+    {
+        public int Id { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionTenantless]
+    private sealed class UnretainedTenantlessProbe
+    {
+        public int Id { get; set; }
+    }
+
+    [Retain("probe-tenanted", "CreatedAt")]
+    [RetentionEntityId("f1000000-0000-0000-0000-000000000002")]
+    private sealed class RetainedTenantedProbe
+    {
+        public int Id { get; set; }
+        public Guid TenantId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
     private static TContext CreateContext<TContext>()
         where TContext : DbContext
     {

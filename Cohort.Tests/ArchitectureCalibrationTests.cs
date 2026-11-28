@@ -30,11 +30,6 @@ public sealed class ArchitectureCalibrationTests
         .ResideInNamespaceMatching(@"^Cohort\.Modules\.Retention(\.|$)")
         .As("Cohort.Modules.Retention");
 
-    private static readonly GivenTypesConjunctionWithDescription _erasureTypes = Types()
-        .That()
-        .ResideInNamespaceMatching(@"^Cohort\.Modules\.Erasure(\.|$)")
-        .As("Cohort.Modules.Erasure");
-
     private static readonly GivenTypesConjunctionWithDescription _domainTypes = Types()
         .That()
         .ResideInNamespaceMatching(@"^Cohort\.Domain(\.|$)")
@@ -51,7 +46,6 @@ public sealed class ArchitectureCalibrationTests
         _registryTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
         _holdsTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
         _retentionTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
-        _erasureTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
         _domainTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
         _applicationTypes.GetObjects(_cohortArchitecture).Should().NotBeEmpty();
     }
@@ -106,7 +100,6 @@ public sealed class ArchitectureCalibrationTests
             ("Registry", _registryTypes),
             ("Holds", _holdsTypes),
             ("Retention", _retentionTypes),
-            ("Erasure", _erasureTypes),
         };
 
         foreach (var (moduleName, moduleTypes) in modules)
@@ -141,32 +134,17 @@ public sealed class ArchitectureCalibrationTests
             .NotDependOnAny(_holdsTypes)
             .AndShould()
             .NotDependOnAny(_retentionTypes)
-            .AndShould()
-            .NotDependOnAny(_erasureTypes)
             .Check(_cohortArchitecture);
     }
 
     [Fact]
-    public void HoldsModule_DoesNotDependOnRetentionOrErasure()
+    public void HoldsModule_DoesNotDependOnRetention()
     {
         Types()
             .That()
             .Are(_holdsTypes)
             .Should()
             .NotDependOnAny(_retentionTypes)
-            .AndShould()
-            .NotDependOnAny(_erasureTypes)
-            .Check(_cohortArchitecture);
-    }
-
-    [Fact]
-    public void RetentionModule_DoesNotDependOnErasure()
-    {
-        Types()
-            .That()
-            .Are(_retentionTypes)
-            .Should()
-            .NotDependOnAny(_erasureTypes)
             .Check(_cohortArchitecture);
     }
 

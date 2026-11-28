@@ -1159,13 +1159,13 @@ public sealed class PostgresUnitOfWorkTests(
             .BeTrue();
         pIntConv!.Value.Should().Be("id:99");
 
-        // IFormattable -> string (direct and through string ValueConverter)
+        // Arbitrary IFormattable values (int, decimal, DateTime) are NOT coerced to string;
+        // only explicit string -> string and Guid -> string ("D") bind against string columns.
         PostgresParameterBinder
             .TryCreateErasureSubjectParameter(textCol, "p8a", 42, null, out var pIntToStr)
             .Should()
-            .BeTrue();
-        pIntToStr!.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
-        pIntToStr.Value.Should().Be("42");
+            .BeFalse();
+        pIntToStr.Should().BeNull();
 
         PostgresParameterBinder
             .TryCreateErasureSubjectParameter(
@@ -1176,8 +1176,20 @@ public sealed class PostgresUnitOfWorkTests(
                 out var pDecToUpper
             )
             .Should()
-            .BeTrue();
-        pDecToUpper!.Value.Should().Be("12.5");
+            .BeFalse();
+        pDecToUpper.Should().BeNull();
+
+        PostgresParameterBinder
+            .TryCreateErasureSubjectParameter(
+                textCol,
+                "p8c",
+                new DateTime(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc),
+                null,
+                out var pDateToStr
+            )
+            .Should()
+            .BeFalse();
+        pDateToStr.Should().BeNull();
 
         // Incompatible values return false without throwing
         PostgresParameterBinder

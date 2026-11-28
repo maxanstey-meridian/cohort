@@ -50,12 +50,31 @@ internal sealed class RetentionHoldsService(
             .ConfigureAwait(false);
     }
 
-    public async Task RemoveAsync(Guid holdId, CancellationToken cancellationToken = default)
+    public async Task RemoveAsync(
+        Guid holdId,
+        TenantContext? tenant = null,
+        CancellationToken cancellationToken = default
+    )
     {
+        if (options.TenancyMode == TenancyMode.SingleTenant)
+        {
+            if (tenant is not null)
+            {
+                throw new ArgumentException(
+                    "TenantContext must be null when Cohort is configured for SingleTenant mode.",
+                    nameof(tenant)
+                );
+            }
+        }
+        else if (tenant is not null && tenant.Id == Guid.Empty)
+        {
+            throw new ArgumentException("Tenant.Id cannot be empty.", nameof(tenant));
+        }
+
         var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
         var removedAt = timeProvider.GetUtcNow();
         await holdStore
-            .RemoveAsync(registry.CohortSchema, holdId, removedAt, cancellationToken)
+            .RemoveAsync(registry.CohortSchema, holdId, tenant?.Id, removedAt, cancellationToken)
             .ConfigureAwait(false);
     }
 

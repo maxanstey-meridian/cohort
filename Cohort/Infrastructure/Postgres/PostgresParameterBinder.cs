@@ -258,26 +258,6 @@ internal static class PostgresParameterBinder
             return true;
         }
 
-        if (providerType == typeof(string) && subjectValue is IFormattable formattable)
-        {
-            var formatted = formattable.ToString(null, CultureInfo.InvariantCulture);
-            if (converter is not null && underlyingModelType == typeof(string))
-            {
-                var converted = converter.ConvertToProvider(formatted);
-                if (converted is null)
-                {
-                    parameter = null;
-                    return false;
-                }
-
-                parameter = CreateProviderParameter(column, parameterName, converted);
-                return true;
-            }
-
-            parameter = CreateProviderParameter(column, parameterName, formatted);
-            return true;
-        }
-
         parameter = null;
         return false;
     }

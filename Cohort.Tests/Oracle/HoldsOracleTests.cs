@@ -286,6 +286,41 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
             $"""DELETE FROM public.{RowsTableName} WHERE "Id" = 1;"""
         );
         released.IsMatch.Should().BeTrue(released.FormatDiagnostics());
+
+        // MultiTenant mode enforces tenant-scoped removal: another tenant or null tenant cannot
+        // remove a tenanted hold, while the owning tenant can.
+        var otherTenantId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        await using var mtScenario = await CreateRowsScenarioAsync(o => o.MultiTenant("TenantId"));
+        await SeedRowAsync(mtScenario.Context, 1, _tenantId);
+
+        var mtHoldId = Guid.NewGuid();
+        (
+            await mtScenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    mtHoldId,
+                    RetainedRow.ForKey(_holdsRowEntityId, _tenantId, 1),
+                    "tenant hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        await mtScenario.Holds.RemoveAsync(mtHoldId, new TenantContext(otherTenantId));
+        await mtScenario.Holds.RemoveAsync(mtHoldId, tenant: null);
+        var stillActive = await mtScenario.HoldJudge.VerifyActiveHoldAsync(
+            "public",
+            mtHoldId,
+            expectedEntityId: _holdsRowEntityId.ToString(),
+            expectedRecordKey: "1",
+            expectedTenantId: _tenantId.ToString(),
+            expectedReason: "tenant hold"
+        );
+        stillActive.IsMatch.Should().BeTrue(stillActive.FormatDiagnostics());
+
+        await mtScenario.Holds.RemoveAsync(mtHoldId, new TenantContext(_tenantId));
+        var mtRemoved = await mtScenario.HoldJudge.VerifyRemovedHoldAsync("public", mtHoldId);
+        mtRemoved.IsMatch.Should().BeTrue(mtRemoved.FormatDiagnostics());
     }
 
     // Active row: the holds-in-scope ruling.

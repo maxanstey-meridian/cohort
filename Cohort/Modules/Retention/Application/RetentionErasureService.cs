@@ -3,48 +3,54 @@ using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
-using Cohort.Modules.Retention.Contracts;
 using Cohort.Modules.Retention.Domain;
 
 namespace Cohort.Modules.Retention.Application;
 
-internal sealed class RetentionErasurePipeline(
+internal sealed class RetentionErasureService(
     ICohortReadiness readiness,
-    IForeignKeyGraphReader foreignKeyGraphReader,
-    IRetentionRunLedger ledger,
-    IPurgeBatchStore purgeBatchStore,
-    IAnonymiseBatchStore anonymiseBatchStore,
+    RetentionRunPipeline runPipeline,
     IRetentionExecutionScope executionScope,
     CohortOptions options,
     TimeProvider timeProvider,
     IAnonymiseValueFactoryResolver factoryResolver,
     ICallerTransactionCheck callerTransactionCheck,
     IRetentionRuleProvider? ruleProvider = null
-) : IRetentionErasurePipeline
+) : IRetentionErasure
 {
-    public async Task<ErasurePipelineResult> ExecuteAsync(
-        ErasurePipelineRequest request,
+    public async Task<ErasureResult> ExecuteAsync(
+        RetentionErasureRequest request,
         CancellationToken cancellationToken = default
     )
     {
         ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Scope.Kind, nameof(request));
 
-        var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        if (!Enum.IsDefined(request.Transaction))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.Transaction,
+                $"Unsupported erasure transaction mode '{request.Transaction}'."
+            );
+        }
 
-        var scope = RetentionRunPipeline.ResolveScope(
-            request.Tenant,
+        var tenant = request switch
+        {
+            RetentionErasureRequest.TenantedRequest tenanted => tenanted.Tenant,
+            RetentionErasureRequest.UntenantedRequest => null,
+            _ => throw new ArgumentException(
+                $"Unsupported erasure request type '{request.GetType().FullName}'.",
+                nameof(request)
+            ),
+        };
+
+        RetentionRunPipeline.ValidateTenant(
+            tenant,
             options.TenancyMode,
-            registry,
             "erasure",
             nameof(request)
         );
-        var inScopeEntities = scope
-            .Entities.Where(e =>
-                e.ErasureSubjectColumns.Any(c =>
-                    string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
-                )
-            )
-            .ToList();
 
         if (ruleProvider is null)
         {
@@ -52,6 +58,23 @@ internal sealed class RetentionErasurePipeline(
                 "No IRetentionRuleProvider is registered in the service container."
             );
         }
+
+        var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        var scope = RetentionRunPipeline.ResolveScope(
+            tenant,
+            options.TenancyMode,
+            registry,
+            "erasure",
+            nameof(request)
+        );
+
+        var inScopeEntities = scope
+            .Entities.Where(e =>
+                e.ErasureSubjectColumns.Any(c =>
+                    string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
+                )
+            )
+            .ToList();
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
@@ -88,7 +111,7 @@ internal sealed class RetentionErasurePipeline(
                         );
                     }
 
-                    var workItems = new List<ErasureWorkItem>(inScopeEntities.Count);
+                    var workItems = new List<RetentionWorkItem>(inScopeEntities.Count);
 
                     foreach (var entity in inScopeEntities)
                     {
@@ -154,13 +177,13 @@ internal sealed class RetentionErasurePipeline(
                                 )
                             )
                             {
-                                workItems.Add(new AnonymiseWorkItem(anonymiseWorkItem));
+                                workItems.Add(new AnonymiseRetentionWorkItem(anonymiseWorkItem));
                             }
                         }
                         else
                         {
                             workItems.Add(
-                                new PurgeWorkItem(
+                                new PurgeRetentionWorkItem(
                                     new PurgeEntityWorkItem(
                                         entity,
                                         rule,
@@ -176,50 +199,13 @@ internal sealed class RetentionErasurePipeline(
                         }
                     }
 
-                    outcome = await RetentionRunPipeline
+                    outcome = await runPipeline
                         .ExecuteRunAsync(
                             registry,
                             scope.TenantId,
                             "erasure",
+                            asOf,
                             workItems,
-                            static item => item.Entity,
-                            static item => item is PurgeWorkItem,
-                            static (item, blockingPaths) =>
-                                item is PurgeWorkItem purge
-                                    ? new PurgeWorkItem(
-                                        purge.WorkItem with
-                                        {
-                                            BlockingPaths = blockingPaths,
-                                        }
-                                    )
-                                    : item,
-                            (runId, item, ct) =>
-                                item switch
-                                {
-                                    PurgeWorkItem purge => purgeBatchStore.ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        scope.TenantId,
-                                        asOf,
-                                        purge.WorkItem,
-                                        ct
-                                    ),
-                                    AnonymiseWorkItem anonymise =>
-                                        anonymiseBatchStore.ExecuteEntityAsync(
-                                            registry.CohortSchema,
-                                            runId,
-                                            scope.TenantId,
-                                            asOf,
-                                            anonymise.WorkItem,
-                                            ct
-                                        ),
-                                    _ => throw new InvalidOperationException(
-                                        $"Unsupported erasure work item '{item.GetType().FullName}'."
-                                    ),
-                                },
-                            foreignKeyGraphReader,
-                            ledger,
-                            timeProvider,
                             cancellationToken
                         )
                         .ConfigureAwait(false);
@@ -235,20 +221,24 @@ internal sealed class RetentionErasurePipeline(
             );
         }
 
-        return new ErasurePipelineResult(
+        var complete =
+            entityFailures.Count == 0
+            && outcome.Counts.All(count =>
+                count.HeldCount == 0
+                && count.BlockedCount == 0
+                && count.SkippedCount == 0
+                && count.DeferredCount == 0
+                && count.RetainedCount == 0
+            );
+
+        return new ErasureResult(
             outcome.RunId,
             outcome.StartedAt,
             outcome.CompletedAt,
+            request.Scope,
             outcome.Counts,
-            entityFailures
+            entityFailures,
+            complete
         );
     }
-
-    private abstract record ErasureWorkItem(RetainedEntityMetadata Entity);
-
-    private sealed record PurgeWorkItem(PurgeEntityWorkItem WorkItem)
-        : ErasureWorkItem(WorkItem.Entity);
-
-    private sealed record AnonymiseWorkItem(AnonymiseEntityWorkItem WorkItem)
-        : ErasureWorkItem(WorkItem.Entity);
 }

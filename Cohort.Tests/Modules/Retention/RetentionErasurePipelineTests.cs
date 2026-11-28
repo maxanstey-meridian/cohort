@@ -5,14 +5,15 @@ using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
+using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
-using Cohort.Modules.Retention.Contracts;
 using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
 using Xunit;
@@ -80,13 +81,13 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
         // 1. No active caller transaction -> throws InvalidOperationException, 0 rows touched,
         // 0 retention_runs rows.
+        var scope = ErasureScope.For("user", subjectId);
         var noTxAct = () =>
-            host.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
-                    ErasureScope.For("user", subjectId),
-                    Tenant: null,
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Caller
+            host.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    scope,
+                    at: _asOf,
+                    transaction: ErasureTransaction.Caller
                 )
             );
         await noTxAct
@@ -106,15 +107,16 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         Guid rolledBackRunId;
         await using (var tx = await host.Context.Database.BeginTransactionAsync())
         {
-            var rolledBack = await host.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
-                    ErasureScope.For("user", subjectId),
-                    Tenant: null,
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Caller
+            var rolledBack = await host.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    scope,
+                    at: _asOf,
+                    transaction: ErasureTransaction.Caller
                 )
             );
             rolledBackRunId = rolledBack.SweepId;
+            rolledBack.Complete.Should().BeTrue();
+            rolledBack.Scope.Should().Be(scope);
             rolledBack.EntityFailures.Should().BeEmpty();
             rolledBack.Counts.Should().HaveCount(2);
             rolledBack
@@ -159,15 +161,16 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         Guid committedRunId;
         await using (var tx = await host.Context.Database.BeginTransactionAsync())
         {
-            var committed = await host.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
-                    ErasureScope.For("user", subjectId),
-                    Tenant: null,
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Caller
+            var committed = await host.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    scope,
+                    at: _asOf,
+                    transaction: ErasureTransaction.Caller
                 )
             );
             committedRunId = committed.SweepId;
+            committed.Complete.Should().BeTrue();
+            committed.Scope.Should().Be(scope);
             committed.EntityFailures.Should().BeEmpty();
             committed
                 .Counts.Single(c => c.EntityType == typeof(CallerPurgeRow))
@@ -452,15 +455,13 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
         await host.Context.SaveChangesAsync();
 
-        var userResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var userScope = ErasureScope.For("user", subjectId);
+        var userResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(userScope, at: _asOf)
         );
 
+        userResult.Complete.Should().BeTrue();
+        userResult.Scope.Should().Be(userScope);
         userResult.EntityFailures.Should().BeEmpty();
         userResult
             .Counts.Single(c => c.EntityType == typeof(MultiSubjectMessage))
@@ -537,14 +538,12 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         // ValueConverter subject kind "tag" should have been untouched by "user" erasure.
         (await host.Context.Set<ConvertedSubjectRow>().AsNoTracking().CountAsync()).Should().Be(2);
 
-        var tagResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("tag", tagSubject),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var tagScope = ErasureScope.For("tag", tagSubject);
+        var tagResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(tagScope, at: _asOf)
         );
+        tagResult.Complete.Should().BeTrue();
+        tagResult.Scope.Should().Be(tagScope);
         tagResult.EntityFailures.Should().BeEmpty();
         tagResult
             .Counts.Should()
@@ -752,13 +751,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
         await host.Context.SaveChangesAsync();
 
-        var result = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var result = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
         );
 
         result.EntityFailures.Should().BeEmpty();
@@ -863,13 +857,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             );
         await host.Context.SaveChangesAsync();
 
-        var result = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var result = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
         );
 
         result
@@ -893,13 +882,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         );
 
         var act = () =>
-            host.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
-                    ErasureScope.For("user", subjectId),
-                    Tenant: null,
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Owned
-                )
+            host.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
             );
 
         await act.Should()
@@ -957,13 +941,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             );
         await host.Context.SaveChangesAsync();
 
-        var result = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var result = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
         );
 
         result.EntityFailures.Should().BeEmpty();
@@ -1050,25 +1029,24 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
         // Empty Tenant.Id throws ArgumentException.
         var emptyTenantAct = () =>
-            multiHost.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
+            multiHost.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Tenanted(
+                    new TenantContext(Guid.Empty),
                     ErasureScope.For("user", subjectId),
-                    Tenant: new TenantContext(Guid.Empty),
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Owned
+                    at: _asOf
                 )
             );
         await emptyTenantAct.Should().ThrowAsync<ArgumentException>();
 
         // Tenanted erasure erases only tenantA's rows; tenantB and tenantless rows stay intact.
-        var tenantedResult = await multiHost.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
+        var tenantedResult = await multiHost.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Tenanted(
+                new TenantContext(tenantA),
                 ErasureScope.For("user", subjectId),
-                Tenant: new TenantContext(tenantA),
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
+                at: _asOf
             )
         );
+        tenantedResult.Complete.Should().BeTrue();
         tenantedResult.EntityFailures.Should().BeEmpty();
         tenantedResult
             .Counts.Should()
@@ -1090,14 +1068,10 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Be(1);
 
         // Untenanted erasure in MultiTenant mode erases only [RetentionTenantless] entities.
-        var untenantedResult = await multiHost.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var untenantedResult = await multiHost.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
         );
+        untenantedResult.Complete.Should().BeTrue();
         untenantedResult.EntityFailures.Should().BeEmpty();
         untenantedResult
             .Counts.Should()
@@ -1126,12 +1100,11 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             options => options.SingleTenant()
         );
         var singleAct = () =>
-            singleHost.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
+            singleHost.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Tenanted(
+                    new TenantContext(tenantA),
                     ErasureScope.For("user", subjectId),
-                    Tenant: new TenantContext(tenantA),
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Owned
+                    at: _asOf
                 )
             );
         await singleAct
@@ -1209,13 +1182,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         );
         holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
 
-        var result = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("user", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var result = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
         );
 
         result.EntityFailures.Should().BeEmpty();
@@ -1269,13 +1237,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         await host.Context.SaveChangesAsync();
 
         var act = () =>
-            host.Pipeline.ExecuteAsync(
-                new ErasurePipelineRequest(
-                    ErasureScope.For("user", subjectId),
-                    Tenant: null,
-                    At: _asOf,
-                    Transaction: ErasureTransaction.Owned
-                )
+            host.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
             );
 
         await act.Should()
@@ -1390,12 +1353,10 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         await host.Context.SaveChangesAsync();
 
         // 1. Guid subject across Guid + string + ValueConverter<StrongUserId, Guid> columns.
-        var guidResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
+        var guidResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
                 ErasureScope.For("mixed-user", guidSubject),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
+                at: _asOf
             )
         );
         guidResult.EntityFailures.Should().BeEmpty();
@@ -1413,12 +1374,10 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Be(1);
 
         // 2. UUID string subject across string + Guid + ValueConverter<StrongUserId, Guid> columns.
-        var uuidStringResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
+        var uuidStringResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
                 ErasureScope.For("mixed-user", uuidStringSubject.ToString("D")),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
+                at: _asOf
             )
         );
         uuidStringResult.EntityFailures.Should().BeEmpty();
@@ -1437,13 +1396,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
         // 3. Non-UUID string subject across string + Guid + ValueConverter<StrongUserId, Guid>:
         // erases string row and leaves Guid rows intact with 0 errors.
-        var nonUuidStringResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("mixed-user", "usr_123"),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var nonUuidStringResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("mixed-user", "usr_123"), at: _asOf)
         );
         nonUuidStringResult.EntityFailures.Should().BeEmpty();
         nonUuidStringResult
@@ -1590,12 +1544,10 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         await host.Context.SaveChangesAsync();
 
         // 1. Empty erasure run (0 matching entities) -> 0 FK graph reads.
-        var emptyResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
+        var emptyResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
                 ErasureScope.For("unknown-kind", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
+                at: _asOf
             )
         );
         emptyResult.EntityFailures.Should().BeEmpty();
@@ -1603,13 +1555,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         counter.ReadCount.Should().Be(0);
 
         // 2. Single-entity anonymise-only erasure run -> 0 FK graph reads.
-        var anonResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("anon-only", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var anonResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("anon-only", subjectId), at: _asOf)
         );
         anonResult.EntityFailures.Should().BeEmpty();
         anonResult
@@ -1624,13 +1571,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Be("[redacted]");
 
         // 3. Single-entity purge erasure run -> 1 FK graph read.
-        var purgeResult = await host.Pipeline.ExecuteAsync(
-            new ErasurePipelineRequest(
-                ErasureScope.For("purge-only", subjectId),
-                Tenant: null,
-                At: _asOf,
-                Transaction: ErasureTransaction.Owned
-            )
+        var purgeResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("purge-only", subjectId), at: _asOf)
         );
         purgeResult.EntityFailures.Should().BeEmpty();
         purgeResult
@@ -1643,6 +1585,189 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_fk_skip_purge"))
             .Should()
             .Be(0);
+    }
+
+    [Fact]
+    public async Task RetentionRunPipeline_preserves_original_exception_when_FailRunAsync_throws_and_logs_warning()
+    {
+        var originalFailure = new InvalidOperationException("primary batch failure");
+        var secondaryFailure = new IOException("connection dropped during FailRunAsync");
+        var ledger = new FailingFailRunLedger(secondaryFailure);
+        var logger = new RecordingLogger<RetentionRunPipeline>();
+
+        var pipeline = new RetentionRunPipeline(
+            new EmptyForeignKeyGraphReader(),
+            ledger,
+            new ThrowingPurgeBatchStore(originalFailure),
+            new NoOpSoftDeleteBatchStore(),
+            new NoOpAnonymiseBatchStore(),
+            new FixedTimeProvider(_asOf),
+            logger
+        );
+
+        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
+        var anchorCol = new ColumnMetadata(
+            "Anchor",
+            typeof(DateTimeOffset),
+            "timestamp with time zone",
+            null
+        );
+        var entity = new RetainedEntityMetadata(
+            typeof(CallerPurgeRow),
+            Guid.Parse("e4000000-0000-0000-0000-000000000098"),
+            "fail-run-test",
+            "fail_run_test",
+            "public",
+            [pkCol],
+            anchorCol,
+            IsAnchorNullable: false,
+            TenantColumn: null,
+            IsTenantNullable: false,
+            IsTenantless: true,
+            EntityMappingKind.Plain,
+            [new PhysicalTableTarget("public", "fail_run_test", [pkCol], anchorCol, null)],
+            TphFilter: null,
+            TptHierarchy: null,
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
+        var registry = new InMemoryRetentionRegistry("public", [entity]);
+        var workItem = new PurgeRetentionWorkItem(
+            new PurgeEntityWorkItem(
+                entity,
+                new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                _asOf,
+                DateOnly.FromDateTime(_asOf.UtcDateTime),
+                BlockingPaths: []
+            )
+        );
+
+        var act = () =>
+            pipeline.ExecuteRunAsync(registry, null, "sweep", _asOf, [workItem], default);
+
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Should().BeSameAs(originalFailure);
+        ledger.FailRunAttempted.Should().BeTrue();
+        logger
+            .Warnings.Should()
+            .ContainSingle(w =>
+                w.Exception == secondaryFailure
+                && w.Message.Contains("primary batch failure", StringComparison.Ordinal)
+            );
+    }
+
+    [Fact]
+    public async Task Sweep_and_erasure_validate_request_arguments_before_calling_readiness()
+    {
+        var readiness = new ThrowingReadiness();
+        var pipeline = new RetentionRunPipeline(
+            new EmptyForeignKeyGraphReader(),
+            new FailingFailRunLedger(new InvalidOperationException("unused")),
+            new ThrowingPurgeBatchStore(new InvalidOperationException("unused")),
+            new NoOpSoftDeleteBatchStore(),
+            new NoOpAnonymiseBatchStore(),
+            new FixedTimeProvider(_asOf)
+        );
+        var singleOptions = new CohortOptionsBuilder().SingleTenant().Build();
+        var multiOptions = new CohortOptionsBuilder().MultiTenant("TenantId").Build();
+        var ruleProvider = new StaticRuleProvider();
+
+        var singleSweep = new RetentionSweepService(
+            readiness,
+            pipeline,
+            RetentionExecutionScope.Unisolated,
+            singleOptions,
+            new FixedTimeProvider(_asOf),
+            new NullFactoryResolver(),
+            ruleProvider
+        );
+        var multiSweep = new RetentionSweepService(
+            readiness,
+            pipeline,
+            RetentionExecutionScope.Unisolated,
+            multiOptions,
+            new FixedTimeProvider(_asOf),
+            new NullFactoryResolver(),
+            ruleProvider
+        );
+        var singleErasure = new RetentionErasureService(
+            readiness,
+            pipeline,
+            RetentionExecutionScope.Unisolated,
+            singleOptions,
+            new FixedTimeProvider(_asOf),
+            new NullFactoryResolver(),
+            new FalseCallerTransactionCheck(),
+            ruleProvider
+        );
+        var multiErasure = new RetentionErasureService(
+            readiness,
+            pipeline,
+            RetentionExecutionScope.Unisolated,
+            multiOptions,
+            new FixedTimeProvider(_asOf),
+            new NullFactoryResolver(),
+            new FalseCallerTransactionCheck(),
+            ruleProvider
+        );
+
+        await FluentActions
+            .Awaiting(() =>
+                singleSweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(Guid.NewGuid()))
+                )
+            )
+            .Should()
+            .ThrowAsync<InvalidOperationException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                multiSweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(Guid.Empty))
+                )
+            )
+            .Should()
+            .ThrowAsync<ArgumentException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                singleErasure.ExecuteAsync(
+                    RetentionErasureRequest.Tenanted(
+                        new TenantContext(Guid.NewGuid()),
+                        ErasureScope.For("user", "a")
+                    )
+                )
+            )
+            .Should()
+            .ThrowAsync<InvalidOperationException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                multiErasure.ExecuteAsync(
+                    RetentionErasureRequest.Tenanted(
+                        new TenantContext(Guid.Empty),
+                        ErasureScope.For("user", "a")
+                    )
+                )
+            )
+            .Should()
+            .ThrowAsync<ArgumentException>();
+
+        await FluentActions
+            .Awaiting(() =>
+                multiErasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("user", "a"),
+                        transaction: (ErasureTransaction)999
+                    )
+                )
+            )
+            .Should()
+            .ThrowAsync<ArgumentOutOfRangeException>();
+
+        readiness.CallCount.Should().Be(0);
     }
 
     private async Task<TestHost<TContext>> CreateHostAsync<TContext>(
@@ -1670,9 +1795,9 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         var context = scope.ServiceProvider.GetRequiredService<TContext>();
         await context.Database.EnsureCreatedAsync();
 
-        var pipeline = scope.ServiceProvider.GetRequiredService<IRetentionErasurePipeline>();
+        var erasure = scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
         var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
-        return new TestHost<TContext>(db, provider, scope, context, pipeline, holds);
+        return new TestHost<TContext>(db, provider, scope, context, erasure, holds);
     }
 
     private static async Task<long> CountRowsAsync(string connectionString, string qualifiedTable)
@@ -1754,14 +1879,14 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         ServiceProvider provider,
         AsyncServiceScope scope,
         TContext context,
-        IRetentionErasurePipeline pipeline,
+        IRetentionErasure erasure,
         IRetentionHolds holds
     ) : IAsyncDisposable
         where TContext : DbContext
     {
         public TestPostgresDatabase Database => database;
         public TContext Context => context;
-        public IRetentionErasurePipeline Pipeline => pipeline;
+        public IRetentionErasure Erasure => erasure;
         public IRetentionHolds Holds => holds;
 
         public async ValueTask DisposeAsync()
@@ -1770,6 +1895,167 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             await provider.DisposeAsync();
             await database.DisposeAsync();
         }
+    }
+
+    private sealed class FailingFailRunLedger(Exception failRunException) : IRetentionRunLedger
+    {
+        public bool FailRunAttempted { get; private set; }
+
+        public Task<Guid> BeginRunAsync(
+            string cohortSchema,
+            Guid? tenantId,
+            string runKind,
+            DateTimeOffset startedAt,
+            CancellationToken cancellationToken = default
+        ) => Task.FromResult(Guid.NewGuid());
+
+        public Task RecordEntitySummaryAsync(
+            string cohortSchema,
+            Guid runId,
+            RetainedEntityMetadata entity,
+            EntitySweepCount count,
+            CancellationToken cancellationToken = default
+        ) => Task.CompletedTask;
+
+        public Task CompleteRunAsync(
+            string cohortSchema,
+            Guid runId,
+            DateTimeOffset completedAt,
+            CancellationToken cancellationToken = default
+        ) => Task.CompletedTask;
+
+        public Task FailRunAsync(
+            string cohortSchema,
+            Guid runId,
+            DateTimeOffset failedAt,
+            CancellationToken cancellationToken = default
+        )
+        {
+            FailRunAttempted = true;
+            return Task.FromException(failRunException);
+        }
+    }
+
+    private sealed class EmptyForeignKeyGraphReader : IForeignKeyGraphReader
+    {
+        public Task<ForeignKeyGraph> ReadAsync(
+            IRetentionRegistry registry,
+            CancellationToken cancellationToken = default
+        ) =>
+            Task.FromResult(
+                new ForeignKeyGraph(
+                    [],
+                    registry.Entities.Select(e => e.EntityId).ToList(),
+                    new Dictionary<Guid, EntityForeignKeyPlan>()
+                )
+            );
+    }
+
+    private sealed class ThrowingPurgeBatchStore(Exception exception) : IPurgeBatchStore
+    {
+        public Task<EntitySweepCount> ExecuteEntityAsync(
+            string cohortSchema,
+            Guid runId,
+            Guid? tenantId,
+            DateTimeOffset asOf,
+            PurgeEntityWorkItem workItem,
+            CancellationToken cancellationToken = default
+        ) => Task.FromException<EntitySweepCount>(exception);
+    }
+
+    private sealed class NoOpSoftDeleteBatchStore : ISoftDeleteBatchStore
+    {
+        public Task<EntitySweepCount> ExecuteEntityAsync(
+            string cohortSchema,
+            Guid runId,
+            Guid? tenantId,
+            DateTimeOffset asOf,
+            SoftDeleteEntityWorkItem workItem,
+            CancellationToken cancellationToken = default
+        ) => throw new NotImplementedException();
+    }
+
+    private sealed class NoOpAnonymiseBatchStore : IAnonymiseBatchStore
+    {
+        public Task<EntitySweepCount> ExecuteEntityAsync(
+            string cohortSchema,
+            Guid runId,
+            Guid? tenantId,
+            DateTimeOffset asOf,
+            AnonymiseEntityWorkItem workItem,
+            CancellationToken cancellationToken = default
+        ) => throw new NotImplementedException();
+    }
+
+    private sealed class InMemoryRetentionRegistry(
+        string cohortSchema,
+        IReadOnlyList<RetainedEntityMetadata> entities
+    ) : IRetentionRegistry
+    {
+        public string CohortSchema => cohortSchema;
+        public IReadOnlyList<RetainedEntityMetadata> Entities => entities;
+
+        public bool TryGetByEntityId(Guid entityId, out RetainedEntityMetadata entity)
+        {
+            entity = entities.FirstOrDefault(e => e.EntityId == entityId)!;
+            return entity is not null;
+        }
+
+        public bool TryGetByClrType(Type entityType, out RetainedEntityMetadata entity)
+        {
+            entity = entities.FirstOrDefault(e => e.EntityType == entityType)!;
+            return entity is not null;
+        }
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, Exception? Exception, string Message)> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add((logLevel, exception, formatter(state, exception)));
+            }
+        }
+    }
+
+    private sealed class ThrowingReadiness : ICohortReadiness
+    {
+        public int CallCount { get; private set; }
+
+        public Task<IRetentionRegistry> EnsureReadyAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            CallCount++;
+            throw new InvalidOperationException("Readiness should not have been called.");
+        }
+    }
+
+    private sealed class NullFactoryResolver : IAnonymiseValueFactoryResolver
+    {
+        public IAnonymiseValueFactory Resolve(Type factoryType) =>
+            throw new NotImplementedException();
+    }
+
+    private sealed class FalseCallerTransactionCheck : ICallerTransactionCheck
+    {
+        public Task<bool> HasActiveCallerTransactionAsync(
+            CancellationToken cancellationToken = default
+        ) => Task.FromResult(false);
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider

@@ -1,5 +1,4 @@
 using Cohort.Application;
-using Cohort.Modules.Erasure;
 using Cohort.Modules.Holds;
 using Cohort.Modules.Registry;
 using Cohort.Modules.Registry.Contracts;
@@ -44,7 +43,6 @@ public static class ServiceCollectionExtensions
         services.AddRegistryModule();
         services.AddHoldsModule();
         services.AddRetentionModule();
-        services.AddErasureModule();
 
         return services;
     }

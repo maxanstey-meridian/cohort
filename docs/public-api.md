@@ -42,7 +42,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 
 | Port | Members | Owning Slice |
 |---|---|---|
-| `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, CancellationToken cancellationToken = default)` | `holds` |
+| `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, TenantContext? tenant = null, CancellationToken cancellationToken = default)` | `holds` |
 | `IRetentionSweep` | `Task<RetentionSweepResult> ExecuteAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionRuleProvider` | `Task<RetentionRule?> ResolveAsync(RetentionResolutionContext context, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IHostDeleteGuard` | `Task<HostDeleteOutcome> ExecuteAsync(IReadOnlyCollection<RetainedRow> rows, Func<CancellationToken, Task> deleteAction, TenantContext? tenant = null, CancellationToken cancellationToken = default)` | `host-delete` |

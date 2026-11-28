@@ -12,5 +12,9 @@ public interface IRetentionHolds
     );
 
     /// <summary>Removes an existing hold by its identifier.</summary>
-    public Task RemoveAsync(Guid holdId, CancellationToken cancellationToken = default);
+    public Task RemoveAsync(
+        Guid holdId,
+        TenantContext? tenant = null,
+        CancellationToken cancellationToken = default
+    );
 }

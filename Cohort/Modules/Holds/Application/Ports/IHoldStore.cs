@@ -17,6 +17,7 @@ internal interface IHoldStore
     public Task RemoveAsync(
         string cohortSchema,
         Guid holdId,
+        Guid? tenantId,
         DateTimeOffset removedAt,
         CancellationToken cancellationToken = default
     );

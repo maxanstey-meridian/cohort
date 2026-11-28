@@ -6,9 +6,6 @@
     "Retention": {
       "Registry": "a sweep resolves retained tables and reads the foreign-key graph Registry defines",
       "Holds": "a sweep and host delete guard must never retire or delete a held row"
-    },
-    "Erasure": {
-      "Retention": "erasure retires a data subject's rows under Retention's protections and through its pipeline"
     }
   }
 }

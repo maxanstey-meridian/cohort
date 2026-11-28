@@ -3,6 +3,7 @@ using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
+using Microsoft.Extensions.Logging;
 
 namespace Cohort.Modules.Retention.Application;
 
@@ -20,8 +21,52 @@ internal sealed record RetentionRunOutcome(
     IReadOnlyList<EntitySweepCount> Counts
 );
 
-internal static class RetentionRunPipeline
+internal abstract record RetentionWorkItem(RetainedEntityMetadata Entity);
+
+internal sealed record PurgeRetentionWorkItem(PurgeEntityWorkItem WorkItem)
+    : RetentionWorkItem(WorkItem.Entity);
+
+internal sealed record SoftDeleteRetentionWorkItem(SoftDeleteEntityWorkItem WorkItem)
+    : RetentionWorkItem(WorkItem.Entity);
+
+internal sealed record AnonymiseRetentionWorkItem(AnonymiseEntityWorkItem WorkItem)
+    : RetentionWorkItem(WorkItem.Entity);
+
+internal sealed partial class RetentionRunPipeline(
+    IForeignKeyGraphReader foreignKeyGraphReader,
+    IRetentionRunLedger ledger,
+    IPurgeBatchStore purgeBatchStore,
+    ISoftDeleteBatchStore softDeleteBatchStore,
+    IAnonymiseBatchStore anonymiseBatchStore,
+    TimeProvider timeProvider,
+    ILogger<RetentionRunPipeline>? logger = null
+)
 {
+    internal static void ValidateTenant(
+        TenantContext? tenant,
+        TenancyMode tenancyMode,
+        string requestKind,
+        string paramName
+    )
+    {
+        if (tenant is null)
+        {
+            return;
+        }
+
+        if (tenancyMode == TenancyMode.SingleTenant)
+        {
+            throw new InvalidOperationException(
+                $"Tenanted {requestKind} requests are not allowed when Cohort is configured for SingleTenant mode."
+            );
+        }
+
+        if (tenant.Id == Guid.Empty)
+        {
+            throw new ArgumentException("Tenant.Id cannot be empty.", paramName);
+        }
+    }
+
     internal static RetentionRunScope ResolveScope(
         TenantContext? tenant,
         TenancyMode tenancyMode,
@@ -30,20 +75,10 @@ internal static class RetentionRunPipeline
         string paramName
     )
     {
+        ValidateTenant(tenant, tenancyMode, requestKind, paramName);
+
         if (tenant is not null)
         {
-            if (tenancyMode == TenancyMode.SingleTenant)
-            {
-                throw new InvalidOperationException(
-                    $"Tenanted {requestKind} requests are not allowed when Cohort is configured for SingleTenant mode."
-                );
-            }
-
-            if (tenant.Id == Guid.Empty)
-            {
-                throw new ArgumentException("Tenant.Id cannot be empty.", paramName);
-            }
-
             return new RetentionRunScope(
                 new RetentionExecutionContext.Tenant(tenant.Id),
                 tenant,
@@ -70,42 +105,38 @@ internal static class RetentionRunPipeline
             ? tenantId
             : null;
 
-    internal static async Task<RetentionRunOutcome> ExecuteRunAsync<TWorkItem>(
+    internal async Task<RetentionRunOutcome> ExecuteRunAsync(
         IRetentionRegistry registry,
         Guid? tenantId,
         string runKind,
-        IReadOnlyList<TWorkItem> workItems,
-        Func<TWorkItem, RetainedEntityMetadata> getEntity,
-        Func<TWorkItem, bool> needsBlockingPaths,
-        Func<TWorkItem, IReadOnlyList<BlockingForeignKeyPath>, TWorkItem> attachBlockingPaths,
-        Func<Guid, TWorkItem, CancellationToken, Task<EntitySweepCount>> executeWorkItemAsync,
-        IForeignKeyGraphReader foreignKeyGraphReader,
-        IRetentionRunLedger ledger,
-        TimeProvider timeProvider,
+        DateTimeOffset asOf,
+        IReadOnlyList<RetentionWorkItem> workItems,
         CancellationToken cancellationToken
     )
     {
-        IReadOnlyList<TWorkItem> orderedWorkItems;
-        if (workItems.Count > 1 || (workItems.Count == 1 && needsBlockingPaths(workItems[0])))
+        IReadOnlyList<RetentionWorkItem> orderedWorkItems;
+        if (workItems.Count > 1 || (workItems.Count == 1 && workItems[0] is PurgeRetentionWorkItem))
         {
             var fkGraph = await foreignKeyGraphReader
                 .ReadAsync(registry, cancellationToken)
                 .ConfigureAwait(false);
 
-            var workItemsByEntityId = new Dictionary<Guid, TWorkItem>(workItems.Count);
+            var workItemsByEntityId = new Dictionary<Guid, RetentionWorkItem>(workItems.Count);
             foreach (var workItem in workItems)
             {
-                var entity = getEntity(workItem);
                 var blockingPaths = fkGraph.EntityPlans.TryGetValue(
-                    entity.EntityId,
+                    workItem.Entity.EntityId,
                     out var entityPlan
                 )
                     ? entityPlan.BlockingPaths
                     : [];
-                workItemsByEntityId[entity.EntityId] = attachBlockingPaths(workItem, blockingPaths);
+
+                workItemsByEntityId[workItem.Entity.EntityId] = workItem is PurgeRetentionWorkItem p
+                    ? new PurgeRetentionWorkItem(p.WorkItem with { BlockingPaths = blockingPaths })
+                    : workItem;
             }
 
-            var ordered = new List<TWorkItem>(workItems.Count);
+            var ordered = new List<RetentionWorkItem>(workItems.Count);
             foreach (var entityId in fkGraph.ChildFirstEntityOrder)
             {
                 if (workItemsByEntityId.Remove(entityId, out var orderedItem))
@@ -136,7 +167,14 @@ internal static class RetentionRunPipeline
         {
             foreach (var item in orderedWorkItems)
             {
-                var count = await executeWorkItemAsync(runId, item, cancellationToken)
+                var count = await ExecuteWorkItemAsync(
+                        registry.CohortSchema,
+                        runId,
+                        tenantId,
+                        asOf,
+                        item,
+                        cancellationToken
+                    )
                     .ConfigureAwait(false);
                 counts.Add(count);
 
@@ -144,7 +182,7 @@ internal static class RetentionRunPipeline
                     .RecordEntitySummaryAsync(
                         registry.CohortSchema,
                         runId,
-                        getEntity(item),
+                        item.Entity,
                         count,
                         cancellationToken
                     )
@@ -158,17 +196,85 @@ internal static class RetentionRunPipeline
 
             return new RetentionRunOutcome(runId, startedAt, completedAt, counts);
         }
-        catch
+        catch (Exception originalException)
         {
-            await ledger
-                .FailRunAsync(
-                    registry.CohortSchema,
-                    runId,
-                    timeProvider.GetUtcNow().ToUniversalTime(),
-                    CancellationToken.None
-                )
-                .ConfigureAwait(false);
+            try
+            {
+                await ledger
+                    .FailRunAsync(
+                        registry.CohortSchema,
+                        runId,
+                        timeProvider.GetUtcNow().ToUniversalTime(),
+                        CancellationToken.None
+                    )
+                    .ConfigureAwait(false);
+            }
+            catch (Exception failException)
+            {
+                if (logger is not null)
+                {
+                    LogFailRunError(
+                        logger,
+                        failException,
+                        runKind,
+                        runId,
+                        originalException.Message
+                    );
+                }
+            }
+
             throw;
         }
     }
+
+    private Task<EntitySweepCount> ExecuteWorkItemAsync(
+        string cohortSchema,
+        Guid runId,
+        Guid? tenantId,
+        DateTimeOffset asOf,
+        RetentionWorkItem item,
+        CancellationToken cancellationToken
+    ) =>
+        item switch
+        {
+            PurgeRetentionWorkItem purge => purgeBatchStore.ExecuteEntityAsync(
+                cohortSchema,
+                runId,
+                tenantId,
+                asOf,
+                purge.WorkItem,
+                cancellationToken
+            ),
+            SoftDeleteRetentionWorkItem softDelete => softDeleteBatchStore.ExecuteEntityAsync(
+                cohortSchema,
+                runId,
+                tenantId,
+                asOf,
+                softDelete.WorkItem,
+                cancellationToken
+            ),
+            AnonymiseRetentionWorkItem anonymise => anonymiseBatchStore.ExecuteEntityAsync(
+                cohortSchema,
+                runId,
+                tenantId,
+                asOf,
+                anonymise.WorkItem,
+                cancellationToken
+            ),
+            _ => throw new InvalidOperationException(
+                $"Unsupported retention work item '{item.GetType().FullName}'."
+            ),
+        };
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Failed to mark Cohort {RunKind} run {RunId} as failed after error: {OriginalError}"
+    )]
+    private static partial void LogFailRunError(
+        ILogger logger,
+        Exception exception,
+        string runKind,
+        Guid runId,
+        string originalError
+    );
 }

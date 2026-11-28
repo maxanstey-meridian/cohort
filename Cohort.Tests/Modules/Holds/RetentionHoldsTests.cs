@@ -3,8 +3,11 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Modules.Holds.Application;
+using Cohort.Modules.Holds.Application.Ports;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Holds.Infrastructure;
+using Cohort.Modules.Registry.Contracts;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -513,6 +516,134 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
 
         // Removing an unknown hold_id is a no-op.
         await host.Holds.RemoveAsync(Guid.NewGuid());
+    }
+
+    [Fact]
+    public async Task RemoveAsync_enforces_multi_tenant_isolation_and_validates_tenant_before_readiness()
+    {
+        var recordedScopes = new List<RetentionExecutionContext>();
+        var recordingScope = new RecordingExecutionScope(recordedScopes);
+
+        await using var host = await CreateHostAsync(
+            o => o.MultiTenant("TenantId"),
+            extraRegistrations: services =>
+                services.AddSingleton<IRetentionExecutionScope>(recordingScope)
+        );
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 2, _tenantB);
+        host.Context.Set<TenantlessHoldItem>()
+            .Add(new TenantlessHoldItem { Id = 10, CreatedAt = _baseTime });
+        await host.Context.SaveChangesAsync();
+
+        var holdA = Guid.NewGuid();
+        var holdB = Guid.NewGuid();
+        var holdTenantless = Guid.NewGuid();
+
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    holdA,
+                    RetainedRow.ForKey(_tenantedEntityId, _tenantA, 1),
+                    "tenant A hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    holdB,
+                    RetainedRow.ForKey(_tenantedEntityId, _tenantB, 2),
+                    "tenant B hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    holdTenantless,
+                    RetainedRow.ForKey(_tenantlessEntityId, null, 10),
+                    "tenantless hold"
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        recordedScopes.Clear();
+
+        // Tenant B cannot remove Tenant A's hold.
+        await host.Holds.RemoveAsync(holdA, new TenantContext(_tenantB));
+        (await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdA)).Should().BeNull();
+        recordedScopes
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.Tenant(_tenantB));
+
+        recordedScopes.Clear();
+
+        // Tenantless removal (tenant: null) in MultiTenant mode cannot remove Tenant A's hold.
+        await host.Holds.RemoveAsync(holdA, tenant: null);
+        (await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdA)).Should().BeNull();
+        recordedScopes
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+
+        recordedScopes.Clear();
+
+        // Tenantless removal (tenant: null) DOES remove a tenantless hold.
+        await host.Holds.RemoveAsync(holdTenantless, tenant: null);
+        (await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdTenantless))
+            .Should()
+            .NotBeNull();
+        recordedScopes
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+
+        recordedScopes.Clear();
+
+        // Tenant A CAN remove Tenant A's own hold, leaving Tenant B's hold intact.
+        await host.Holds.RemoveAsync(holdA, new TenantContext(_tenantA));
+        (await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdA)).Should().NotBeNull();
+        (await ReadRemovedAtAsync(host.Database.AdminConnectionString, holdB)).Should().BeNull();
+        recordedScopes
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.Tenant(_tenantA));
+
+        // Validation runs before readiness / DB calls in both SingleTenant and MultiTenant modes.
+        var readiness = new CountingThrowingReadiness();
+        var singleService = new RetentionHoldsService(
+            readiness,
+            new ThrowingHoldStore(),
+            new CohortOptionsBuilder().SingleTenant().Build(),
+            TimeProvider.System
+        );
+        var multiService = new RetentionHoldsService(
+            readiness,
+            new ThrowingHoldStore(),
+            new CohortOptionsBuilder().MultiTenant("TenantId").Build(),
+            TimeProvider.System
+        );
+
+        await FluentActions
+            .Awaiting(() => singleService.RemoveAsync(holdA, new TenantContext(_tenantA)))
+            .Should()
+            .ThrowAsync<ArgumentException>();
+        await FluentActions
+            .Awaiting(() => multiService.RemoveAsync(holdA, new TenantContext(Guid.Empty)))
+            .Should()
+            .ThrowAsync<ArgumentException>();
+        readiness.CallCount.Should().Be(0);
     }
 
     [Fact]
@@ -1884,7 +2015,8 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
 
     private async Task<HoldsTestHost> CreateHostAsync(
         Action<CohortOptionsBuilder> configureOptions,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        Action<IServiceCollection>? extraRegistrations = null
     )
     {
         var database = await fixture.CreateDatabaseAsync();
@@ -1898,6 +2030,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         }
 
         services.AddCohort<HoldsTestDbContext>(configureOptions);
+        extraRegistrations?.Invoke(services);
 
         var provider = services.BuildServiceProvider();
         var scope = provider.CreateAsyncScope();
@@ -1905,6 +2038,52 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         await context.Database.EnsureCreatedAsync();
 
         return new HoldsTestHost(database, provider, scope, context);
+    }
+
+    private sealed class RecordingExecutionScope(List<RetentionExecutionContext> recorded)
+        : IRetentionExecutionScope
+    {
+        public Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            recorded.Add(context);
+            return work();
+        }
+    }
+
+    private sealed class CountingThrowingReadiness : ICohortReadiness
+    {
+        public int CallCount { get; private set; }
+
+        public Task<IRetentionRegistry> EnsureReadyAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            CallCount++;
+            throw new InvalidOperationException("Readiness should not have been called.");
+        }
+    }
+
+    private sealed class ThrowingHoldStore : IHoldStore
+    {
+        public Task<PlaceHoldOutcome> PlaceAsync(
+            string cohortSchema,
+            RetainedEntityMetadata entity,
+            PlaceHoldRequest request,
+            DateTimeOffset createdAt,
+            CancellationToken cancellationToken = default
+        ) => throw new NotImplementedException();
+
+        public Task RemoveAsync(
+            string cohortSchema,
+            Guid holdId,
+            Guid? tenantId,
+            DateTimeOffset removedAt,
+            CancellationToken cancellationToken = default
+        ) => throw new NotImplementedException();
     }
 
     private static async Task SeedTenantedItemAsync(

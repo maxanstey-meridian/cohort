@@ -10,11 +10,7 @@ namespace Cohort.Modules.Retention.Application;
 
 internal sealed class RetentionSweepService(
     ICohortReadiness readiness,
-    IForeignKeyGraphReader foreignKeyGraphReader,
-    IRetentionRunLedger ledger,
-    IPurgeBatchStore purgeBatchStore,
-    ISoftDeleteBatchStore softDeleteBatchStore,
-    IAnonymiseBatchStore anonymiseBatchStore,
+    RetentionRunPipeline runPipeline,
     IRetentionExecutionScope executionScope,
     CohortOptions options,
     TimeProvider timeProvider,
@@ -29,8 +25,6 @@ internal sealed class RetentionSweepService(
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-
         var tenant = request switch
         {
             RetentionSweepRequest.TenantedRequest tenanted => tenanted.Tenant,
@@ -40,13 +34,8 @@ internal sealed class RetentionSweepService(
                 nameof(request)
             ),
         };
-        var scope = RetentionRunPipeline.ResolveScope(
-            tenant,
-            options.TenancyMode,
-            registry,
-            "sweep",
-            nameof(request)
-        );
+
+        RetentionRunPipeline.ValidateTenant(tenant, options.TenancyMode, "sweep", nameof(request));
 
         if (ruleProvider is null)
         {
@@ -54,6 +43,15 @@ internal sealed class RetentionSweepService(
                 "No IRetentionRuleProvider is registered in the service container."
             );
         }
+
+        var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+        var scope = RetentionRunPipeline.ResolveScope(
+            tenant,
+            options.TenancyMode,
+            registry,
+            "sweep",
+            nameof(request)
+        );
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.TimeZone);
@@ -66,7 +64,7 @@ internal sealed class RetentionSweepService(
                 scope.ExecutionContext,
                 async () =>
                 {
-                    var workItems = new List<SweepWorkItem>(scope.Entities.Count);
+                    var workItems = new List<RetentionWorkItem>(scope.Entities.Count);
 
                     foreach (var entity in scope.Entities)
                     {
@@ -109,7 +107,7 @@ internal sealed class RetentionSweepService(
                         {
                             case RetentionStrategy.Purge:
                                 workItems.Add(
-                                    new PurgeWorkItem(
+                                    new PurgeRetentionWorkItem(
                                         new PurgeEntityWorkItem(
                                             entity,
                                             rule,
@@ -136,7 +134,9 @@ internal sealed class RetentionSweepService(
                                     )
                                 )
                                 {
-                                    workItems.Add(new SoftDeleteWorkItem(softDeleteWorkItem));
+                                    workItems.Add(
+                                        new SoftDeleteRetentionWorkItem(softDeleteWorkItem)
+                                    );
                                 }
 
                                 break;
@@ -158,7 +158,9 @@ internal sealed class RetentionSweepService(
                                     )
                                 )
                                 {
-                                    workItems.Add(new AnonymiseWorkItem(anonymiseWorkItem));
+                                    workItems.Add(
+                                        new AnonymiseRetentionWorkItem(anonymiseWorkItem)
+                                    );
                                 }
 
                                 break;
@@ -171,59 +173,13 @@ internal sealed class RetentionSweepService(
                         }
                     }
 
-                    outcome = await RetentionRunPipeline
+                    outcome = await runPipeline
                         .ExecuteRunAsync(
                             registry,
                             scope.TenantId,
                             "sweep",
+                            asOf,
                             workItems,
-                            static item => item.Entity,
-                            static item => item is PurgeWorkItem,
-                            static (item, blockingPaths) =>
-                                item is PurgeWorkItem purge
-                                    ? new PurgeWorkItem(
-                                        purge.WorkItem with
-                                        {
-                                            BlockingPaths = blockingPaths,
-                                        }
-                                    )
-                                    : item,
-                            (runId, item, ct) =>
-                                item switch
-                                {
-                                    PurgeWorkItem purge => purgeBatchStore.ExecuteEntityAsync(
-                                        registry.CohortSchema,
-                                        runId,
-                                        scope.TenantId,
-                                        asOf,
-                                        purge.WorkItem,
-                                        ct
-                                    ),
-                                    SoftDeleteWorkItem softDelete =>
-                                        softDeleteBatchStore.ExecuteEntityAsync(
-                                            registry.CohortSchema,
-                                            runId,
-                                            scope.TenantId,
-                                            asOf,
-                                            softDelete.WorkItem,
-                                            ct
-                                        ),
-                                    AnonymiseWorkItem anonymise =>
-                                        anonymiseBatchStore.ExecuteEntityAsync(
-                                            registry.CohortSchema,
-                                            runId,
-                                            scope.TenantId,
-                                            asOf,
-                                            anonymise.WorkItem,
-                                            ct
-                                        ),
-                                    _ => throw new InvalidOperationException(
-                                        $"Unsupported sweep work item '{item.GetType().FullName}'."
-                                    ),
-                                },
-                            foreignKeyGraphReader,
-                            ledger,
-                            timeProvider,
                             cancellationToken
                         )
                         .ConfigureAwait(false);
@@ -342,15 +298,4 @@ internal sealed class RetentionSweepService(
         );
         return true;
     }
-
-    private abstract record SweepWorkItem(RetainedEntityMetadata Entity);
-
-    private sealed record PurgeWorkItem(PurgeEntityWorkItem WorkItem)
-        : SweepWorkItem(WorkItem.Entity);
-
-    private sealed record SoftDeleteWorkItem(SoftDeleteEntityWorkItem WorkItem)
-        : SweepWorkItem(WorkItem.Entity);
-
-    private sealed record AnonymiseWorkItem(AnonymiseEntityWorkItem WorkItem)
-        : SweepWorkItem(WorkItem.Entity);
 }

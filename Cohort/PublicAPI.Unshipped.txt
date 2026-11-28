@@ -25,7 +25,7 @@ Cohort.Application.IRetentionExecutionScope
 Cohort.Application.IRetentionExecutionScope.RunAsync(Cohort.Application.RetentionExecutionContext! context, System.Func<System.Threading.Tasks.Task!>! work, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Cohort.Application.IRetentionHolds
 Cohort.Application.IRetentionHolds.PlaceAsync(Cohort.Domain.PlaceHoldRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.PlaceHoldOutcome>!
-Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, Cohort.Domain.TenantContext? tenant = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Cohort.Application.IRetentionRuleProvider
 Cohort.Application.IRetentionRuleProvider.ResolveAsync(Cohort.Domain.RetentionResolutionContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionRule?>!
 Cohort.Application.IRetentionStep<TEntity>

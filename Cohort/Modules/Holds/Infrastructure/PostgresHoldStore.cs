@@ -72,13 +72,20 @@ internal sealed class PostgresHoldStore(
     public async Task RemoveAsync(
         string cohortSchema,
         Guid holdId,
+        Guid? tenantId,
         DateTimeOffset removedAt,
         CancellationToken cancellationToken = default
     )
     {
+        var isMultiTenant = options.TenancyMode == TenancyMode.MultiTenant;
+        RetentionExecutionContext executionContext =
+            isMultiTenant && tenantId is { } scopedTenantId
+                ? new RetentionExecutionContext.Tenant(scopedTenantId)
+                : new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass);
+
         await executionScope
             .RunAsync(
-                new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass),
+                executionContext,
                 async () =>
                 {
                     var dbContext = dbContextAccessor.GetRequiredDbContext();
@@ -90,11 +97,17 @@ internal sealed class PostgresHoldStore(
                         .ConfigureAwait(false);
 
                     var qualifiedHoldsTable = holdSqlContract.QualifiedHoldsTable(cohortSchema);
+                    var tenantPredicate = isMultiTenant
+                        ? tenantId is not null
+                            ? "\n  AND tenant_id = @tenantId"
+                            : "\n  AND tenant_id IS NULL"
+                        : string.Empty;
+
                     await using var cmd = new NpgsqlCommand(
                         $"""
                         UPDATE {qualifiedHoldsTable}
                         SET removed_at = @now
-                        WHERE hold_id = @holdId
+                        WHERE hold_id = @holdId{tenantPredicate}
                           AND removed_at IS NULL;
                         """,
                         unitOfWork.Connection,
@@ -102,6 +115,15 @@ internal sealed class PostgresHoldStore(
                     );
                     cmd.Parameters.AddWithValue("now", removedAt.ToUniversalTime());
                     cmd.Parameters.AddWithValue("holdId", holdId);
+                    if (isMultiTenant && tenantId is { } boundTenantId)
+                    {
+                        cmd.Parameters.Add(
+                            new NpgsqlParameter("tenantId", NpgsqlDbType.Uuid)
+                            {
+                                Value = boundTenantId,
+                            }
+                        );
+                    }
 
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     await unitOfWork.CommitAsync(cancellationToken).ConfigureAwait(false);

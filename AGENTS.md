@@ -19,12 +19,11 @@ Never copy code, SQL, docs, or test helpers from `/Users/max/Sites/medway/cohort
 
 Internal modules live under `Cohort/Modules/` and follow a strict one-way dependency DAG, declared in `.plumb-modules.json` and enforced by Plumb and ArchUnitNET:
 
-`Registry <- Holds <- Retention <- Erasure`
+`Registry <- Holds <- Retention`
 
 - `Registry` depends on no sibling module.
 - `Holds` depends on `Registry`.
 - `Retention` depends on `Registry` and `Holds`.
-- `Erasure` depends on `Retention`.
 
 Public library contract types live in `Cohort/Abstractions/` (`Cohort.Domain` and `Cohort.Application`), beside `Cohort/Hosting/` and `Cohort/Migrations/`.
 

@@ -36,7 +36,7 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
     private static readonly Guid _tptSubBId = Guid.Parse("f1000000-0000-0000-0000-000000000008");
 
     [Fact]
-    public async Task Reads_all_delete_actions_deferrable_and_confdelsetcols_via_DI()
+    public async Task Reads_all_delete_actions_and_ReadEdgesAsync_matches_ReadAsync_edges_via_DI()
     {
         await using var database = await fixture.CreateDatabaseAsync();
 
@@ -110,6 +110,8 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         var registry = EfRetentionRegistry.Build(dbContext.Model, options);
 
         var graph = await reader.ReadAsync(registry);
+        var rawEdges = await reader.ReadEdgesAsync();
+        rawEdges.Should().BeEquivalentTo(graph.Edges, o => o.WithStrictOrdering());
 
         var cascadeEdge = graph
             .Edges.Should()
@@ -122,9 +124,6 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         cascadeEdge.ParentSchema.Should().Be("public");
         cascadeEdge.ParentTable.Should().Be("fk_parents");
         cascadeEdge.ParentColumns.Should().Equal("id");
-        cascadeEdge.IsDeferrable.Should().BeFalse();
-        cascadeEdge.InitiallyDeferred.Should().BeFalse();
-        cascadeEdge.SetNullColumns.Should().BeNull();
 
         var restrictEdge = graph
             .Edges.Should()
@@ -137,15 +136,12 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
             .ContainSingle(e => e.ConstraintName == "fk_no_action_deferred")
             .Subject;
         deferredEdge.DeleteAction.Should().Be(ForeignKeyDeleteAction.NoAction);
-        deferredEdge.IsDeferrable.Should().BeTrue();
-        deferredEdge.InitiallyDeferred.Should().BeTrue();
 
         var setNullEdge = graph
             .Edges.Should()
             .ContainSingle(e => e.ConstraintName == "fk_set_null")
             .Subject;
         setNullEdge.DeleteAction.Should().Be(ForeignKeyDeleteAction.SetNull);
-        setNullEdge.SetNullColumns.Should().BeNull();
 
         var setNullColsEdge = graph
             .Edges.Should()
@@ -154,7 +150,6 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         setNullColsEdge.DeleteAction.Should().Be(ForeignKeyDeleteAction.SetNull);
         setNullColsEdge.ChildColumns.Should().Equal("tenant_id", "parent_id");
         setNullColsEdge.ParentColumns.Should().Equal("tenant_id", "id");
-        setNullColsEdge.SetNullColumns.Should().Equal("parent_id");
 
         var setDefaultEdge = graph
             .Edges.Should()

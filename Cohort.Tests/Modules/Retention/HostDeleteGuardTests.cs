@@ -5,6 +5,8 @@ using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
+using Cohort.Modules.Retention.Application;
+using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
@@ -2429,7 +2431,10 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         // MultiTenant tenantless dual-marked TPT base resolving to tenanted derived subtype
         var mtProvider = new DelegateRuleProvider(ctx =>
         {
-            if (ctx.Category == "hd-dual-tpt-mt-derived" && ctx.Tenant?.Id == tenantA)
+            if (
+                ctx.Category == "hd-dual-tpt-mt-derived"
+                && (ctx.Tenant?.Id == tenantA || ctx.Tenant is null)
+            )
             {
                 return new RetentionRule(
                     RetentionPeriod.Zero,
@@ -2469,6 +2474,12 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                             TenantId = tenantB,
                             Anchor = recentAnchor,
                         },
+                        new DualTptMtDerived
+                        {
+                            Id = 3,
+                            TenantId = null,
+                            Anchor = recentAnchor,
+                        },
                     ]);
                 await ctx.SaveChangesAsync();
             }
@@ -2490,6 +2501,29 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                 )
         );
         mtExecuted.Should().Be(HostDeleteOutcome.Executed);
+
+        // Dual-marked tenantless TPT base falling back to a tenanted subtype row with NULL TenantId
+        // must still invoke ResolveTenantLegalMinCutoff(null) and enforce the null-tenant LegalMin.
+        var mtNullTenantProtected = await mtScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        mtNullTenantProtected.Should().Be(HostDeleteOutcome.Protected);
+
+        await mtScenario.Context.Database.ExecuteSqlRawAsync(
+            """UPDATE public.hd_dual_tpt_mt_base SET "Anchor" = @old WHERE "Id" = 3;""",
+            new NpgsqlParameter("old", oldAnchor)
+        );
+        var mtNullTenantExecuted = await mtScenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3)],
+            ct =>
+                ExecuteSqlAsync(
+                    mtScenario.Context,
+                    """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 3;""",
+                    ct
+                )
+        );
+        mtNullTenantExecuted.Should().Be(HostDeleteOutcome.Executed);
     }
 
     [Fact]
@@ -2576,19 +2610,17 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         var statements = await capture.ReadStatementsAsync();
 
-        // LockFlatCascadeDepthAsync on hd_order_flat_children must emit ORDER BY before
-        // FOR UPDATE OF h0.
+        // Unified cascade walker on hd_order_flat_children must emit ORDER BY lock_t.tableoid,
+        // lock_t.ctid before FOR UPDATE OF lock_t.
         statements
             .Should()
             .Contain(s =>
                 s.Contains("hd_order_flat_children", StringComparison.Ordinal)
-                && s.Contains(
-                    "ORDER BY h0.tableoid, h0.ctid FOR UPDATE OF h0",
-                    StringComparison.Ordinal
-                )
+                && s.Contains("ORDER BY lock_t.tableoid, lock_t.ctid", StringComparison.Ordinal)
+                && s.Contains("FOR UPDATE OF lock_t", StringComparison.Ordinal)
             );
 
-        // LockRecursiveCascadeDepthAsync TPT ancestor lock on hd_order_tpt_leaf ->
+        // Unified cascade walker TPT ancestor lock on hd_order_tpt_leaf ->
         // hd_order_tpt_base must emit ORDER BY lock_t.tableoid, lock_t.ctid FOR UPDATE OF da0.
         statements
             .Should()
@@ -2623,9 +2655,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             Schema: "public",
             PrimaryKeyColumns: [pkCol],
             AnchorColumn: anchorCol,
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             MappingKind: EntityMappingKind.Plain,
             PhysicalTables: [mappedTable],
@@ -2904,6 +2934,685 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                 )
         );
         executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+    }
+
+    [Fact]
+    public async Task Stacked_diamond_cascade_protects_leaf_without_exponential_query_explosion()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-diam-root", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-diam-leaf",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<StackedDiamondDbContext>(
+            provider,
+            o => o.SingleTenant()
+        );
+
+        // Build k = 4 stacked diamonds (2^4 = 16 distinct paths) between hd_diam_stage_0 and
+        // hd_diam_stage_4 through unmarked intermediate tables.
+        await ExecuteSqlAsync(
+            scenario.Context,
+            """
+            CREATE TABLE public.hd_diam_0_l (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_0("Id") ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_0_r (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_0("Id") ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_stage_1 (id int PRIMARY KEY, l_id int NULL REFERENCES public.hd_diam_0_l(id) ON DELETE CASCADE, r_id int NULL REFERENCES public.hd_diam_0_r(id) ON DELETE CASCADE);
+
+            CREATE TABLE public.hd_diam_1_l (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_1(id) ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_1_r (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_1(id) ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_stage_2 (id int PRIMARY KEY, l_id int NULL REFERENCES public.hd_diam_1_l(id) ON DELETE CASCADE, r_id int NULL REFERENCES public.hd_diam_1_r(id) ON DELETE CASCADE);
+
+            CREATE TABLE public.hd_diam_2_l (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_2(id) ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_2_r (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_2(id) ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_stage_3 (id int PRIMARY KEY, l_id int NULL REFERENCES public.hd_diam_2_l(id) ON DELETE CASCADE, r_id int NULL REFERENCES public.hd_diam_2_r(id) ON DELETE CASCADE);
+
+            CREATE TABLE public.hd_diam_3_l (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_3(id) ON DELETE CASCADE);
+            CREATE TABLE public.hd_diam_3_r (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES public.hd_diam_stage_3(id) ON DELETE CASCADE);
+
+            ALTER TABLE public.hd_diam_stage_4
+                ADD CONSTRAINT fk_diam_4_l FOREIGN KEY ("LeftId") REFERENCES public.hd_diam_3_l(id) ON DELETE CASCADE,
+                ADD CONSTRAINT fk_diam_4_r FOREIGN KEY ("RightId") REFERENCES public.hd_diam_3_r(id) ON DELETE CASCADE;
+            """,
+            CancellationToken.None
+        );
+
+        await scenario.Context.Database.ExecuteSqlRawAsync(
+            """
+            INSERT INTO public.hd_diam_stage_0 ("Id", "Anchor") VALUES (1, @old);
+            INSERT INTO public.hd_diam_0_l (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_0_r (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_stage_1 (id, l_id, r_id) VALUES (1, 1, 1);
+            INSERT INTO public.hd_diam_1_l (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_1_r (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_stage_2 (id, l_id, r_id) VALUES (1, 1, 1);
+            INSERT INTO public.hd_diam_2_l (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_2_r (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_stage_3 (id, l_id, r_id) VALUES (1, 1, 1);
+            INSERT INTO public.hd_diam_3_l (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_3_r (id, parent_id) VALUES (1, 1);
+            INSERT INTO public.hd_diam_stage_4 ("Id", "LeftId", "RightId", "Anchor") VALUES (1, 1, 1, @recent);
+            """,
+            new NpgsqlParameter("old", oldAnchor),
+            new NpgsqlParameter("recent", recentAnchor)
+        );
+
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            scenario.Database.MigratorConnectionString
+        );
+
+        await using var sp = BuildServiceProvider<StackedDiamondDbContext>(
+            capturedConnString,
+            provider,
+            o => o.SingleTenant()
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var guard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
+        var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<StackedDiamondDbContext>();
+
+        // LegalMin protects the leaf via one unified cascade_walk graph (not 2^4 path queries).
+        var protectedByLegalMin = await guard.ExecuteAsync(
+            [RetainedRow.ForKey(_diamRootEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        protectedByLegalMin.Should().Be(HostDeleteOutcome.Protected);
+
+        var statements = await capture.ReadStatementsAsync();
+        var cascadeWalkCount = statements.Count(s =>
+            s.Contains("WITH RECURSIVE cascade_walk", StringComparison.Ordinal)
+        );
+        cascadeWalkCount.Should().BeLessThanOrEqualTo(4);
+
+        // Move leaf past LegalMin, then place a hold on the leaf -> still protected.
+        await dbContext.Database.ExecuteSqlRawAsync(
+            """UPDATE public.hd_diam_stage_4 SET "Anchor" = @old WHERE "Id" = 1;""",
+            new NpgsqlParameter("old", oldAnchor)
+        );
+        var holdId = Guid.NewGuid();
+        var placed = await holds.PlaceAsync(
+            new PlaceHoldRequest(
+                holdId,
+                RetainedRow.ForKey(_diamLeafEntityId, null, 1),
+                "diamond-leaf-hold"
+            )
+        );
+        placed.Should().Be(PlaceHoldOutcome.Placed);
+
+        var protectedByHold = await guard.ExecuteAsync(
+            [RetainedRow.ForKey(_diamRootEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        protectedByHold.Should().Be(HostDeleteOutcome.Protected);
+
+        // Remove hold -> delete executes cleanly across the stacked diamond.
+        await holds.RemoveAsync(holdId);
+        var executed = await guard.ExecuteAsync(
+            [RetainedRow.ForKey(_diamRootEntityId, null, 1)],
+            ct =>
+                ExecuteSqlAsync(
+                    dbContext,
+                    """DELETE FROM public.hd_diam_stage_0 WHERE "Id" = 1;""",
+                    ct
+                )
+        );
+        executed.Should().Be(HostDeleteOutcome.Executed);
+        (await dbContext.Set<DiamondStage0>().CountAsync()).Should().Be(0);
+        (await dbContext.Set<DiamondStage4>().CountAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Zero_row_execute_runs_deleteAction_inside_execution_scope_and_cohort_transaction_catching_CH001()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-simple", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+        );
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recordedScopes = new List<RetentionExecutionContext>();
+
+        await using var scenario = await OracleScenario.CreateAsync<SimpleRowDbContext>(
+            fixture,
+            provider,
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<SimpleRow>()
+                    .AddRange([
+                        new SimpleRow { Id = 1, Anchor = oldAnchor },
+                        new SimpleRow { Id = 2, Anchor = oldAnchor },
+                    ]);
+                await ctx.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.Replace(
+                    ServiceDescriptor.Singleton<TimeProvider>(new FixedClock(_fixedNow))
+                );
+                services.Replace(
+                    ServiceDescriptor.Singleton<IRetentionExecutionScope>(
+                        new RecordingExecutionScope(recordedScopes)
+                    )
+                );
+            }
+        );
+
+        var holdId = Guid.NewGuid();
+        var placed = await scenario.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                holdId,
+                RetainedRow.ForKey(_simpleRowEntityId, null, 2),
+                "zero-row-ch001"
+            )
+        );
+        placed.Should().Be(PlaceHoldOutcome.Placed);
+
+        recordedScopes.Clear();
+
+        // deleteAction deletes unheld row 1, then attempts to delete held row 2 which raises
+        // CH001; Cohort's transaction rolls back row 1's delete and returns Protected.
+        var protectedOutcome = await scenario.Guard.ExecuteAsync([], async ct =>
+        {
+            await ExecuteSqlAsync(
+                scenario.Context,
+                """DELETE FROM public.hd_simple WHERE "Id" = 1;""",
+                ct
+            );
+            await ExecuteSqlAsync(
+                scenario.Context,
+                """DELETE FROM public.hd_simple WHERE "Id" = 2;""",
+                ct
+            );
+        });
+
+        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
+        recordedScopes
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+        (await scenario.Context.Set<SimpleRow>().AsNoTracking().CountAsync()).Should().Be(2);
+
+        await scenario.Holds.RemoveAsync(holdId);
+        var executedOutcome = await scenario.Guard.ExecuteAsync([], ct =>
+            ExecuteSqlAsync(
+                scenario.Context,
+                """DELETE FROM public.hd_simple WHERE "Id" IN (1, 2);""",
+                ct
+            )
+        );
+        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+        (await scenario.Context.Set<SimpleRow>().AsNoTracking().CountAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Null_tenant_cascade_descendant_and_same_tenant_context_jurisdiction_are_enforced_by_LegalMin()
+    {
+        var tenant1 = Guid.Parse("77000000-0000-0000-0000-000000000301");
+        var ukTenant = new TenantContext(
+            tenant1,
+            "UK",
+            new Dictionary<string, string> { ["tier"] = "regulated" }
+        );
+        var plainTenant = new TenantContext(tenant1);
+
+        var provider = new DelegateRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "hd-nt-parent" => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                // NULL-tenant descendant rows resolve with Tenant == null -> 30-day LegalMin.
+                "hd-nt-child" when ctx.Tenant is null => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                ),
+                // Same-tenant UK descendant rows preserve Jurisdiction/Tags -> 30-day LegalMin.
+                "hd-nt-child"
+                    when ctx.Tenant?.Jurisdiction == "UK"
+                        && ctx.Tenant.Tags is { } tags
+                        && tags.TryGetValue("tier", out var tier)
+                        && tier == "regulated" => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                ),
+                // Without UK jurisdiction/tags, child LegalMin is Zero.
+                "hd-nt-child" => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                _ => null,
+            }
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario =
+            await CreateFixedClockScenarioAsync<NullableTenantCascadeDbContext>(
+                provider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    ctx.Set<NullTenantParent>()
+                        .AddRange([
+                            new NullTenantParent
+                            {
+                                Id = 1,
+                                TenantId = tenant1,
+                                Anchor = oldAnchor,
+                            },
+                            new NullTenantParent
+                            {
+                                Id = 2,
+                                TenantId = tenant1,
+                                Anchor = oldAnchor,
+                            },
+                        ]);
+                    ctx.Set<NullTenantChild>()
+                        .AddRange([
+                            new NullTenantChild
+                            {
+                                Id = 10,
+                                ParentId = 1,
+                                TenantId = null,
+                                Anchor = recentAnchor,
+                            },
+                            new NullTenantChild
+                            {
+                                Id = 20,
+                                ParentId = 2,
+                                TenantId = tenant1,
+                                Anchor = recentAnchor,
+                            },
+                        ]);
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        // 1) NULL-tenant cascade descendant is protected by the null-TenantContext LegalMin rule.
+        var nullTenantProtected = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 1)],
+            _ => throw new InvalidOperationException("must not run"),
+            plainTenant
+        );
+        nullTenantProtected.Should().Be(HostDeleteOutcome.Protected);
+
+        // Once the NULL-tenant child ages past LegalMin, delete executes cleanly.
+        await scenario.Context.Database.ExecuteSqlRawAsync(
+            """UPDATE public.hd_nt_children SET "Anchor" = @old WHERE "Id" = 10;""",
+            new NpgsqlParameter("old", oldAnchor)
+        );
+        var nullTenantExecuted = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 1)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_nt_parents WHERE "Id" = 1;""",
+                    ct
+                ),
+            plainTenant
+        );
+        nullTenantExecuted.Should().Be(HostDeleteOutcome.Executed);
+
+        // 2) Same-tenant cascade descendant preserves ukTenant (Jurisdiction + Tags) verbatim.
+        var sameTenantProtected = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 2)],
+            _ => throw new InvalidOperationException("must not run"),
+            ukTenant
+        );
+        sameTenantProtected.Should().Be(HostDeleteOutcome.Protected);
+
+        // Without UK jurisdiction, the same row has LegalMin = Zero and executes.
+        var withoutUkExecuted = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_nt_parents WHERE "Id" = 2;""",
+                    ct
+                ),
+            plainTenant
+        );
+        withoutUkExecuted.Should().Be(HostDeleteOutcome.Executed);
+    }
+
+    [Fact]
+    public async Task Wrong_tenant_target_row_in_MultiTenant_mode_returns_Protected_and_suppresses_PK_only_delete_while_absent_row_executes()
+    {
+        var tenant1 = Guid.Parse("77000000-0000-0000-0000-000000000401");
+        var tenant2 = Guid.Parse("77000000-0000-0000-0000-000000000402");
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        var provider = new StaticRuleProvider(
+            (
+                "hd-wt-plain",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            (
+                "hd-wt-tpt-leaf",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        await using var scenario = await CreateFixedClockScenarioAsync<WrongTenantDbContext>(
+            provider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<WrongTenantPlainRow>()
+                    .AddRange([
+                        new WrongTenantPlainRow
+                        {
+                            Id = 1,
+                            TenantId = tenant2,
+                            Anchor = recentAnchor,
+                        },
+                        new WrongTenantPlainRow
+                        {
+                            Id = 2,
+                            TenantId = null,
+                            Anchor = recentAnchor,
+                        },
+                    ]);
+                ctx.Set<WrongTenantTptLeaf>()
+                    .Add(
+                        new WrongTenantTptLeaf
+                        {
+                            Id = 10,
+                            TenantId = tenant2,
+                            Anchor = recentAnchor,
+                            Detail = "secret",
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        // 1) Plain table: row 1 belongs to tenant2, caller passes tenant1 -> Protected, PK-only
+        // deleteAction never runs, row 1 remains intact.
+        var plainDeleteRuns = 0;
+        var plainWrongTenant = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_wrongTenantPlainId, tenant1, 1)],
+            ct =>
+            {
+                plainDeleteRuns++;
+                return ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_wt_plain WHERE "Id" = 1;""",
+                    ct
+                );
+            },
+            new TenantContext(tenant1)
+        );
+        plainWrongTenant.Should().Be(HostDeleteOutcome.Protected);
+        plainDeleteRuns.Should().Be(0);
+        (
+            await scenario
+                .Context.Set<WrongTenantPlainRow>()
+                .AsNoTracking()
+                .CountAsync(r => r.Id == 1)
+        )
+            .Should()
+            .Be(1);
+
+        // 2) Plain table: row 2 has NULL tenant_id, caller passes tenant1 -> Protected.
+        var plainNullTenant = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_wrongTenantPlainId, tenant1, 2)],
+            _ => throw new InvalidOperationException("must not run"),
+            new TenantContext(tenant1)
+        );
+        plainNullTenant.Should().Be(HostDeleteOutcome.Protected);
+        (
+            await scenario
+                .Context.Set<WrongTenantPlainRow>()
+                .AsNoTracking()
+                .CountAsync(r => r.Id == 2)
+        )
+            .Should()
+            .Be(1);
+
+        // 3) TPT table: row 10 belongs to tenant2, caller passes tenant1 -> Protected.
+        var tptDeleteRuns = 0;
+        var tptWrongTenant = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_wrongTenantTptLeafId, tenant1, 10)],
+            ct =>
+            {
+                tptDeleteRuns++;
+                return ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_wt_tpt_base WHERE "Id" = 10;""",
+                    ct
+                );
+            },
+            new TenantContext(tenant1)
+        );
+        tptWrongTenant.Should().Be(HostDeleteOutcome.Protected);
+        tptDeleteRuns.Should().Be(0);
+        (
+            await scenario
+                .Context.Set<WrongTenantTptLeaf>()
+                .AsNoTracking()
+                .CountAsync(r => r.Id == 10)
+        )
+            .Should()
+            .Be(1);
+
+        // 4) Absent row (999) still executes deleteAction and returns Executed.
+        var absentRuns = 0;
+        var absentOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_wrongTenantPlainId, tenant1, 999)],
+            _ =>
+            {
+                absentRuns++;
+                return Task.CompletedTask;
+            },
+            new TenantContext(tenant1)
+        );
+        absentOutcome.Should().Be(HostDeleteOutcome.Executed);
+        absentRuns.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Empty_TPH_cascade_descendant_skips_invalid_IN_clause_and_all_empty_graph_skips_cascade_locks_and_walk()
+    {
+        var provider = new StaticRuleProvider(
+            ("hd-etph-tpt-base", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-etph-abstract-base",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            (
+                "hd-etph-concrete-child",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            )
+        );
+
+        var oldAnchor = _fixedNow.AddDays(-60);
+        var recentAnchor = _fixedNow.AddDays(-5);
+
+        await using var scenario = await CreateFixedClockScenarioAsync<EmptyTphCascadeDbContext>(
+            provider,
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<EmptyTphTptParentSub>()
+                    .AddRange([
+                        new EmptyTphTptParentSub
+                        {
+                            Id = 1,
+                            Anchor = oldAnchor,
+                            SubNote = "protected-child",
+                        },
+                        new EmptyTphTptParentSub
+                        {
+                            Id = 2,
+                            Anchor = oldAnchor,
+                            SubNote = "old-child",
+                        },
+                        new EmptyTphTptParentSub
+                        {
+                            Id = 3,
+                            Anchor = oldAnchor,
+                            SubNote = "all-empty-graph",
+                        },
+                    ]);
+                ctx.Set<EmptyTphConcreteChild>()
+                    .AddRange([
+                        new EmptyTphConcreteChild
+                        {
+                            Id = 10,
+                            ParentId = 1,
+                            Anchor = recentAnchor,
+                        },
+                        new EmptyTphConcreteChild
+                        {
+                            Id = 20,
+                            ParentId = 2,
+                            Anchor = oldAnchor,
+                        },
+                        new EmptyTphConcreteChild
+                        {
+                            Id = 30,
+                            ParentId = 3,
+                            Anchor = recentAnchor,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var readiness = scenario.Scope.ServiceProvider.GetRequiredService<ICohortReadiness>();
+        var registry = await readiness.EnsureReadyAsync();
+        var parentMeta = registry.Entities.Single(e => e.EntityId == _emptyTphParentEntityId);
+        var abstractChildMeta = registry.Entities.Single(e =>
+            e.EntityId == _emptyTphAbstractBaseEntityId
+        );
+        abstractChildMeta.TphFilter.Should().NotBeNull();
+        abstractChildMeta.TphFilter!.MatchesAllRows.Should().BeFalse();
+        abstractChildMeta.TphFilter.IncludedDiscriminatorValues.Should().BeEmpty();
+
+        // 1) End-to-end: graph contains both the empty abstract TPH base and the concrete child.
+        // Skipping IsEmptyTphEntity avoids emitting invalid `IN ()` SQL while still enforcing
+        // LegalMin on the concrete child.
+        var protectedOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_emptyTphParentEntityId, null, 1)],
+            _ => throw new InvalidOperationException("must not run")
+        );
+        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
+
+        var executedOutcome = await scenario.Guard.ExecuteAsync(
+            [RetainedRow.ForKey(_emptyTphParentEntityId, null, 2)],
+            ct =>
+                ExecuteSqlAsync(
+                    scenario.Context,
+                    """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 2;""",
+                    ct
+                )
+        );
+        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
+
+        // 2) All-empty-TPH cascade graph on a TPT owned descendant table: HasActiveDescendant must
+        // skip LockTptOwnedDescendantsAsync (`FOR UPDATE OF d`), LockCascadeReachableRowsAsync,
+        // and IsAnyCascadeDescendantProtectedAsync (`cascade_walk`).
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(
+            scenario.Database.MigratorConnectionString
+        );
+
+        await using var sp = BuildServiceProvider<EmptyTphCascadeDbContext>(
+            capturedConnString,
+            provider,
+            o => o.SingleTenant()
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var store = scope.ServiceProvider.GetRequiredService<IHostDeleteGuardStore>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<EmptyTphCascadeDbContext>();
+
+        var allEmptyGraph = new HostDeleteCascadeGraphTarget(
+            TargetSchema: "public",
+            TargetTable: "hd_etph_tpt_sub",
+            Nodes: [("public", "hd_etph_tpt_sub"), ("public", "hd_etph_children")],
+            TargetNodeId: 0,
+            Edges:
+            [
+                new PlannedHostDeleteCascadeEdge(
+                    FromNodeId: 0,
+                    ToNodeId: 1,
+                    Hop: new CascadePathHop(
+                        ChildSchema: "public",
+                        ChildTable: "hd_etph_children",
+                        ChildColumns: ["ParentId"],
+                        ParentSchema: "public",
+                        ParentTable: "hd_etph_tpt_sub",
+                        ParentColumns: ["Id"],
+                        IsSelfReference: false
+                    )
+                ),
+            ],
+            Descendants:
+            [
+                new HostDeleteCascadeDescendant(
+                    NodeId: 1,
+                    DescendantEntity: abstractChildMeta,
+                    LegalMinCutoff: new HostDeleteLegalMinCutoff(
+                        _fixedNow.AddDays(-30),
+                        DateOnly.FromDateTime(_fixedNow.AddDays(-30).UtcDateTime)
+                    ),
+                    ResolveTenantLegalMinCutoff: null
+                ),
+            ]
+        );
+
+        var target = new HostDeleteTargetRow(
+            Entity: parentMeta,
+            Row: RetainedRow.ForKey(_emptyTphParentEntityId, null, 3),
+            LegalMinCutoff: null,
+            CascadeGraphs: [allEmptyGraph],
+            FallbackSubtypeTargets: null,
+            ResolveTenantLegalMinCutoff: null
+        );
+
+        var allEmptyOutcome = await store.ExecuteAsync(
+            registry.CohortSchema,
+            _fixedNow,
+            [target],
+            ct =>
+                ExecuteSqlAsync(
+                    dbContext,
+                    """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 3;""",
+                    ct
+                )
+        );
+        allEmptyOutcome.Should().Be(HostDeleteOutcome.Executed);
+
+        var statements = await capture.ReadStatementsAsync();
+        statements
+            .Should()
+            .NotContain(s => s.Contains("FOR UPDATE OF d", StringComparison.Ordinal));
+        statements.Should().NotContain(s => s.Contains("cascade_walk", StringComparison.Ordinal));
     }
 
     // --- Shared helpers ---
@@ -3690,7 +4399,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     [Retain("hd-dual-tpt-mt-derived", "Anchor")]
     private sealed class DualTptMtDerived : DualTptMtBase
     {
-        public Guid TenantId { get; set; }
+        public Guid? TenantId { get; set; }
     }
 
     private sealed class DualMarkedMtTptDbContext(
@@ -3986,6 +4695,240 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             {
                 e.ToTable("hd_part_b");
                 e.HasKey(r => r.Id);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private static readonly Guid _diamRootEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000027"
+    );
+    private static readonly Guid _diamLeafEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000028"
+    );
+    private static readonly Guid _nullTenantParentId = Guid.Parse(
+        "6a000000-0000-0000-0000-000000000029"
+    );
+    private static readonly Guid _wrongTenantPlainId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000002b"
+    );
+    private static readonly Guid _wrongTenantTptLeafId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000002c"
+    );
+    private static readonly Guid _emptyTphParentEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000002d"
+    );
+    private static readonly Guid _emptyTphAbstractBaseEntityId = Guid.Parse(
+        "6a000000-0000-0000-0000-00000000002e"
+    );
+
+    private sealed class RecordingExecutionScope(List<RetentionExecutionContext> recorded)
+        : IRetentionExecutionScope
+    {
+        public async Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            recorded.Add(context);
+            await work().ConfigureAwait(false);
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000027")]
+    [Retain("hd-diam-root", "Anchor")]
+    private sealed class DiamondStage0
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000028")]
+    [Retain("hd-diam-leaf", "Anchor")]
+    private sealed class DiamondStage4
+    {
+        public int Id { get; set; }
+
+        public int? LeftId { get; set; }
+
+        public int? RightId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class StackedDiamondDbContext(DbContextOptions<StackedDiamondDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<DiamondStage0>(e =>
+            {
+                e.ToTable("hd_diam_stage_0");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<DiamondStage4>(e =>
+            {
+                e.ToTable("hd_diam_stage_4");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-000000000029")]
+    [Retain("hd-nt-parent", "Anchor")]
+    private sealed class NullTenantParent
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002a")]
+    [Retain("hd-nt-child", "Anchor")]
+    private sealed class NullTenantChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public Guid? TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class NullableTenantCascadeDbContext(
+        DbContextOptions<NullableTenantCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<NullTenantParent>(e =>
+            {
+                e.ToTable("hd_nt_parents");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<NullTenantChild>(e =>
+            {
+                e.ToTable("hd_nt_children");
+                e.HasKey(r => r.Id);
+                e.HasOne<NullTenantParent>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002b")]
+    [Retain("hd-wt-plain", "Anchor")]
+    private sealed class WrongTenantPlainRow
+    {
+        public int Id { get; set; }
+
+        public Guid? TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [ExemptFromRetention("base TPT for wrong-tenant host delete test")]
+    private abstract class WrongTenantTptBase
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002c")]
+    [Retain("hd-wt-tpt-leaf", "Anchor")]
+    private sealed class WrongTenantTptLeaf : WrongTenantTptBase
+    {
+        public string? Detail { get; set; }
+    }
+
+    private sealed class WrongTenantDbContext(DbContextOptions<WrongTenantDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<WrongTenantPlainRow>(e =>
+            {
+                e.ToTable("hd_wt_plain");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<WrongTenantTptBase>(e =>
+            {
+                e.ToTable("hd_wt_tpt_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<WrongTenantTptLeaf>(e =>
+            {
+                e.ToTable("hd_wt_tpt_leaf");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002d")]
+    [Retain("hd-etph-tpt-base", "Anchor")]
+    private class EmptyTphTptParentBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class EmptyTphTptParentSub : EmptyTphTptParentBase
+    {
+        public string? SubNote { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002e")]
+    [Retain("hd-etph-abstract-base", "Anchor")]
+    private abstract class EmptyTphAbstractChildBase
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("6a000000-0000-0000-0000-00000000002f")]
+    [Retain("hd-etph-concrete-child", "Anchor")]
+    private sealed class EmptyTphConcreteChild : EmptyTphAbstractChildBase;
+
+    private sealed class EmptyTphCascadeDbContext(
+        DbContextOptions<EmptyTphCascadeDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<EmptyTphTptParentBase>(e =>
+            {
+                e.ToTable("hd_etph_tpt_base");
+                e.HasKey(r => r.Id);
+            });
+            modelBuilder.Entity<EmptyTphTptParentSub>(e =>
+            {
+                e.ToTable("hd_etph_tpt_sub");
+            });
+            modelBuilder.Entity<EmptyTphAbstractChildBase>(e =>
+            {
+                e.ToTable("hd_etph_children");
+                e.HasKey(r => r.Id);
+                e.HasDiscriminator<string>("Kind").HasValue<EmptyTphConcreteChild>("concrete");
+                e.HasOne<EmptyTphTptParentSub>()
+                    .WithMany()
+                    .HasForeignKey(r => r.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
             });
             modelBuilder.ConfigureCohortTables();
         }

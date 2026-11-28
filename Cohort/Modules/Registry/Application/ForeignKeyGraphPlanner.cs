@@ -1,97 +1,18 @@
-namespace Cohort.Modules.Registry.Domain;
+using Cohort.Modules.Registry.Contracts;
 
-internal enum DomainForeignKeyDeleteAction
-{
-    Cascade = 0,
-    Restrict = 1,
-    NoAction = 2,
-    SetNull = 3,
-    SetDefault = 4,
-}
-
-internal sealed record DomainTableRef(string Schema, string TableName);
-
-internal sealed record DomainTptInheritanceLink(
-    string ChildSchema,
-    string ChildTable,
-    IReadOnlyList<string> ChildPkColumns,
-    string ParentSchema,
-    string ParentTable,
-    IReadOnlyList<string> ParentPkColumns
-);
-
-internal sealed record RetainedEntityGraphInput(
-    Guid EntityId,
-    string? Schema,
-    string? TableName,
-    IReadOnlyList<DomainTableRef> PhysicalTables,
-    IReadOnlyList<DomainTableRef> OwnedTables,
-    bool MatchesAllRowsInPhysicalTable,
-    IReadOnlyList<DomainTptInheritanceLink> TptHierarchyLinks
-);
-
-internal sealed record RawForeignKeyEdge(
-    uint ConstraintOid,
-    string ConstraintName,
-    string ChildSchema,
-    string ChildTable,
-    string ChildRootSchema,
-    string ChildRootTable,
-    IReadOnlyList<string> ChildColumns,
-    string ParentSchema,
-    string ParentTable,
-    string ParentRootSchema,
-    string ParentRootTable,
-    IReadOnlyList<string> ParentColumns,
-    DomainForeignKeyDeleteAction DeleteAction,
-    bool IsDeferrable,
-    bool InitiallyDeferred,
-    IReadOnlyList<string>? SetNullColumns
-);
-
-internal sealed record PlannedCascadeHop(
-    string ChildSchema,
-    string ChildTable,
-    IReadOnlyList<string> ChildColumns,
-    string ParentSchema,
-    string ParentTable,
-    IReadOnlyList<string> ParentColumns,
-    bool IsSelfReference
-);
-
-internal sealed record PlannedBlockingPath(
-    string TargetSchema,
-    string TargetTable,
-    DomainForeignKeyDeleteAction TriggeringAction,
-    IReadOnlyList<PlannedCascadeHop> Hops,
-    bool LeafMatchesAllRows,
-    IReadOnlyList<Guid> LeafPartialTphEntityIds
-);
-
-internal sealed record PlannedEntityForeignKeyPlan(
-    Guid EntityId,
-    IReadOnlyList<PlannedBlockingPath> BlockingPaths
-);
-
-internal sealed record PlannedForeignKeyGraph(
-    IReadOnlyList<Guid> ChildFirstEntityOrder,
-    IReadOnlyDictionary<Guid, PlannedEntityForeignKeyPlan> EntityPlans
-);
+namespace Cohort.Modules.Registry.Application;
 
 internal static class ForeignKeyGraphPlanner
 {
-    internal static PlannedForeignKeyGraph Build(
-        IReadOnlyList<RetainedEntityGraphInput> entities,
-        IReadOnlyList<RawForeignKeyEdge> edges
+    internal static ForeignKeyGraph Build(
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        IReadOnlyList<ForeignKeyEdge> edges
     )
     {
-        ArgumentNullException.ThrowIfNull(entities);
-        ArgumentNullException.ThrowIfNull(edges);
-
         var tableOwners = BuildTableOwnershipMap(entities);
         var incomingByParentRoot = BuildIncomingEdgeIndex(edges);
 
-        var entityPlans = new Dictionary<Guid, PlannedEntityForeignKeyPlan>(entities.Count);
+        var entityPlans = new Dictionary<Guid, EntityForeignKeyPlan>(entities.Count);
         foreach (var entity in entities)
         {
             var blockingPaths = BuildBlockingPathsForEntity(
@@ -99,30 +20,51 @@ internal static class ForeignKeyGraphPlanner
                 tableOwners,
                 incomingByParentRoot
             );
-            entityPlans[entity.EntityId] = new PlannedEntityForeignKeyPlan(
-                entity.EntityId,
-                blockingPaths
-            );
+            entityPlans[entity.EntityId] = new EntityForeignKeyPlan(entity.EntityId, blockingPaths);
         }
 
         var childFirstOrder = ComputeChildFirstOrder(entities, tableOwners, incomingByParentRoot);
-        return new PlannedForeignKeyGraph(childFirstOrder, entityPlans);
+        return new ForeignKeyGraph(edges, childFirstOrder, entityPlans);
     }
 
-    private static Dictionary<TableKey, TableOwnership> BuildTableOwnershipMap(
-        IReadOnlyList<RetainedEntityGraphInput> entities
+    private static IEnumerable<(string Schema, string Table)> EnumerateOwnedTables(
+        RetainedEntityMetadata entity
     )
     {
-        var map = new Dictionary<TableKey, TableOwnership>();
+        if (entity.TptHierarchy is not null)
+        {
+            if (entity.Schema is not null && entity.TableName is not null)
+            {
+                yield return (entity.Schema, entity.TableName);
+            }
+
+            foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
+            {
+                yield return (ownedDescendant.Schema, ownedDescendant.TableName);
+            }
+
+            yield break;
+        }
+
+        foreach (var physicalTable in entity.PhysicalTables)
+        {
+            yield return (physicalTable.Schema, physicalTable.TableName);
+        }
+    }
+
+    private static Dictionary<(string Schema, string Table), TableOwnership> BuildTableOwnershipMap(
+        IReadOnlyList<RetainedEntityMetadata> entities
+    )
+    {
+        var map = new Dictionary<(string Schema, string Table), TableOwnership>();
         foreach (var entity in entities)
         {
-            foreach (var ownedTable in entity.OwnedTables)
+            foreach (var ownedTable in EnumerateOwnedTables(entity))
             {
-                var key = new TableKey(ownedTable.Schema, ownedTable.TableName);
-                if (!map.TryGetValue(key, out var ownership))
+                if (!map.TryGetValue(ownedTable, out var ownership))
                 {
                     ownership = new TableOwnership();
-                    map[key] = ownership;
+                    map[ownedTable] = ownership;
                 }
 
                 ownership.Add(entity);
@@ -131,23 +73,24 @@ internal static class ForeignKeyGraphPlanner
 
         foreach (var ownership in map.Values)
         {
-            ownership.SortPartialTphIds();
+            ownership.SortPartialTphFilters();
         }
 
         return map;
     }
 
-    private static Dictionary<TableKey, List<RetainedEntityGraphInput>> BuildTableUserMap(
-        IReadOnlyList<RetainedEntityGraphInput> entities
-    )
+    private static Dictionary<
+        (string Schema, string Table),
+        List<RetainedEntityMetadata>
+    > BuildTableUserMap(IReadOnlyList<RetainedEntityMetadata> entities)
     {
-        var map = new Dictionary<TableKey, List<RetainedEntityGraphInput>>();
+        var map = new Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>>();
         foreach (var entity in entities)
         {
-            var seenForEntity = new HashSet<TableKey>();
+            var seenForEntity = new HashSet<(string Schema, string Table)>();
             foreach (var physicalTable in entity.PhysicalTables)
             {
-                var key = new TableKey(physicalTable.Schema, physicalTable.TableName);
+                var key = (physicalTable.Schema, physicalTable.TableName);
                 if (!seenForEntity.Add(key))
                 {
                     continue;
@@ -166,14 +109,15 @@ internal static class ForeignKeyGraphPlanner
         return map;
     }
 
-    private static Dictionary<TableKey, List<RawForeignKeyEdge>> BuildIncomingEdgeIndex(
-        IReadOnlyList<RawForeignKeyEdge> edges
-    )
+    private static Dictionary<
+        (string Schema, string Table),
+        List<ForeignKeyEdge>
+    > BuildIncomingEdgeIndex(IReadOnlyList<ForeignKeyEdge> edges)
     {
-        var index = new Dictionary<TableKey, List<RawForeignKeyEdge>>();
+        var index = new Dictionary<(string Schema, string Table), List<ForeignKeyEdge>>();
         foreach (var edge in edges)
         {
-            var parentRoot = new TableKey(edge.ParentRootSchema, edge.ParentRootTable);
+            var parentRoot = (edge.ParentRootSchema, edge.ParentRootTable);
             if (!index.TryGetValue(parentRoot, out var list))
             {
                 list = [];
@@ -185,24 +129,25 @@ internal static class ForeignKeyGraphPlanner
 
         foreach (var list in index.Values)
         {
-            list.Sort(CompareRawEdges);
+            list.Sort(CompareEdges);
         }
 
         return index;
     }
 
-    private static List<PlannedBlockingPath> BuildBlockingPathsForEntity(
-        RetainedEntityGraphInput entity,
-        Dictionary<TableKey, TableOwnership> tableOwners,
-        Dictionary<TableKey, List<RawForeignKeyEdge>> incomingByParentRoot
+    private static List<BlockingForeignKeyPath> BuildBlockingPathsForEntity(
+        RetainedEntityMetadata entity,
+        Dictionary<(string Schema, string Table), TableOwnership> tableOwners,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingByParentRoot
     )
     {
-        var results = new List<PlannedBlockingPath>();
-        var seenTargets = new HashSet<TableKey>();
+        var results = new List<BlockingForeignKeyPath>();
+        var seenTargets = new HashSet<(string Schema, string Table)>();
+        var tptLinks = entity.TptHierarchy?.InheritanceLinks ?? [];
 
         foreach (var physicalTable in entity.PhysicalTables)
         {
-            var targetKey = new TableKey(physicalTable.Schema, physicalTable.TableName);
+            var targetKey = (physicalTable.Schema, physicalTable.TableName);
             if (!seenTargets.Add(targetKey))
             {
                 continue;
@@ -215,36 +160,36 @@ internal static class ForeignKeyGraphPlanner
 
             foreach (var edge in directIncoming)
             {
-                if (MatchesAnyTptInheritanceLink(entity.TptHierarchyLinks, edge))
+                if (MatchesAnyTptInheritanceLink(tptLinks, edge))
                 {
                     continue;
                 }
 
                 if (
                     edge.DeleteAction
-                    is DomainForeignKeyDeleteAction.Restrict
-                        or DomainForeignKeyDeleteAction.NoAction
+                    is ForeignKeyDeleteAction.Restrict
+                        or ForeignKeyDeleteAction.NoAction
                 )
                 {
                     results.Add(
-                        new PlannedBlockingPath(
+                        new BlockingForeignKeyPath(
                             targetKey.Schema,
-                            targetKey.Table,
+                            targetKey.TableName,
                             edge.DeleteAction,
                             [CreateHop(edge)],
                             LeafMatchesAllRows: true,
-                            LeafPartialTphEntityIds: []
+                            LeafRetainedTphFilters: []
                         )
                     );
                 }
-                else if (edge.DeleteAction == DomainForeignKeyDeleteAction.Cascade)
+                else if (edge.DeleteAction == ForeignKeyDeleteAction.Cascade)
                 {
-                    var visited = new HashSet<TableKey>();
-                    var currentHops = new List<PlannedCascadeHop>();
+                    var visited = new HashSet<(string Schema, string Table)>();
+                    var currentHops = new List<CascadePathHop>();
                     WalkCascadePath(
                         targetKey,
                         edge,
-                        entity.TptHierarchyLinks,
+                        tptLinks,
                         tableOwners,
                         incomingByParentRoot,
                         visited,
@@ -260,17 +205,17 @@ internal static class ForeignKeyGraphPlanner
     }
 
     private static void WalkCascadePath(
-        TableKey targetKey,
-        RawForeignKeyEdge edge,
-        IReadOnlyList<DomainTptInheritanceLink> excludedTptLinks,
-        Dictionary<TableKey, TableOwnership> tableOwners,
-        Dictionary<TableKey, List<RawForeignKeyEdge>> incomingByParentRoot,
-        HashSet<TableKey> visited,
-        List<PlannedCascadeHop> currentHops,
-        List<PlannedBlockingPath> results
+        (string Schema, string Table) targetKey,
+        ForeignKeyEdge edge,
+        IReadOnlyList<TptInheritanceLink> excludedTptLinks,
+        Dictionary<(string Schema, string Table), TableOwnership> tableOwners,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingByParentRoot,
+        HashSet<(string Schema, string Table)> visited,
+        List<CascadePathHop> currentHops,
+        List<BlockingForeignKeyPath> results
     )
     {
-        var childRoot = new TableKey(edge.ChildRootSchema, edge.ChildRootTable);
+        var childRoot = (edge.ChildRootSchema, edge.ChildRootTable);
         if (!visited.Add(childRoot))
         {
             return;
@@ -283,13 +228,13 @@ internal static class ForeignKeyGraphPlanner
             if (hasOwnership && ownership is not null)
             {
                 results.Add(
-                    new PlannedBlockingPath(
+                    new BlockingForeignKeyPath(
                         targetKey.Schema,
                         targetKey.Table,
-                        DomainForeignKeyDeleteAction.Cascade,
+                        ForeignKeyDeleteAction.Cascade,
                         [.. currentHops],
                         ownership.HasFullTableOwner,
-                        ownership.HasFullTableOwner ? [] : [.. ownership.PartialTphEntityIds]
+                        ownership.HasFullTableOwner ? [] : ownership.GetPartialTphFilters()
                     )
                 );
 
@@ -315,26 +260,26 @@ internal static class ForeignKeyGraphPlanner
 
                 if (
                     nextEdge.DeleteAction
-                    is DomainForeignKeyDeleteAction.Restrict
-                        or DomainForeignKeyDeleteAction.NoAction
+                    is ForeignKeyDeleteAction.Restrict
+                        or ForeignKeyDeleteAction.NoAction
                 )
                 {
-                    var terminalHops = new List<PlannedCascadeHop>(currentHops.Count + 1);
+                    var terminalHops = new List<CascadePathHop>(currentHops.Count + 1);
                     terminalHops.AddRange(currentHops);
                     terminalHops.Add(CreateHop(nextEdge));
 
                     results.Add(
-                        new PlannedBlockingPath(
+                        new BlockingForeignKeyPath(
                             targetKey.Schema,
                             targetKey.Table,
                             nextEdge.DeleteAction,
                             terminalHops,
                             LeafMatchesAllRows: true,
-                            LeafPartialTphEntityIds: []
+                            LeafRetainedTphFilters: []
                         )
                     );
                 }
-                else if (nextEdge.DeleteAction == DomainForeignKeyDeleteAction.Cascade)
+                else if (nextEdge.DeleteAction == ForeignKeyDeleteAction.Cascade)
                 {
                     WalkCascadePath(
                         targetKey,
@@ -357,9 +302,9 @@ internal static class ForeignKeyGraphPlanner
     }
 
     private static List<Guid> ComputeChildFirstOrder(
-        IReadOnlyList<RetainedEntityGraphInput> entities,
-        Dictionary<TableKey, TableOwnership> tableOwners,
-        Dictionary<TableKey, List<RawForeignKeyEdge>> incomingByParentRoot
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        Dictionary<(string Schema, string Table), TableOwnership> tableOwners,
+        Dictionary<(string Schema, string Table), List<ForeignKeyEdge>> incomingByParentRoot
     )
     {
         if (entities.Count == 0)
@@ -368,7 +313,7 @@ internal static class ForeignKeyGraphPlanner
         }
 
         var tableUsers = BuildTableUserMap(entities);
-        var entityById = new Dictionary<Guid, RetainedEntityGraphInput>(entities.Count);
+        var entityById = new Dictionary<Guid, RetainedEntityMetadata>(entities.Count);
         var outgoing = new Dictionary<Guid, HashSet<Guid>>(entities.Count);
         var inDegree = new Dictionary<Guid, int>(entities.Count);
 
@@ -383,12 +328,13 @@ internal static class ForeignKeyGraphPlanner
         // parent directly or transitively through unmarked/exempt (or partial-TPH) tables.
         foreach (var parentEntity in entities)
         {
-            var visitedTables = new HashSet<TableKey>();
-            var queue = new Queue<TableKey>();
+            var visitedTables = new HashSet<(string Schema, string Table)>();
+            var queue = new Queue<(string Schema, string Table)>();
+            var parentTptLinks = parentEntity.TptHierarchy?.InheritanceLinks ?? [];
 
             foreach (var physicalTable in parentEntity.PhysicalTables)
             {
-                var startKey = new TableKey(physicalTable.Schema, physicalTable.TableName);
+                var startKey = (physicalTable.Schema, physicalTable.TableName);
                 if (visitedTables.Add(startKey))
                 {
                     queue.Enqueue(startKey);
@@ -405,12 +351,12 @@ internal static class ForeignKeyGraphPlanner
 
                 foreach (var edge in incomingEdges)
                 {
-                    if (MatchesAnyTptInheritanceLink(parentEntity.TptHierarchyLinks, edge))
+                    if (MatchesAnyTptInheritanceLink(parentTptLinks, edge))
                     {
                         continue;
                     }
 
-                    var childRoot = new TableKey(edge.ChildRootSchema, edge.ChildRootTable);
+                    var childRoot = (edge.ChildRootSchema, edge.ChildRootTable);
                     if (childRoot == currentTable)
                     {
                         continue;
@@ -450,7 +396,7 @@ internal static class ForeignKeyGraphPlanner
 
         while (remaining.Count > 0)
         {
-            RetainedEntityGraphInput? bestZero = null;
+            RetainedEntityMetadata? bestZero = null;
 
             foreach (var id in remaining)
             {
@@ -482,9 +428,9 @@ internal static class ForeignKeyGraphPlanner
         return ordered;
     }
 
-    private static RetainedEntityGraphInput SelectCycleBreakCandidate(
+    private static RetainedEntityMetadata SelectCycleBreakCandidate(
         HashSet<Guid> remaining,
-        Dictionary<Guid, RetainedEntityGraphInput> entityById,
+        Dictionary<Guid, RetainedEntityMetadata> entityById,
         Dictionary<Guid, HashSet<Guid>> outgoing
     )
     {
@@ -567,7 +513,7 @@ internal static class ForeignKeyGraphPlanner
             }
         }
 
-        RetainedEntityGraphInput? best = null;
+        RetainedEntityMetadata? best = null;
         foreach (var id in remaining)
         {
             if (hasIncomingFromOtherScc[sccByNode[id]])
@@ -585,13 +531,13 @@ internal static class ForeignKeyGraphPlanner
         return best!;
     }
 
-    private static PlannedCascadeHop CreateHop(RawForeignKeyEdge edge)
+    private static CascadePathHop CreateHop(ForeignKeyEdge edge)
     {
         var isSelfRef =
-            string.Equals(edge.ChildRootSchema, edge.ParentRootSchema, StringComparison.Ordinal)
-            && string.Equals(edge.ChildRootTable, edge.ParentRootTable, StringComparison.Ordinal);
+            (edge.ChildRootSchema, edge.ChildRootTable)
+            == (edge.ParentRootSchema, edge.ParentRootTable);
 
-        return new PlannedCascadeHop(
+        return new CascadePathHop(
             edge.ChildSchema,
             edge.ChildTable,
             edge.ChildColumns,
@@ -603,20 +549,18 @@ internal static class ForeignKeyGraphPlanner
     }
 
     private static bool MatchesAnyTptInheritanceLink(
-        IReadOnlyList<DomainTptInheritanceLink> links,
-        RawForeignKeyEdge edge
+        IReadOnlyList<TptInheritanceLink> links,
+        ForeignKeyEdge edge
     )
     {
         for (var i = 0; i < links.Count; i++)
         {
             var link = links[i];
             if (
-                string.Equals(edge.ChildSchema, link.ChildSchema, StringComparison.Ordinal)
-                && string.Equals(edge.ChildTable, link.ChildTable, StringComparison.Ordinal)
-                && string.Equals(edge.ParentSchema, link.ParentSchema, StringComparison.Ordinal)
-                && string.Equals(edge.ParentTable, link.ParentTable, StringComparison.Ordinal)
-                && ColumnsEqual(edge.ChildColumns, link.ChildPkColumns)
-                && ColumnsEqual(edge.ParentColumns, link.ParentPkColumns)
+                (edge.ChildSchema, edge.ChildTable) == (link.ChildSchema, link.ChildTable)
+                && (edge.ParentSchema, edge.ParentTable) == (link.ParentSchema, link.ParentTable)
+                && edge.ChildColumns.SequenceEqual(link.ChildPkColumns, StringComparer.Ordinal)
+                && edge.ParentColumns.SequenceEqual(link.ParentPkColumns, StringComparer.Ordinal)
             )
             {
                 return true;
@@ -626,28 +570,7 @@ internal static class ForeignKeyGraphPlanner
         return false;
     }
 
-    private static bool ColumnsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
-    {
-        if (left.Count != right.Count)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < left.Count; i++)
-        {
-            if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static int CompareEntityOrder(
-        RetainedEntityGraphInput left,
-        RetainedEntityGraphInput right
-    )
+    private static int CompareEntityOrder(RetainedEntityMetadata left, RetainedEntityMetadata right)
     {
         var cmp = StringComparer.Ordinal.Compare(left.Schema ?? "", right.Schema ?? "");
         if (cmp != 0)
@@ -667,7 +590,7 @@ internal static class ForeignKeyGraphPlanner
         );
     }
 
-    private static int CompareRawEdges(RawForeignKeyEdge left, RawForeignKeyEdge right)
+    private static int CompareEdges(ForeignKeyEdge left, ForeignKeyEdge right)
     {
         var cmp = StringComparer.Ordinal.Compare(left.ChildSchema, right.ChildSchema);
         if (cmp != 0)
@@ -696,7 +619,10 @@ internal static class ForeignKeyGraphPlanner
         return left.ConstraintOid.CompareTo(right.ConstraintOid);
     }
 
-    private static int CompareBlockingPaths(PlannedBlockingPath left, PlannedBlockingPath right)
+    private static int CompareBlockingPaths(
+        BlockingForeignKeyPath left,
+        BlockingForeignKeyPath right
+    )
     {
         var cmp = StringComparer.Ordinal.Compare(left.TargetSchema, right.TargetSchema);
         if (cmp != 0)
@@ -764,57 +690,45 @@ internal static class ForeignKeyGraphPlanner
         return left.Count.CompareTo(right.Count);
     }
 
-    private readonly struct TableKey(string schema, string table) : IEquatable<TableKey>
-    {
-        public string Schema { get; } = schema;
-
-        public string Table { get; } = table;
-
-        public bool Equals(TableKey other) =>
-            string.Equals(Schema, other.Schema, StringComparison.Ordinal)
-            && string.Equals(Table, other.Table, StringComparison.Ordinal);
-
-        public override bool Equals(object? obj) => obj is TableKey other && Equals(other);
-
-        public override int GetHashCode()
-        {
-            var hash = new HashCode();
-            hash.Add(Schema, StringComparer.Ordinal);
-            hash.Add(Table, StringComparer.Ordinal);
-            return hash.ToHashCode();
-        }
-
-        public static bool operator ==(TableKey left, TableKey right) => left.Equals(right);
-
-        public static bool operator !=(TableKey left, TableKey right) => !left.Equals(right);
-    }
-
     private sealed class TableOwnership
     {
-        public List<RetainedEntityGraphInput> Entities { get; } = [];
+        private readonly List<(Guid EntityId, TphFilterMetadata Filter)> _partialTphFilters = [];
+        private readonly HashSet<Guid> _seenPartialTphIds = [];
 
         public bool HasFullTableOwner { get; private set; }
 
-        public List<Guid> PartialTphEntityIds { get; } = [];
-
-        public void Add(RetainedEntityGraphInput entity)
+        public void Add(RetainedEntityMetadata entity)
         {
-            Entities.Add(entity);
-            if (entity.MatchesAllRowsInPhysicalTable)
+            if (entity.TphFilter is null || entity.TphFilter.MatchesAllRows)
             {
                 HasFullTableOwner = true;
             }
-            else if (!PartialTphEntityIds.Contains(entity.EntityId))
+            else if (_seenPartialTphIds.Add(entity.EntityId))
             {
-                PartialTphEntityIds.Add(entity.EntityId);
+                _partialTphFilters.Add((entity.EntityId, entity.TphFilter));
             }
         }
 
-        public void SortPartialTphIds()
+        public void SortPartialTphFilters()
         {
-            PartialTphEntityIds.Sort(
-                static (a, b) => StringComparer.Ordinal.Compare(a.ToString("D"), b.ToString("D"))
+            _partialTphFilters.Sort(
+                static (a, b) =>
+                    StringComparer.Ordinal.Compare(
+                        a.EntityId.ToString("D"),
+                        b.EntityId.ToString("D")
+                    )
             );
+        }
+
+        public TphFilterMetadata[] GetPartialTphFilters()
+        {
+            var filters = new TphFilterMetadata[_partialTphFilters.Count];
+            for (var i = 0; i < _partialTphFilters.Count; i++)
+            {
+                filters[i] = _partialTphFilters[i].Filter;
+            }
+
+            return filters;
         }
     }
 }

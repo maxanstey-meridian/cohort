@@ -22,10 +22,7 @@ internal sealed record ForeignKeyEdge(
     string ParentRootSchema,
     string ParentRootTable,
     IReadOnlyList<string> ParentColumns,
-    ForeignKeyDeleteAction DeleteAction,
-    bool IsDeferrable,
-    bool InitiallyDeferred,
-    IReadOnlyList<string>? SetNullColumns
+    ForeignKeyDeleteAction DeleteAction
 );
 
 internal sealed record CascadePathHop(

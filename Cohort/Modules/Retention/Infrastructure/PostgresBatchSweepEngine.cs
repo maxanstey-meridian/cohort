@@ -306,12 +306,10 @@ internal static class PostgresBatchSweepEngine
                 {
                     var col = effectiveErasureFilter.SubjectColumns[i];
                     if (
-                        SchemaTableComparer.Equals(
+                        (
                             col.TableSchema ?? entity.Schema ?? string.Empty,
-                            col.TableName ?? entity.TableName ?? string.Empty,
-                            target.Schema,
-                            target.TableName
-                        )
+                            col.TableName ?? entity.TableName ?? string.Empty
+                        ) == (target.Schema, target.TableName)
                     )
                     {
                         matchingColumns.Add(col);

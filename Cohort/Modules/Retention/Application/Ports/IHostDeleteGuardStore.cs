@@ -6,34 +6,29 @@ namespace Cohort.Modules.Retention.Application.Ports;
 
 internal sealed record HostDeleteLegalMinCutoff(DateTimeOffset CutoffUtc, DateOnly CutoffDate);
 
-internal sealed record CascadeEdgeRoots(
-    string ParentRootSchema,
-    string ParentRootTable,
-    string ChildRootSchema,
-    string ChildRootTable
-);
-
-internal sealed record HostDeleteCascadeTarget(
-    string TargetSchema,
-    string TargetTable,
-    IReadOnlyList<CascadePathHop> Hops,
+internal sealed record HostDeleteCascadeDescendant(
+    int NodeId,
     RetainedEntityMetadata DescendantEntity,
     HostDeleteLegalMinCutoff? LegalMinCutoff,
-    Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff =
-        null,
-    IReadOnlyList<CascadePathHop>? CycleEdges = null,
-    IReadOnlyList<CascadeEdgeRoots>? HopRoots = null,
-    IReadOnlyList<CascadeEdgeRoots>? CycleEdgeRoots = null
+    Func<Guid?, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff
+);
+
+internal sealed record HostDeleteCascadeGraphTarget(
+    string TargetSchema,
+    string TargetTable,
+    IReadOnlyList<(string Schema, string Table)> Nodes,
+    int TargetNodeId,
+    IReadOnlyList<PlannedHostDeleteCascadeEdge> Edges,
+    IReadOnlyList<HostDeleteCascadeDescendant> Descendants
 );
 
 internal sealed record HostDeleteTargetRow(
     RetainedEntityMetadata Entity,
     RetainedRow Row,
     HostDeleteLegalMinCutoff? LegalMinCutoff,
-    IReadOnlyList<HostDeleteCascadeTarget> CascadeTargets,
-    IReadOnlyList<HostDeleteTargetRow>? FallbackSubtypeTargets = null,
-    Func<Guid, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff =
-        null
+    IReadOnlyList<HostDeleteCascadeGraphTarget> CascadeGraphs,
+    IReadOnlyList<HostDeleteTargetRow>? FallbackSubtypeTargets,
+    Func<Guid?, CancellationToken, Task<HostDeleteLegalMinCutoff?>>? ResolveTenantLegalMinCutoff
 );
 
 internal interface IHostDeleteGuardStore

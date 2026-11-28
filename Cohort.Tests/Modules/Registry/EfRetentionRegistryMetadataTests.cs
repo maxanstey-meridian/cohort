@@ -361,7 +361,7 @@ public sealed class EfRetentionRegistryMetadataTests
         var registry = EfRetentionRegistry.Build(context.Model, SingleTenantOptions());
 
         var meta = registry.Entities.Single(e => e.EntityType == typeof(SplitOrder));
-        meta.MappingKind.Should().Be(EntityMappingKind.TableSplitting);
+        meta.MappingKind.Should().Be(EntityMappingKind.Plain);
         meta.TphFilter.Should().BeNull();
         meta.TptHierarchy.Should().BeNull();
         meta.PhysicalTables.Should().ContainSingle();

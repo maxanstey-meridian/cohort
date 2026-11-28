@@ -252,13 +252,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             var anchorProperty = entityType.FindProperty(retainAttr.AnchorMember)!;
             var tenantProperty = ResolveTenantProperty(entityType, options, isTenantless);
 
-            var mappingKind = ClassifyMappingKind(
-                entityType,
-                tableName,
-                resolvedSchema,
-                defaultSchema,
-                nonOwnedEntities
-            );
+            var mappingKind = ClassifyMappingKind(entityType);
 
             var anchorStoreObject =
                 mappingKind == EntityMappingKind.Tpt
@@ -405,9 +399,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     Schema: resolvedSchema,
                     PrimaryKeyColumns: pkColumns,
                     AnchorColumn: anchorColumn,
-                    IsAnchorNullable: anchorProperty.IsNullable,
                     TenantColumn: tenantColumn,
-                    IsTenantNullable: tenantProperty?.IsNullable ?? false,
                     IsTenantless: isTenantless,
                     MappingKind: mappingKind,
                     PhysicalTables: physicalTables,
@@ -617,9 +609,8 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             .ThenBy(l => l.ParentTable, StringComparer.Ordinal)
             .ToList();
 
-        var distinctTables = new Dictionary<(string Schema, string TableName), PhysicalTableTarget>(
-            SchemaTableComparer.Instance
-        );
+        var distinctTables =
+            new Dictionary<(string Schema, string TableName), PhysicalTableTarget>();
         if (tableName is not null && resolvedSchema is not null)
         {
             var owningStoreObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
@@ -675,10 +666,8 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         var candidates = new List<IEntityType> { entityType };
         candidates.AddRange(entityType.GetDerivedTypes());
 
-        var distinctTargets = new Dictionary<
-            (string Schema, string TableName),
-            PhysicalTableTarget
-        >(SchemaTableComparer.Instance);
+        var distinctTargets =
+            new Dictionary<(string Schema, string TableName), PhysicalTableTarget>();
         foreach (var candidate in candidates)
         {
             if (candidate.ClrType.IsAbstract)
@@ -952,9 +941,8 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
     )
     {
         var columns = new List<ErasureSubjectColumnMetadata>();
-        var targetsByTable = new Dictionary<(string Schema, string TableName), PhysicalTableTarget>(
-            SchemaTableComparer.Instance
-        );
+        var targetsByTable =
+            new Dictionary<(string Schema, string TableName), PhysicalTableTarget>();
         foreach (var target in physicalTables)
         {
             targetsByTable.TryAdd((target.Schema, target.TableName), target);
@@ -1227,24 +1215,6 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         return null;
     }
 
-    private sealed class SchemaTableComparer : IEqualityComparer<(string Schema, string TableName)>
-    {
-        public static readonly SchemaTableComparer Instance = new();
-
-        public bool Equals(
-            (string Schema, string TableName) x,
-            (string Schema, string TableName) y
-        ) =>
-            string.Equals(x.Schema, y.Schema, StringComparison.Ordinal)
-            && string.Equals(x.TableName, y.TableName, StringComparison.Ordinal);
-
-        public int GetHashCode((string Schema, string TableName) obj) =>
-            HashCode.Combine(
-                StringComparer.Ordinal.GetHashCode(obj.Schema),
-                StringComparer.Ordinal.GetHashCode(obj.TableName)
-            );
-    }
-
     private static ColumnMetadata CreateColumnMetadata(
         IProperty property,
         StoreObjectIdentifier? storeObject
@@ -1286,13 +1256,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             : null;
     }
 
-    private static EntityMappingKind ClassifyMappingKind(
-        IEntityType entityType,
-        string? tableName,
-        string? resolvedSchema,
-        string defaultSchema,
-        List<IEntityType> nonOwnedEntities
-    )
+    private static EntityMappingKind ClassifyMappingKind(IEntityType entityType)
     {
         var mappingStrategy = entityType.GetMappingStrategy();
         if (
@@ -1324,24 +1288,6 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
         )
         {
             return EntityMappingKind.Tph;
-        }
-
-        if (tableName is not null && resolvedSchema is not null)
-        {
-            var sharesTableWithAnotherNonOwnedEntity = nonOwnedEntities.Any(other =>
-                !ReferenceEquals(other, entityType)
-                && string.Equals(other.GetTableName(), tableName, StringComparison.Ordinal)
-                && string.Equals(
-                    other.GetSchema() ?? defaultSchema,
-                    resolvedSchema,
-                    StringComparison.Ordinal
-                )
-            );
-
-            if (sharesTableWithAnotherNonOwnedEntity)
-            {
-                return EntityMappingKind.TableSplitting;
-            }
         }
 
         return EntityMappingKind.Plain;

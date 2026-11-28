@@ -48,18 +48,24 @@ public sealed class HostDeleteCascadePlannerTests
 
         var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
 
-        var path = plans[_idA].Should().ContainSingle().Subject;
-        path.TargetSchema.Should().Be("public");
-        path.TargetTable.Should().Be("parents");
-        path.DescendantEntity.EntityId.Should().Be(_idB);
-        path.Hops.Should().ContainSingle();
-        path.Hops[0].ChildTable.Should().Be("children");
-        path.Hops[0].ParentTable.Should().Be("parents");
-        path.Hops[0].IsSelfReference.Should().BeFalse();
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph.TargetSchema.Should().Be("public");
+        graph.TargetTable.Should().Be("parents");
+        graph.Nodes.Should().Equal(("public", "children"), ("public", "parents"));
+        graph.TargetNodeId.Should().Be(1);
+        graph.Edges.Should().ContainSingle();
+        graph.Edges[0].FromNodeId.Should().Be(1);
+        graph.Edges[0].ToNodeId.Should().Be(0);
+        graph.Edges[0].Hop.ChildTable.Should().Be("children");
+        graph.Edges[0].Hop.ParentTable.Should().Be("parents");
+        graph.Edges[0].Hop.IsSelfReference.Should().BeFalse();
+        var descendant = graph.Descendants.Should().ContainSingle().Subject;
+        descendant.NodeId.Should().Be(0);
+        descendant.DescendantEntity.EntityId.Should().Be(_idB);
     }
 
     [Fact]
-    public void Planner_discovers_transitive_cascade_through_unmarked_middle()
+    public void Planner_discovers_transitive_cascade_through_unmarked_middle_and_prunes_dead_end_branches()
     {
         var parent = PlainEntity(_idA, "parent", "public", "parents");
         var leaf = PlainEntity(_idB, "leaf", "public", "retained_leaves");
@@ -88,13 +94,36 @@ public sealed class HostDeleteCascadePlannerTests
                 ["id"],
                 ForeignKeyDeleteAction.Cascade
             ),
+            Edge(
+                3,
+                "fk_dead_end_parent",
+                "public",
+                "unmarked_dead_end",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
         };
 
         var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
 
-        var path = plans[_idA].Should().ContainSingle().Subject;
-        path.DescendantEntity.EntityId.Should().Be(_idB);
-        path.Hops.Select(h => h.ChildTable).Should().Equal("unmarked_mid", "retained_leaves");
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph
+            .Nodes.Should()
+            .Equal(
+                ("public", "parents"),
+                ("public", "retained_leaves"),
+                ("public", "unmarked_mid")
+            );
+        graph
+            .Edges.Select(e => (e.Hop.ParentTable, e.Hop.ChildTable))
+            .Should()
+            .Equal(("parents", "unmarked_mid"), ("unmarked_mid", "retained_leaves"));
+        var descendant = graph.Descendants.Should().ContainSingle().Subject;
+        descendant.DescendantEntity.EntityId.Should().Be(_idB);
+        graph.Nodes[descendant.NodeId].Table.Should().Be("retained_leaves");
     }
 
     [Fact]
@@ -132,15 +161,15 @@ public sealed class HostDeleteCascadePlannerTests
 
         var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
 
-        plans[_idA].Should().HaveCount(2);
-        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
-        plans[_idA][0].Hops.Select(h => h.ChildTable).Should().Equal("retained_middle");
-        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idC);
-        plans[_idA]
-            [1]
-            .Hops.Select(h => h.ChildTable)
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph
+            .Descendants.Select(d => (graph.Nodes[d.NodeId].Table, d.DescendantEntity.EntityId))
             .Should()
-            .Equal("retained_middle", "retained_grandchildren");
+            .Equal(("retained_grandchildren", _idC), ("retained_middle", _idB));
+        graph
+            .Edges.Select(e => (e.Hop.ParentTable, e.Hop.ChildTable))
+            .Should()
+            .Equal(("parents", "retained_middle"), ("retained_middle", "retained_grandchildren"));
     }
 
     [Fact]
@@ -245,13 +274,11 @@ public sealed class HostDeleteCascadePlannerTests
 
         var plans = HostDeleteCascadePlanner.Plan([parent], registry, edges);
 
-        plans[_idA].Should().HaveCount(3);
-        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
-        plans[_idA][0].Hops.Select(h => h.ChildTable).Should().Equal("tph_items");
-        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idC);
-        plans[_idA][1].Hops.Select(h => h.ChildTable).Should().Equal("tph_items");
-        plans[_idA][2].DescendantEntity.EntityId.Should().Be(_idD);
-        plans[_idA][2].Hops.Select(h => h.ChildTable).Should().Equal("tph_items", "retained_gc");
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph
+            .Descendants.Select(d => (graph.Nodes[d.NodeId].Table, d.DescendantEntity.EntityId))
+            .Should()
+            .Equal(("retained_gc", _idD), ("tph_items", _idB), ("tph_items", _idC));
     }
 
     [Fact]
@@ -286,9 +313,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tpt,
             PhysicalTables: [baseTarget, ownedDerivedTarget],
@@ -315,9 +340,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tpt,
             PhysicalTables: [separateSubTarget, baseTarget],
@@ -381,31 +404,36 @@ public sealed class HostDeleteCascadePlannerTests
         // Base target excludes self-owned tpt_owned_derived -> tpt_base, discovers tpt_separate_sub
         // via tpt_base, and discovers owned_derived_children directly from tpt_owned_derived.
         plans[_idA].Should().HaveCount(2);
-        plans[_idA]
+        var fromBase = plans[_idA].Should().ContainSingle(g => g.TargetTable == "tpt_base").Subject;
+        fromBase.Descendants.Should().ContainSingle(d => d.DescendantEntity.EntityId == _idB);
+        fromBase.Edges.Should().ContainSingle(e => e.Hop.ChildTable == "tpt_separate_sub");
+
+        var fromOwnedDerived = plans[_idA]
             .Should()
-            .ContainSingle(p =>
-                p.TargetTable == "tpt_base"
-                && p.DescendantEntity.EntityId == _idB
-                && p.Hops.Count == 1
-                && p.Hops[0].ChildTable == "tpt_separate_sub"
-            );
+            .ContainSingle(g => g.TargetTable == "tpt_owned_derived")
+            .Subject;
+        fromOwnedDerived
+            .Descendants.Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idC);
+        fromOwnedDerived
+            .Edges.Should()
+            .ContainSingle(e => e.Hop.ChildTable == "owned_derived_children");
+
         plans[_idA]
+            .SelectMany(g => g.Descendants)
             .Should()
-            .ContainSingle(p =>
-                p.TargetTable == "tpt_owned_derived"
-                && p.DescendantEntity.EntityId == _idC
-                && p.Hops.Count == 1
-                && p.Hops[0].ChildTable == "owned_derived_children"
-            );
-        plans[_idA].Should().NotContain(p => p.DescendantEntity.EntityId == _idA);
+            .NotContain(d => d.DescendantEntity.EntityId == _idA);
 
         // Separately retained subtype excludes its own tpt_separate_sub -> tpt_base link so it does
         // not emit itself as a cascade descendant.
-        plans[_idB].Should().NotContain(p => p.DescendantEntity.EntityId == _idB);
+        plans[_idB]
+            .SelectMany(g => g.Descendants)
+            .Should()
+            .NotContain(d => d.DescendantEntity.EntityId == _idB);
     }
 
     [Fact]
-    public void Planner_terminates_on_cyclic_cascades_and_discovers_both_diamond_paths()
+    public void Planner_terminates_on_cyclic_cascades_and_builds_one_graph_covering_cycles_and_diamonds()
     {
         var entityA = PlainEntity(_idA, "a", "public", "table_a");
         var entityB = PlainEntity(_idB, "b", "public", "table_b");
@@ -476,67 +504,30 @@ public sealed class HostDeleteCascadePlannerTests
 
         var plans = HostDeleteCascadePlanner.Plan([entityA, entityC], registry, edges);
 
-        // Discovers B (1 hop), C (1 hop), A via B (2 hops), D via B (2 hops), D via C (2 hops),
-        // and C via B -> A (3 hops), D via B -> A -> C (4 hops) — all finite with no infinite loop.
-        plans[_idA]
-            .Should()
-            .Contain(p => p.DescendantEntity.EntityId == _idB && p.Hops.Count == 1);
-        plans[_idA]
-            .Should()
-            .Contain(p =>
-                p.DescendantEntity.EntityId == _idA
-                && p.Hops.Count == 2
-                && p.Hops[0].ChildTable == "table_b"
-                && p.Hops[1].ChildTable == "table_a"
+        var graphA = plans[_idA].Should().ContainSingle().Subject;
+        graphA
+            .Nodes.Should()
+            .Equal(
+                ("public", "table_a"),
+                ("public", "table_b"),
+                ("public", "table_c"),
+                ("public", "table_d")
             );
-        plans[_idA]
+        graphA.TargetNodeId.Should().Be(0);
+        graphA.Edges.Should().HaveCount(5);
+        graphA
+            .Descendants.Select(d => d.DescendantEntity.EntityId)
             .Should()
-            .Contain(p =>
-                p.DescendantEntity.EntityId == _idD
-                && p.Hops.Count == 2
-                && p.Hops[0].ChildTable == "table_b"
-                && p.Hops[1].ChildTable == "table_d"
-            );
-        plans[_idA]
-            .Should()
-            .Contain(p =>
-                p.DescendantEntity.EntityId == _idD
-                && p.Hops.Count == 2
-                && p.Hops[0].ChildTable == "table_c"
-                && p.Hops[1].ChildTable == "table_d"
-            );
+            .Equal(_idA, _idB, _idC, _idD);
 
-        // Every path from entityA starts inside the {table_a, table_b} multi-table SCC and carries
-        // its sorted CycleEdges: (table_a -> table_b), then (table_b -> table_a).
-        foreach (var path in plans[_idA])
-        {
-            path.CycleEdges.Should().HaveCount(2);
-            path.CycleEdges[0].ParentSchema.Should().Be("public");
-            path.CycleEdges[0].ParentTable.Should().Be("table_a");
-            path.CycleEdges[0].ChildSchema.Should().Be("public");
-            path.CycleEdges[0].ChildTable.Should().Be("table_b");
-            path.CycleEdges[0].ChildColumns.Should().Equal("a_id");
-            path.CycleEdges[0].ParentColumns.Should().Equal("id");
-            path.CycleEdges[0].IsSelfReference.Should().BeFalse();
-
-            path.CycleEdges[1].ParentSchema.Should().Be("public");
-            path.CycleEdges[1].ParentTable.Should().Be("table_b");
-            path.CycleEdges[1].ChildSchema.Should().Be("public");
-            path.CycleEdges[1].ChildTable.Should().Be("table_a");
-            path.CycleEdges[1].ChildColumns.Should().Equal("b_id");
-            path.CycleEdges[1].ParentColumns.Should().Equal("id");
-            path.CycleEdges[1].IsSelfReference.Should().BeFalse();
-        }
-
-        // Acyclic planning from entityC produces entityC -> entityD with empty CycleEdges.
-        var acyclicPath = plans[_idC].Should().ContainSingle().Subject;
-        acyclicPath.DescendantEntity.EntityId.Should().Be(_idD);
-        acyclicPath.Hops.Select(h => h.ChildTable).Should().Equal("table_d");
-        acyclicPath.CycleEdges.Should().BeEmpty();
+        var graphC = plans[_idC].Should().ContainSingle().Subject;
+        graphC.Nodes.Should().Equal(("public", "table_c"), ("public", "table_d"));
+        graphC.Edges.Should().ContainSingle();
+        graphC.Descendants.Select(d => d.DescendantEntity.EntityId).Should().Equal(_idD);
     }
 
     [Fact]
-    public void Planner_collects_deduplicated_sorted_cycle_edges_across_prefix_self_ref_and_multiple_sccs()
+    public void Planner_deduplicates_identical_edges_across_multiple_sccs_and_self_refs()
     {
         var root = PlainEntity(_idA, "root", "public", "root_table");
         var leaf = PlainEntity(_idB, "leaf", "public", "scc2_y");
@@ -544,7 +535,6 @@ public sealed class HostDeleteCascadePlannerTests
 
         var edges = new[]
         {
-            // Prefix into SCC1 {scc1_a, scc1_b}
             Edge(
                 1,
                 "fk_scc1a_root",
@@ -556,7 +546,7 @@ public sealed class HostDeleteCascadePlannerTests
                 ["id"],
                 ForeignKeyDeleteAction.Cascade
             ),
-            // SCC1 edges (including a duplicate constraint with same columns and a self-ref)
+            // Duplicate constraint with same columns
             Edge(
                 2,
                 "fk_scc1b_scc1a_1",
@@ -601,7 +591,6 @@ public sealed class HostDeleteCascadePlannerTests
                 ["id"],
                 ForeignKeyDeleteAction.Cascade
             ),
-            // Bridge from SCC1 to SCC2 {scc2_x, scc2_y}
             Edge(
                 6,
                 "fk_scc2x_scc1b",
@@ -613,7 +602,6 @@ public sealed class HostDeleteCascadePlannerTests
                 ["id"],
                 ForeignKeyDeleteAction.Cascade
             ),
-            // SCC2 edges
             Edge(
                 7,
                 "fk_scc2y_scc2x",
@@ -640,20 +628,18 @@ public sealed class HostDeleteCascadePlannerTests
 
         var plans = HostDeleteCascadePlanner.Plan([root], registry, edges);
 
-        plans[_idA].Should().NotBeEmpty();
-        foreach (var path in plans[_idA])
-        {
-            // Merged, deduplicated, and sorted by (ParentSchema, ParentTable, ChildSchema, ...)
-            path.CycleEdges.Select(e => (e.ParentTable, e.ChildTable, e.IsSelfReference))
-                .Should()
-                .Equal(
-                    ("scc1_a", "scc1_a", true),
-                    ("scc1_a", "scc1_b", false),
-                    ("scc1_b", "scc1_a", false),
-                    ("scc2_x", "scc2_y", false),
-                    ("scc2_y", "scc2_x", false)
-                );
-        }
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph.Nodes.Should().HaveCount(5);
+        // 8 input edges with 1 duplicate -> 7 unique edges.
+        graph.Edges.Should().HaveCount(7);
+        graph
+            .Edges.Should()
+            .ContainSingle(e =>
+                e.Hop.ParentTable == "scc1_a"
+                && e.Hop.ChildTable == "scc1_a"
+                && e.Hop.IsSelfReference
+            );
+        graph.Descendants.Should().ContainSingle(d => d.DescendantEntity.EntityId == _idB);
     }
 
     [Fact]
@@ -691,24 +677,178 @@ public sealed class HostDeleteCascadePlannerTests
         var plans = HostDeleteCascadePlanner.Plan([parent, node], registry, edges);
 
         var directSelf = plans[_idB].Should().ContainSingle().Subject;
-        directSelf.DescendantEntity.EntityId.Should().Be(_idB);
-        directSelf.Hops.Should().ContainSingle();
-        directSelf.Hops[0].ChildTable.Should().Be("nodes");
-        directSelf.Hops[0].ParentTable.Should().Be("nodes");
-        directSelf.Hops[0].IsSelfReference.Should().BeTrue();
-        directSelf.CycleEdges.Should().BeEmpty();
+        directSelf.Nodes.Should().Equal(("public", "nodes"));
+        directSelf.TargetNodeId.Should().Be(0);
+        directSelf.Edges.Should().ContainSingle();
+        directSelf.Edges[0].FromNodeId.Should().Be(0);
+        directSelf.Edges[0].ToNodeId.Should().Be(0);
+        directSelf.Edges[0].Hop.IsSelfReference.Should().BeTrue();
+        directSelf
+            .Descendants.Should()
+            .ContainSingle(d => d.NodeId == 0 && d.DescendantEntity.EntityId == _idB);
 
-        plans[_idA].Should().HaveCount(2);
-        plans[_idA][0].DescendantEntity.EntityId.Should().Be(_idB);
-        plans[_idA][0].Hops.Should().ContainSingle();
-        plans[_idA][0].Hops[0].IsSelfReference.Should().BeFalse();
-        plans[_idA][0].CycleEdges.Should().BeEmpty();
+        var fromParent = plans[_idA].Should().ContainSingle().Subject;
+        fromParent.Nodes.Should().Equal(("public", "nodes"), ("public", "parents"));
+        fromParent.Edges.Should().HaveCount(2);
+        fromParent
+            .Edges.Should()
+            .ContainSingle(e =>
+                e.Hop.ParentTable == "parents"
+                && e.Hop.ChildTable == "nodes"
+                && !e.Hop.IsSelfReference
+            );
+        fromParent
+            .Edges.Should()
+            .ContainSingle(e =>
+                e.Hop.ParentTable == "nodes" && e.Hop.ChildTable == "nodes" && e.Hop.IsSelfReference
+            );
+        fromParent.Descendants.Should().ContainSingle(d => d.DescendantEntity.EntityId == _idB);
+    }
 
-        plans[_idA][1].DescendantEntity.EntityId.Should().Be(_idB);
-        plans[_idA][1].Hops.Should().HaveCount(2);
-        plans[_idA][1].Hops[0].IsSelfReference.Should().BeFalse();
-        plans[_idA][1].Hops[1].IsSelfReference.Should().BeTrue();
-        plans[_idA][1].CycleEdges.Should().BeEmpty();
+    [Fact]
+    public void Planner_builds_linear_graph_for_stacked_diamonds_instead_of_exponential_paths()
+    {
+        const int diamondCount = 4;
+        var root = PlainEntity(_idA, "root", "public", "stage_0");
+        var leaf = PlainEntity(_idB, "leaf", "public", $"stage_{diamondCount}");
+        var registry = new FakeRetentionRegistry(root, leaf);
+
+        var edges = new List<ForeignKeyEdge>();
+        uint oid = 1;
+        for (var i = 0; i < diamondCount; i++)
+        {
+            var prev = $"stage_{i}";
+            var left = $"diamond_{i}_left";
+            var right = $"diamond_{i}_right";
+            var next = $"stage_{i + 1}";
+
+            edges.Add(
+                Edge(
+                    oid++,
+                    $"fk_{left}_{prev}",
+                    "public",
+                    left,
+                    ["parent_id"],
+                    "public",
+                    prev,
+                    ["id"],
+                    ForeignKeyDeleteAction.Cascade
+                )
+            );
+            edges.Add(
+                Edge(
+                    oid++,
+                    $"fk_{right}_{prev}",
+                    "public",
+                    right,
+                    ["parent_id"],
+                    "public",
+                    prev,
+                    ["id"],
+                    ForeignKeyDeleteAction.Cascade
+                )
+            );
+            edges.Add(
+                Edge(
+                    oid++,
+                    $"fk_{next}_{left}",
+                    "public",
+                    next,
+                    ["left_id"],
+                    "public",
+                    left,
+                    ["id"],
+                    ForeignKeyDeleteAction.Cascade
+                )
+            );
+            edges.Add(
+                Edge(
+                    oid++,
+                    $"fk_{next}_{right}",
+                    "public",
+                    next,
+                    ["right_id"],
+                    "public",
+                    right,
+                    ["id"],
+                    ForeignKeyDeleteAction.Cascade
+                )
+            );
+        }
+
+        var plans = HostDeleteCascadePlanner.Plan([root], registry, edges);
+
+        // One single graph with 3*k + 1 = 13 nodes and 4*k = 16 edges (not 2^4 = 16 paths).
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph.Nodes.Should().HaveCount(3 * diamondCount + 1);
+        graph.Edges.Should().HaveCount(4 * diamondCount);
+        graph
+            .Descendants.Should()
+            .ContainSingle(d =>
+                d.DescendantEntity.EntityId == _idB
+                && graph.Nodes[d.NodeId].Schema == "public"
+                && graph.Nodes[d.NodeId].Table == $"stage_{diamondCount}"
+            );
+    }
+
+    [Fact]
+    public void Planner_keys_graph_nodes_by_partition_root_while_preserving_leaf_partition_hop_tables()
+    {
+        var entityA = PlainEntity(_idA, "a", "public", "part_a");
+        var entityB = PlainEntity(_idB, "b", "public", "part_b");
+        var registry = new FakeRetentionRegistry(entityA, entityB);
+
+        var edges = new[]
+        {
+            new ForeignKeyEdge(
+                1,
+                "fk_b_leaf_a",
+                ChildSchema: "public",
+                ChildTable: "part_b_2025",
+                ChildRootSchema: "public",
+                ChildRootTable: "part_b",
+                ChildColumns: ["a_id"],
+                ParentSchema: "public",
+                ParentTable: "part_a",
+                ParentRootSchema: "public",
+                ParentRootTable: "part_a",
+                ParentColumns: ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            new ForeignKeyEdge(
+                2,
+                "fk_a_b_leaf",
+                ChildSchema: "public",
+                ChildTable: "part_a",
+                ChildRootSchema: "public",
+                ChildRootTable: "part_a",
+                ChildColumns: ["b_id"],
+                ParentSchema: "public",
+                ParentTable: "part_b_2025",
+                ParentRootSchema: "public",
+                ParentRootTable: "part_b",
+                ParentColumns: ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var plans = HostDeleteCascadePlanner.Plan([entityA], registry, edges);
+
+        var graph = plans[_idA].Should().ContainSingle().Subject;
+        graph.Nodes.Should().Equal(("public", "part_a"), ("public", "part_b"));
+        graph.TargetNodeId.Should().Be(0);
+        graph.Edges.Should().HaveCount(2);
+        graph
+            .Edges.Should()
+            .ContainSingle(e =>
+                e.FromNodeId == 0 && e.ToNodeId == 1 && e.Hop.ChildTable == "part_b_2025"
+            );
+        graph
+            .Edges.Should()
+            .ContainSingle(e =>
+                e.FromNodeId == 1 && e.ToNodeId == 0 && e.Hop.ParentTable == "part_b_2025"
+            );
+        graph.Descendants.Select(d => d.DescendantEntity.EntityId).Should().Equal(_idA, _idB);
     }
 
     // --- HostDeleteGuardService unit tests ---
@@ -727,7 +867,7 @@ public sealed class HostDeleteCascadePlannerTests
     }
 
     [Fact]
-    public async Task Service_empty_rows_validates_tenancy_invokes_delete_once_and_skips_store_and_rules()
+    public async Task Service_empty_rows_validates_tenancy_runs_inside_scope_and_store_and_skips_fk_reader_and_rules()
     {
         var entity = PlainEntity(_idA, "cat-a", "public", "items");
         var singleRuleProvider = new FakeRetentionRuleProvider(_ => new RetentionRule(
@@ -750,7 +890,14 @@ public sealed class HostDeleteCascadePlannerTests
         outcome.Should().Be(HostDeleteOutcome.Executed);
         deleteRuns.Should().Be(1);
         singleHarness.Readiness.Calls.Should().Be(1);
-        singleHarness.Store.Calls.Should().BeEmpty();
+        singleHarness
+            .Scope.Contexts.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+        singleHarness.Store.Calls.Should().ContainSingle().Which.Targets.Should().BeEmpty();
+        singleHarness.FkReader.ReadEdgesCalls.Should().Be(0);
+        singleHarness.FkReader.ReadCalls.Should().Be(0);
         singleRuleProvider.ReceivedContexts.Should().BeEmpty();
 
         var invalidSingle = () =>
@@ -790,6 +937,13 @@ public sealed class HostDeleteCascadePlannerTests
         );
         multiOutcome.Should().Be(HostDeleteOutcome.Executed);
         multiRuns.Should().Be(1);
+        multiHarness
+            .Scope.Contexts.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.Tenant(_tenant1));
+        multiHarness.Store.Calls.Should().ContainSingle().Which.Targets.Should().BeEmpty();
+        multiHarness.FkReader.ReadEdgesCalls.Should().Be(0);
         multiRuleProvider.ReceivedContexts.Should().BeEmpty();
     }
 
@@ -960,6 +1114,8 @@ public sealed class HostDeleteCascadePlannerTests
         );
 
         outcome.Should().Be(HostDeleteOutcome.Protected);
+        harness.FkReader.ReadEdgesCalls.Should().Be(1);
+        harness.FkReader.ReadCalls.Should().Be(0);
         harness
             .Scope.Contexts.Should()
             .ContainSingle()
@@ -992,9 +1148,10 @@ public sealed class HostDeleteCascadePlannerTests
                     CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(30), londonTz)
                 )
             );
-        var cascadeTarget = target.CascadeTargets.Should().ContainSingle().Subject;
-        cascadeTarget.DescendantEntity.EntityId.Should().Be(_idB);
-        cascadeTarget
+        var cascadeGraph = target.CascadeGraphs.Should().ContainSingle().Subject;
+        var cascadeDescendant = cascadeGraph.Descendants.Should().ContainSingle().Subject;
+        cascadeDescendant.DescendantEntity.EntityId.Should().Be(_idB);
+        cascadeDescendant
             .LegalMinCutoff.Should()
             .Be(
                 new HostDeleteLegalMinCutoff(
@@ -1131,6 +1288,11 @@ public sealed class HostDeleteCascadePlannerTests
                     RetentionStrategy.Purge,
                     RetentionPeriod.Zero
                 ),
+                "child-cat" when ctx.Tenant is null => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(14)
+                ),
                 _ => throw new InvalidOperationException(
                     $"Unexpected rule resolution: category={ctx.Category}, tenant={ctx.Tenant?.Id}"
                 ),
@@ -1158,31 +1320,48 @@ public sealed class HostDeleteCascadePlannerTests
         var target = call.Targets.Should().ContainSingle().Subject;
         target.ResolveTenantLegalMinCutoff.Should().BeNull();
 
-        var cascadeTarget = target.CascadeTargets.Should().ContainSingle().Subject;
-        cascadeTarget.DescendantEntity.EntityId.Should().Be(_idB);
-        cascadeTarget.LegalMinCutoff.Should().BeNull();
-        cascadeTarget.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+        var cascadeDescendant = target
+            .CascadeGraphs.Should()
+            .ContainSingle()
+            .Subject.Descendants.Should()
+            .ContainSingle()
+            .Subject;
+        cascadeDescendant.DescendantEntity.EntityId.Should().Be(_idB);
+        cascadeDescendant.LegalMinCutoff.Should().BeNull();
+        cascadeDescendant.ResolveTenantLegalMinCutoff.Should().NotBeNull();
 
         var londonTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
         var expectedTenant1Cutoff = new HostDeleteLegalMinCutoff(
             CalendarCutoff.Compute(_fixedNow, RetentionPeriod.FromDays(30), londonTz),
             CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(30), londonTz)
         );
+        var expectedNullTenantCutoff = new HostDeleteLegalMinCutoff(
+            CalendarCutoff.Compute(_fixedNow, RetentionPeriod.FromDays(14), londonTz),
+            CalendarCutoff.ComputeDate(_fixedNow, RetentionPeriod.FromDays(14), londonTz)
+        );
 
-        var cutoff1First = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+        var cutoff1First = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
             _tenant1,
             CancellationToken.None
         );
-        var cutoff1Second = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+        var cutoff1Second = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
             _tenant1,
             CancellationToken.None
         );
-        var cutoff2First = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+        var cutoff2First = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
             _tenant2,
             CancellationToken.None
         );
-        var cutoff2Second = await cascadeTarget.ResolveTenantLegalMinCutoff!(
+        var cutoff2Second = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
             _tenant2,
+            CancellationToken.None
+        );
+        var cutoffNullFirst = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
+            null,
+            CancellationToken.None
+        );
+        var cutoffNullSecond = await cascadeDescendant.ResolveTenantLegalMinCutoff!(
+            null,
             CancellationToken.None
         );
 
@@ -1190,13 +1369,15 @@ public sealed class HostDeleteCascadePlannerTests
         cutoff1Second.Should().Be(expectedTenant1Cutoff);
         cutoff2First.Should().BeNull();
         cutoff2Second.Should().BeNull();
+        cutoffNullFirst.Should().Be(expectedNullTenantCutoff);
+        cutoffNullSecond.Should().Be(expectedNullTenantCutoff);
 
-        // Memoised per (EntityId, TenantId): each tenant was resolved exactly once.
+        // Memoised per (EntityId, TenantId?): each tenant (including null) was resolved once.
         ruleProvider
             .ReceivedContexts.Where(c => c.Category == "child-cat")
-            .Select(c => c.Tenant!.Id)
+            .Select(c => c.Tenant?.Id)
             .Should()
-            .Equal(_tenant1, _tenant2);
+            .Equal(_tenant1, _tenant2, null);
     }
 
     [Fact]
@@ -1210,9 +1391,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tph,
             PhysicalTables: [Table("public", "tph_items")],
@@ -1237,9 +1416,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Tph,
             PhysicalTables: [Table("public", "tph_items", TenantColumn())],
@@ -1263,9 +1440,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tph,
             PhysicalTables: [Table("public", "tph_items")],
@@ -1352,7 +1527,7 @@ public sealed class HostDeleteCascadePlannerTests
         target.FallbackSubtypeTargets.Should().NotBeNull();
         target.FallbackSubtypeTargets!.Select(f => f.Entity.EntityId).Should().Equal(_idB, _idC);
 
-        // Tenantless derived subtype (_idB): eager cutoff, null TenantId, cascade targets planned.
+        // Tenantless derived subtype (_idB): eager cutoff, null TenantId, cascade graphs planned.
         var subTenantless = target.FallbackSubtypeTargets[0];
         subTenantless.Row.EntityId.Should().Be(_idB);
         subTenantless.Row.TenantId.Should().BeNull();
@@ -1375,8 +1550,9 @@ public sealed class HostDeleteCascadePlannerTests
             );
         subTenantless.ResolveTenantLegalMinCutoff.Should().BeNull();
         subTenantless
-            .CascadeTargets.Should()
-            .ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+            .CascadeGraphs.SelectMany(g => g.Descendants)
+            .Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idD);
 
         // Tenanted derived subtype (_idC): deferred per-tenant callback, null cutoff and TenantId.
         var subTenanted = target.FallbackSubtypeTargets[1];
@@ -1385,7 +1561,10 @@ public sealed class HostDeleteCascadePlannerTests
         subTenanted.Row.KeyValues.Should().Equal(77);
         subTenanted.LegalMinCutoff.Should().BeNull();
         subTenanted.ResolveTenantLegalMinCutoff.Should().NotBeNull();
-        subTenanted.CascadeTargets.Should().ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+        subTenanted
+            .CascadeGraphs.SelectMany(g => g.Descendants)
+            .Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idD);
 
         var resolvedSubCutoff = await subTenanted.ResolveTenantLegalMinCutoff!(
             _tenant1,
@@ -1440,9 +1619,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Tpt,
             PhysicalTables: [baseTarget],
@@ -1469,9 +1646,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Tpt,
             PhysicalTables: [derivedTarget, baseTarget],
@@ -1498,9 +1673,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Tpt,
             PhysicalTables: [Table("public", "tpt_unrelated", TenantColumn())],
@@ -1606,7 +1779,10 @@ public sealed class HostDeleteCascadePlannerTests
                 )
             );
         fallback.ResolveTenantLegalMinCutoff.Should().BeNull();
-        fallback.CascadeTargets.Should().ContainSingle(c => c.DescendantEntity.EntityId == _idD);
+        fallback
+            .CascadeGraphs.SelectMany(g => g.Descendants)
+            .Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idD);
 
         // Non-dual-marked TPT entity has no FallbackSubtypeTargets.
         targets[1].FallbackSubtypeTargets.Should().BeNull();
@@ -1630,9 +1806,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tph,
             PhysicalTables: [Table("public", "tph_tl_items")],
@@ -1655,9 +1829,7 @@ public sealed class HostDeleteCascadePlannerTests
             "public",
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Tph,
             PhysicalTables: [Table("public", "tph_tl_items", TenantColumn())],
@@ -1766,8 +1938,10 @@ public sealed class HostDeleteCascadePlannerTests
         // 1) Tenantless parent cascading to tenanted child uses per-tenant resolver even with
         // explicit ukTenant, and preserves ukTenant verbatim when called for _tenant1.
         var tlCascade = targets[0]
-            .CascadeTargets.Should()
-            .ContainSingle(c => c.DescendantEntity.EntityId == _idC)
+            .CascadeGraphs.Should()
+            .ContainSingle()
+            .Subject.Descendants.Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idC)
             .Subject;
         tlCascade.LegalMinCutoff.Should().BeNull();
         tlCascade.ResolveTenantLegalMinCutoff.Should().NotBeNull();
@@ -1819,21 +1993,20 @@ public sealed class HostDeleteCascadePlannerTests
                 )
             );
 
-        // 2) Tenanted parent: direct cascade to tenanted child uses fast-path eager cutoff,
-        // while transitive cascade through tenantless intermediate uses per-tenant resolver.
-        var directMtCascade = targets[1]
-            .CascadeTargets.Should()
-            .ContainSingle(c => c.DescendantEntity.EntityId == _idC && c.Hops.Count == 1)
+        // 2) Tenanted parent cascading to tenanted child (directly and via tenantless mid) shares
+        // one cascade graph and always uses per-tenant resolver, preserving ukTenant verbatim.
+        var mtGraph = targets[1].CascadeGraphs.Should().ContainSingle().Subject;
+        var directMtCascade = mtGraph
+            .Descendants.Should()
+            .ContainSingle(d => d.DescendantEntity.EntityId == _idC)
             .Subject;
-        directMtCascade.LegalMinCutoff.Should().NotBeNull();
-        directMtCascade.ResolveTenantLegalMinCutoff.Should().BeNull();
-
-        var viaMidCascade = targets[1]
-            .CascadeTargets.Should()
-            .ContainSingle(c => c.DescendantEntity.EntityId == _idC && c.Hops.Count == 2)
-            .Subject;
-        viaMidCascade.LegalMinCutoff.Should().BeNull();
-        viaMidCascade.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+        directMtCascade.LegalMinCutoff.Should().BeNull();
+        directMtCascade.ResolveTenantLegalMinCutoff.Should().NotBeNull();
+        var mtUkCutoff = await directMtCascade.ResolveTenantLegalMinCutoff!(
+            _tenant1,
+            CancellationToken.None
+        );
+        mtUkCutoff.Should().Be(ukCutoff);
 
         // 3) Tenantless dual-marked TPH base with explicit ukTenant: tenanted derived subtype
         // must leave subRow.TenantId null and attach per-tenant LegalMin resolver.
@@ -1844,80 +2017,12 @@ public sealed class HostDeleteCascadePlannerTests
         fallback.ResolveTenantLegalMinCutoff.Should().NotBeNull();
     }
 
-    [Fact]
-    public void Planner_records_partition_root_endpoints_on_hop_roots_and_cycle_edge_roots_for_leaf_partition_cascades()
-    {
-        var entityA = PlainEntity(_idA, "a", "public", "part_a");
-        var entityB = PlainEntity(_idB, "b", "public", "part_b");
-        var registry = new FakeRetentionRegistry(entityA, entityB);
-
-        var edges = new[]
-        {
-            new ForeignKeyEdge(
-                1,
-                "fk_b_leaf_a",
-                ChildSchema: "public",
-                ChildTable: "part_b_2025",
-                ChildRootSchema: "public",
-                ChildRootTable: "part_b",
-                ChildColumns: ["a_id"],
-                ParentSchema: "public",
-                ParentTable: "part_a",
-                ParentRootSchema: "public",
-                ParentRootTable: "part_a",
-                ParentColumns: ["id"],
-                ForeignKeyDeleteAction.Cascade,
-                IsDeferrable: false,
-                InitiallyDeferred: false,
-                SetNullColumns: null
-            ),
-            new ForeignKeyEdge(
-                2,
-                "fk_a_b_leaf",
-                ChildSchema: "public",
-                ChildTable: "part_a",
-                ChildRootSchema: "public",
-                ChildRootTable: "part_a",
-                ChildColumns: ["b_id"],
-                ParentSchema: "public",
-                ParentTable: "part_b_2025",
-                ParentRootSchema: "public",
-                ParentRootTable: "part_b",
-                ParentColumns: ["id"],
-                ForeignKeyDeleteAction.Cascade,
-                IsDeferrable: false,
-                InitiallyDeferred: false,
-                SetNullColumns: null
-            ),
-        };
-
-        var plans = HostDeleteCascadePlanner.Plan([entityA], registry, edges);
-
-        var pathToB = plans[_idA]
-            .Should()
-            .ContainSingle(p => p.DescendantEntity.EntityId == _idB)
-            .Subject;
-        pathToB.Hops.Should().ContainSingle().Which.ChildTable.Should().Be("part_b_2025");
-        pathToB
-            .HopRoots.Should()
-            .ContainSingle()
-            .Which.Should()
-            .Be(new CascadeEdgeRoots("public", "part_a", "public", "part_b"));
-        pathToB.CycleEdges.Should().HaveCount(2);
-        pathToB.CycleEdgeRoots.Should().HaveCount(2);
-        pathToB
-            .CycleEdgeRoots.Should()
-            .Contain(new CascadeEdgeRoots("public", "part_a", "public", "part_b"));
-        pathToB
-            .CycleEdgeRoots.Should()
-            .Contain(new CascadeEdgeRoots("public", "part_b", "public", "part_a"));
-    }
-
     // --- Helpers & hand-written fakes ---
 
     private sealed record ServiceHarness(
         HostDeleteGuardService Service,
         FakeCohortReadiness Readiness,
+        FakeForeignKeyGraphReader FkReader,
         FakeExecutionScope Scope,
         FakeHostDeleteGuardStore Store
     );
@@ -1978,7 +2083,7 @@ public sealed class HostDeleteCascadePlannerTests
             ruleProvider
         );
 
-        return new ServiceHarness(service, readiness, scope, store);
+        return new ServiceHarness(service, readiness, fkReader, scope, store);
     }
 
     private static CohortOptions SingleTenantOptions(string timeZone = "UTC") =>
@@ -2036,9 +2141,7 @@ public sealed class HostDeleteCascadePlannerTests
             schema,
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Plain,
             PhysicalTables: [Table(schema, tableName)],
@@ -2064,9 +2167,7 @@ public sealed class HostDeleteCascadePlannerTests
             schema,
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: TenantColumn(),
-            IsTenantNullable: false,
             IsTenantless: false,
             EntityMappingKind.Plain,
             PhysicalTables: [Table(schema, tableName, TenantColumn())],
@@ -2093,9 +2194,7 @@ public sealed class HostDeleteCascadePlannerTests
             schema,
             [IntColumn("id")],
             AnchorColumn(),
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tph,
             PhysicalTables: [Table(schema, tableName)],
@@ -2135,10 +2234,7 @@ public sealed class HostDeleteCascadePlannerTests
             parentSchema,
             parentTable,
             parentCols,
-            action,
-            IsDeferrable: false,
-            InitiallyDeferred: false,
-            SetNullColumns: null
+            action
         );
 
     private sealed class EntityA;
@@ -2187,13 +2283,28 @@ public sealed class HostDeleteCascadePlannerTests
     private sealed class FakeForeignKeyGraphReader(IReadOnlyList<ForeignKeyEdge> edges)
         : IForeignKeyGraphReader
     {
+        public int ReadEdgesCalls { get; private set; }
+
+        public int ReadCalls { get; private set; }
+
+        public Task<IReadOnlyList<ForeignKeyEdge>> ReadEdgesAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            ReadEdgesCalls++;
+            return Task.FromResult(edges);
+        }
+
         public Task<ForeignKeyGraph> ReadAsync(
             IRetentionRegistry registry,
             CancellationToken cancellationToken = default
-        ) =>
-            Task.FromResult(
+        )
+        {
+            ReadCalls++;
+            return Task.FromResult(
                 new ForeignKeyGraph(edges, [], new Dictionary<Guid, EntityForeignKeyPlan>())
             );
+        }
     }
 
     private sealed class FakeExecutionScope : IRetentionExecutionScope
@@ -2237,7 +2348,7 @@ public sealed class HostDeleteCascadePlannerTests
     {
         public List<StoreCall> Calls { get; } = [];
 
-        public Task<HostDeleteOutcome> ExecuteAsync(
+        public async Task<HostDeleteOutcome> ExecuteAsync(
             string cohortSchema,
             DateTimeOffset asOfUtc,
             IReadOnlyList<HostDeleteTargetRow> targets,
@@ -2246,7 +2357,12 @@ public sealed class HostDeleteCascadePlannerTests
         )
         {
             Calls.Add(new StoreCall(cohortSchema, asOfUtc, targets));
-            return Task.FromResult(outcome);
+            if (outcome == HostDeleteOutcome.Executed)
+            {
+                await deleteAction(cancellationToken).ConfigureAwait(false);
+            }
+
+            return outcome;
         }
     }
 

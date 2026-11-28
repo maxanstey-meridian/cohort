@@ -251,7 +251,6 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         plain.PrimaryKeyColumns.Should().ContainSingle();
         plain.PrimaryKeyColumns[0].ValueConverter.Should().NotBeNull();
         plain.AnchorColumn.ColumnName.Should().Be("CreatedOn");
-        plain.IsAnchorNullable.Should().BeTrue();
         plain.TenantColumn.Should().NotBeNull();
         plain.TenantColumn!.ColumnName.Should().Be("OrgId");
         plain.IsTenantless.Should().BeFalse();
@@ -281,7 +280,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         registry
             .Entities.Single(e => e.EntityType == typeof(SplitPrincipalEntity))
             .MappingKind.Should()
-            .Be(EntityMappingKind.TableSplitting);
+            .Be(EntityMappingKind.Plain);
 
         registry.TryGetByEntityId(Guid.NewGuid(), out _).Should().BeFalse();
     }

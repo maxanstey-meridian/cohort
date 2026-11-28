@@ -9,7 +9,6 @@ internal enum EntityMappingKind
     Tph = 1,
     Tpt = 2,
     Tpc = 3,
-    TableSplitting = 4,
 }
 
 internal enum AnonymiseMemberKind
@@ -93,9 +92,7 @@ internal sealed record RetainedEntityMetadata(
     string? Schema,
     IReadOnlyList<ColumnMetadata> PrimaryKeyColumns,
     ColumnMetadata AnchorColumn,
-    bool IsAnchorNullable,
     ColumnMetadata? TenantColumn,
-    bool IsTenantNullable,
     bool IsTenantless,
     EntityMappingKind MappingKind,
     IReadOnlyList<PhysicalTableTarget> PhysicalTables,

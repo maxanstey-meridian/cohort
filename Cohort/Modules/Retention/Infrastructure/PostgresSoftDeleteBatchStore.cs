@@ -3,7 +3,6 @@ using Cohort.Hosting;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 
@@ -392,9 +391,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
             TenantColumn: null
         );
 
-        var targetsByKey = new Dictionary<(string Schema, string Table), PhysicalTableTarget>(
-            SchemaTableComparer.Instance
-        )
+        var targetsByKey = new Dictionary<(string Schema, string Table), PhysicalTableTarget>
         {
             [(owningTarget.Schema, owningTarget.TableName)] = owningTarget,
         };
@@ -405,10 +402,11 @@ internal sealed class PostgresSoftDeleteBatchStore(
         }
 
         var groupOrder = new List<(string Schema, string Table)>();
-        var groupedAssignments = new Dictionary<
-            (string Schema, string Table),
-            List<(ColumnMetadata Column, ColumnAssignment Assignment)>
-        >(SchemaTableComparer.Instance);
+        var groupedAssignments =
+            new Dictionary<
+                (string Schema, string Table),
+                List<(ColumnMetadata Column, ColumnAssignment Assignment)>
+            >();
 
         for (var i = 0; i < assignments.Count; i++)
         {
@@ -447,9 +445,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                 markerProp.TableSchema ?? entity.Schema!,
                 markerProp.TableName ?? entity.TableName!
             );
-            var markerGroupIndex = groupOrder.FindIndex(k =>
-                SchemaTableComparer.Instance.Equals(k, markerTableKey)
-            );
+            var markerGroupIndex = groupOrder.FindIndex(k => k == markerTableKey);
             if (markerGroupIndex > 0)
             {
                 groupOrder.RemoveAt(markerGroupIndex);

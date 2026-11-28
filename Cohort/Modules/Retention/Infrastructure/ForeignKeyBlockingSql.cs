@@ -3,7 +3,6 @@ using System.Text;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 using Npgsql;
 
 namespace Cohort.Modules.Retention.Infrastructure;
@@ -84,90 +83,25 @@ internal static class ForeignKeyBlockingSql
                 var hopAlias = $"fk_p{pathId}_h{h.ToString(CultureInfo.InvariantCulture)}";
                 var prevAlias = $"fk_p{pathId}_h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
 
-                fromBuilder.Append(" JOIN ");
-                fromBuilder.Append(
-                    PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)
-                );
-                fromBuilder.Append(' ');
-                fromBuilder.Append(hopAlias);
-                fromBuilder.Append(" ON ");
-                AppendColumnJoin(
+                AppendHopJoin(
                     fromBuilder,
+                    hop,
                     hopAlias,
-                    hop.ChildColumns,
                     prevAlias,
-                    hop.ParentColumns
+                    prevHop.ChildSchema,
+                    prevHop.ChildTable
                 );
-
-                if (
-                    !SchemaTableComparer.Equals(
-                        hop.ParentSchema,
-                        hop.ParentTable,
-                        prevHop.ChildSchema,
-                        prevHop.ChildTable
-                    )
-                )
-                {
-                    AppendPartitionSubtreeFilter(
-                        fromBuilder,
-                        prevAlias,
-                        hop.ParentSchema,
-                        hop.ParentTable
-                    );
-                }
-
-                if (hop.IsSelfReference)
-                {
-                    fromBuilder.Append(" AND (");
-                    fromBuilder.Append(hopAlias);
-                    fromBuilder.Append(".tableoid, ");
-                    fromBuilder.Append(hopAlias);
-                    fromBuilder.Append(".ctid) <> (");
-                    fromBuilder.Append(prevAlias);
-                    fromBuilder.Append(".tableoid, ");
-                    fromBuilder.Append(prevAlias);
-                    fromBuilder.Append(".ctid)");
-                }
             }
 
             var whereBuilder = new StringBuilder();
-            AppendColumnJoin(
+            AppendHopCondition(
                 whereBuilder,
+                hop0,
                 hop0Alias,
-                hop0.ChildColumns,
                 parentAlias,
-                hop0.ParentColumns
+                path.TargetSchema,
+                path.TargetTable
             );
-
-            if (
-                !SchemaTableComparer.Equals(
-                    hop0.ParentSchema,
-                    hop0.ParentTable,
-                    path.TargetSchema,
-                    path.TargetTable
-                )
-            )
-            {
-                AppendPartitionSubtreeFilter(
-                    whereBuilder,
-                    parentAlias,
-                    hop0.ParentSchema,
-                    hop0.ParentTable
-                );
-            }
-
-            if (hop0.IsSelfReference)
-            {
-                whereBuilder.Append(" AND (");
-                whereBuilder.Append(hop0Alias);
-                whereBuilder.Append(".tableoid, ");
-                whereBuilder.Append(hop0Alias);
-                whereBuilder.Append(".ctid) <> (");
-                whereBuilder.Append(parentAlias);
-                whereBuilder.Append(".tableoid, ");
-                whereBuilder.Append(parentAlias);
-                whereBuilder.Append(".ctid)");
-            }
 
             if (nonEmptyLeafFilters is not null)
             {
@@ -299,49 +233,19 @@ internal static class ForeignKeyBlockingSql
                         h == 0
                             ? binding.TargetAlias
                             : $"h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-
-                    sql.Append(" JOIN ");
-                    sql.Append(
-                        PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)
-                    );
-                    sql.Append(' ');
-                    sql.Append(hopAlias);
-                    sql.Append(" ON ");
-                    AppendColumnJoin(sql, hopAlias, hop.ChildColumns, prevAlias, hop.ParentColumns);
-
                     var expectedParentSchema =
                         h == 0 ? path.TargetSchema : path.Hops[h - 1].ChildSchema;
                     var expectedParentTable =
                         h == 0 ? path.TargetTable : path.Hops[h - 1].ChildTable;
-                    if (
-                        !SchemaTableComparer.Equals(
-                            hop.ParentSchema,
-                            hop.ParentTable,
-                            expectedParentSchema,
-                            expectedParentTable
-                        )
-                    )
-                    {
-                        AppendPartitionSubtreeFilter(
-                            sql,
-                            prevAlias,
-                            hop.ParentSchema,
-                            hop.ParentTable
-                        );
-                    }
 
-                    if (hop.IsSelfReference)
-                    {
-                        sql.Append(" AND (");
-                        sql.Append(hopAlias);
-                        sql.Append(".tableoid, ");
-                        sql.Append(hopAlias);
-                        sql.Append(".ctid) <> (");
-                        sql.Append(prevAlias);
-                        sql.Append(".tableoid, ");
-                        sql.Append(prevAlias);
-                        sql.Append(".ctid)");
-                    }
+                    AppendHopJoin(
+                        sql,
+                        hop,
+                        hopAlias,
+                        prevAlias,
+                        expectedParentSchema,
+                        expectedParentTable
+                    );
                 }
 
                 var depthText = depth.ToString(CultureInfo.InvariantCulture);
@@ -380,6 +284,63 @@ internal static class ForeignKeyBlockingSql
         }
 
         return false;
+    }
+
+    internal static void AppendHopJoin(
+        StringBuilder builder,
+        CascadePathHop hop,
+        string childAlias,
+        string parentAlias,
+        string expectedParentSchema,
+        string expectedParentTable,
+        bool excludeSelfTuple = true
+    )
+    {
+        builder.Append(" JOIN ");
+        builder.Append(PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable));
+        builder.Append(' ');
+        builder.Append(childAlias);
+        builder.Append(" ON ");
+        AppendHopCondition(
+            builder,
+            hop,
+            childAlias,
+            parentAlias,
+            expectedParentSchema,
+            expectedParentTable,
+            excludeSelfTuple
+        );
+    }
+
+    internal static void AppendHopCondition(
+        StringBuilder builder,
+        CascadePathHop hop,
+        string childAlias,
+        string parentAlias,
+        string expectedParentSchema,
+        string expectedParentTable,
+        bool excludeSelfTuple = true
+    )
+    {
+        AppendColumnJoin(builder, childAlias, hop.ChildColumns, parentAlias, hop.ParentColumns);
+
+        if ((hop.ParentSchema, hop.ParentTable) != (expectedParentSchema, expectedParentTable))
+        {
+            AppendPartitionSubtreeFilter(builder, parentAlias, hop.ParentSchema, hop.ParentTable);
+        }
+
+        if (excludeSelfTuple && hop.IsSelfReference)
+        {
+            builder.Append(" AND (");
+            builder.Append(childAlias);
+            builder.Append(".tableoid, ");
+            builder.Append(childAlias);
+            builder.Append(".ctid) <> (");
+            builder.Append(parentAlias);
+            builder.Append(".tableoid, ");
+            builder.Append(parentAlias);
+            builder.Append(".ctid)");
+        }
     }
 
     internal static void AppendColumnJoin(

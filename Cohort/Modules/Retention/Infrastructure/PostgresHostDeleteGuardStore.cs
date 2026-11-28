@@ -7,7 +7,6 @@ using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Npgsql;
 using NpgsqlTypes;
@@ -45,8 +44,18 @@ internal sealed class PostgresHostDeleteGuardStore(
         // Statement 1: lock target rows, any referenced TPT owned descendant tables, and all
         // cascade-reachable rows with FOR UPDATE before checking holds and LegalMin in a fresh
         // READ COMMITTED snapshot.
-        var lockedTargets = await LockTargetRowsAsync(unitOfWork, orderedTargets, cancellationToken)
+        var (lockedTargets, tenantMismatch) = await LockTargetRowsAsync(
+                unitOfWork,
+                orderedTargets,
+                cancellationToken
+            )
             .ConfigureAwait(false);
+
+        if (tenantMismatch)
+        {
+            await unitOfWork.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            return HostDeleteOutcome.Protected;
+        }
 
         await LockTptOwnedDescendantsAsync(unitOfWork, lockedTargets, cancellationToken)
             .ConfigureAwait(false);
@@ -107,12 +116,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         IReadOnlyList<HostDeleteTargetRow> targets
     )
     {
-        var ordered = new List<HostDeleteTargetRow>(targets.Count);
-        for (var i = 0; i < targets.Count; i++)
-        {
-            ordered.Add(targets[i]);
-        }
-
+        List<HostDeleteTargetRow> ordered = [.. targets];
         ordered.Sort(CompareTargets);
         return ordered;
     }
@@ -156,7 +160,10 @@ internal sealed class PostgresHostDeleteGuardStore(
             _ => value.ToString() ?? string.Empty,
         };
 
-    private static async Task<List<LockedTargetRow>> LockTargetRowsAsync(
+    private static async Task<(
+        List<LockedTargetRow> LockedTargets,
+        bool TenantMismatch
+    )> LockTargetRowsAsync(
         PostgresUnitOfWork unitOfWork,
         List<HostDeleteTargetRow> orderedTargets,
         CancellationToken cancellationToken
@@ -172,22 +179,33 @@ internal sealed class PostgresHostDeleteGuardStore(
                 continue;
             }
 
-            var matched = await TryLockTargetAsync(unitOfWork, target, locked, cancellationToken)
+            var outcome = await TryLockTargetAsync(unitOfWork, target, locked, cancellationToken)
                 .ConfigureAwait(false);
+            if (outcome == TargetLockOutcome.TenantMismatch)
+            {
+                return (locked, true);
+            }
 
-            if (!matched && target.FallbackSubtypeTargets is { Count: > 0 } fallbacks)
+            if (
+                outcome == TargetLockOutcome.NotFound
+                && target.FallbackSubtypeTargets is { Count: > 0 } fallbacks
+            )
             {
                 for (var f = 0; f < fallbacks.Count; f++)
                 {
-                    if (
-                        await TryLockTargetAsync(
-                                unitOfWork,
-                                fallbacks[f],
-                                locked,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false)
-                    )
+                    var fallbackOutcome = await TryLockTargetAsync(
+                            unitOfWork,
+                            fallbacks[f],
+                            locked,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+                    if (fallbackOutcome == TargetLockOutcome.TenantMismatch)
+                    {
+                        return (locked, true);
+                    }
+
+                    if (fallbackOutcome == TargetLockOutcome.Locked)
                     {
                         break;
                     }
@@ -195,10 +213,10 @@ internal sealed class PostgresHostDeleteGuardStore(
             }
         }
 
-        return locked;
+        return (locked, false);
     }
 
-    private static async Task<bool> TryLockTargetAsync(
+    private static async Task<TargetLockOutcome> TryLockTargetAsync(
         PostgresUnitOfWork unitOfWork,
         HostDeleteTargetRow target,
         List<LockedTargetRow> locked,
@@ -218,7 +236,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                 for (var t = 0; t < entity.PhysicalTables.Count; t++)
                 {
                     var physicalTarget = entity.PhysicalTables[t];
-                    var lockedRow = await LockSingleTableTargetRowAsync(
+                    var (outcome, lockedRow) = await LockSingleTableTargetRowAsync(
                             unitOfWork,
                             target,
                             physicalTarget,
@@ -227,6 +245,11 @@ internal sealed class PostgresHostDeleteGuardStore(
                             cancellationToken
                         )
                         .ConfigureAwait(false);
+                    if (outcome == TargetLockOutcome.TenantMismatch)
+                    {
+                        return TargetLockOutcome.TenantMismatch;
+                    }
+
                     if (lockedRow is not null)
                     {
                         locked.Add(lockedRow);
@@ -234,10 +257,10 @@ internal sealed class PostgresHostDeleteGuardStore(
                     }
                 }
 
-                return lockedAny;
+                return lockedAny ? TargetLockOutcome.Locked : TargetLockOutcome.NotFound;
 
             case EntityMappingKind.Tpt:
-                var tptLocked = await LockTptTargetRowAsync(
+                var (tptOutcome, tptLocked) = await LockTptTargetRowAsync(
                         unitOfWork,
                         target,
                         isTenanted,
@@ -247,21 +270,20 @@ internal sealed class PostgresHostDeleteGuardStore(
                 if (tptLocked is not null)
                 {
                     locked.Add(tptLocked);
-                    return true;
                 }
 
-                return false;
+                return tptOutcome;
 
             default:
                 if (entity.PhysicalTables.Count == 0)
                 {
-                    return false;
+                    return TargetLockOutcome.NotFound;
                 }
 
                 var singleTarget = entity.PhysicalTables[0];
                 var tphFilter =
                     entity.MappingKind == EntityMappingKind.Tph ? entity.TphFilter : null;
-                var singleLocked = await LockSingleTableTargetRowAsync(
+                var (singleOutcome, singleLocked) = await LockSingleTableTargetRowAsync(
                         unitOfWork,
                         target,
                         singleTarget,
@@ -273,14 +295,16 @@ internal sealed class PostgresHostDeleteGuardStore(
                 if (singleLocked is not null)
                 {
                     locked.Add(singleLocked);
-                    return true;
                 }
 
-                return false;
+                return singleOutcome;
         }
     }
 
-    private static async Task<LockedTargetRow?> LockSingleTableTargetRowAsync(
+    private static async Task<(
+        TargetLockOutcome Outcome,
+        LockedTargetRow? LockedRow
+    )> LockSingleTableTargetRowAsync(
         PostgresUnitOfWork unitOfWork,
         HostDeleteTargetRow target,
         PhysicalTableTarget physicalTarget,
@@ -294,7 +318,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             && emptyFilter.IncludedDiscriminatorValues.Count == 0
         )
         {
-            return null;
+            return (TargetLockOutcome.NotFound, null);
         }
 
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(
@@ -306,17 +330,11 @@ internal sealed class PostgresHostDeleteGuardStore(
             ? physicalTarget.TenantColumn ?? target.Entity.TenantColumn
             : null;
 
-        var predicates = new List<string>(pkColumns.Count + 2);
+        var predicates = new List<string>(pkColumns.Count + 1);
         for (var i = 0; i < pkColumns.Count; i++)
         {
             var quotedCol = CohortHoldGuardSql.QuoteIdentifier(pkColumns[i].ColumnName);
             predicates.Add($"t.{quotedCol} = @pk{i.ToString(CultureInfo.InvariantCulture)}");
-        }
-
-        if (tenantColumn is not null)
-        {
-            var quotedTenant = CohortHoldGuardSql.QuoteIdentifier(tenantColumn.ColumnName);
-            predicates.Add($"t.{quotedTenant} = @tenantId");
         }
 
         if (tphFilter is { MatchesAllRows: false } activeFilter)
@@ -329,9 +347,13 @@ internal sealed class PostgresHostDeleteGuardStore(
             );
         }
 
+        var selectColumns = tenantColumn is not null
+            ? $"t.tableoid::text, t.ctid::text, t.{CohortHoldGuardSql.QuoteIdentifier(tenantColumn.ColumnName)}"
+            : "t.tableoid::text, t.ctid::text";
+
         await using var cmd = new NpgsqlCommand(
             $"""
-            SELECT t.tableoid::text, t.ctid::text
+            SELECT {selectColumns}
             FROM {qualifiedTable} t
             WHERE {string.Join(" AND ", predicates)}
             FOR UPDATE OF t;
@@ -351,35 +373,41 @@ internal sealed class PostgresHostDeleteGuardStore(
             );
         }
 
-        if (tenantColumn is not null)
-        {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTenantParameter(
-                    tenantColumn,
-                    target.Row.TenantId!.Value
-                )
-            );
-        }
-
         PostgresBatchSweepEngine.AddTphDiscriminatorParameters(cmd, tphFilter);
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            return null;
+            return (TargetLockOutcome.NotFound, null);
         }
 
-        return new LockedTargetRow(
-            target,
-            physicalTarget,
-            reader.GetString(0),
-            reader.GetString(1),
-            TptPlan: null
+        if (tenantColumn is not null)
+        {
+            var rawTenant = reader.IsDBNull(2) ? null : reader.GetValue(2);
+            var rowTenantId = TryConvertProviderTenantId(tenantColumn, rawTenant);
+            if (rowTenantId != target.Row.TenantId)
+            {
+                return (TargetLockOutcome.TenantMismatch, null);
+            }
+        }
+
+        return (
+            TargetLockOutcome.Locked,
+            new LockedTargetRow(
+                target,
+                physicalTarget,
+                reader.GetString(0),
+                reader.GetString(1),
+                TptPlan: null
+            )
         );
     }
 
-    private static async Task<LockedTargetRow?> LockTptTargetRowAsync(
+    private static async Task<(
+        TargetLockOutcome Outcome,
+        LockedTargetRow? LockedRow
+    )> LockTptTargetRowAsync(
         PostgresUnitOfWork unitOfWork,
         HostDeleteTargetRow target,
         bool isTenanted,
@@ -393,7 +421,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             || entity.TableName is null
         )
         {
-            return null;
+            return (TargetLockOutcome.NotFound, null);
         }
 
         var plan = TptSqlPlanBuilder.BuildTptSqlPlan(
@@ -403,9 +431,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         );
         var pkColumns = entity.PrimaryKeyColumns;
 
-        var predicates = new List<string>(
-            pkColumns.Count + (isTenanted ? 1 : 0) + plan.ExcludedPredicates.Count
-        );
+        var predicates = new List<string>(pkColumns.Count + plan.ExcludedPredicates.Count);
         for (var i = 0; i < pkColumns.Count; i++)
         {
             predicates.Add(
@@ -413,16 +439,17 @@ internal sealed class PostgresHostDeleteGuardStore(
             );
         }
 
-        if (isTenanted && plan.TenantExpr is not null)
-        {
-            predicates.Add($"{plan.TenantExpr} = @tenantId");
-        }
-
         predicates.AddRange(plan.ExcludedPredicates);
+
+        var checkTenant =
+            isTenanted && plan.TenantExpr is not null && plan.TenantColumn is not null;
+        var selectColumns = checkTenant
+            ? $"t.tableoid::text, t.ctid::text, {plan.TenantExpr}"
+            : "t.tableoid::text, t.ctid::text";
 
         await using var cmd = new NpgsqlCommand(
             $"""
-            SELECT t.tableoid::text, t.ctid::text
+            SELECT {selectColumns}
             FROM {plan.QualifiedOwningTable} t
             {plan.AncestorJoinClause}
             WHERE {string.Join(" AND ", predicates)}
@@ -443,30 +470,33 @@ internal sealed class PostgresHostDeleteGuardStore(
             );
         }
 
-        if (isTenanted && plan.TenantColumn is not null)
-        {
-            cmd.Parameters.Add(
-                PostgresParameterBinder.CreateTenantParameter(
-                    plan.TenantColumn,
-                    target.Row.TenantId!.Value
-                )
-            );
-        }
-
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            return null;
+            return (TargetLockOutcome.NotFound, null);
+        }
+
+        if (checkTenant)
+        {
+            var rawTenant = reader.IsDBNull(2) ? null : reader.GetValue(2);
+            var rowTenantId = TryConvertProviderTenantId(plan.TenantColumn!, rawTenant);
+            if (rowTenantId != target.Row.TenantId)
+            {
+                return (TargetLockOutcome.TenantMismatch, null);
+            }
         }
 
         var owningPhysical = ResolveOwningPhysicalTable(entity);
-        return new LockedTargetRow(
-            target,
-            owningPhysical,
-            reader.GetString(0),
-            reader.GetString(1),
-            plan
+        return (
+            TargetLockOutcome.Locked,
+            new LockedTargetRow(
+                target,
+                owningPhysical,
+                reader.GetString(0),
+                reader.GetString(1),
+                plan
+            )
         );
     }
 
@@ -483,21 +513,18 @@ internal sealed class PostgresHostDeleteGuardStore(
                 locked.TptPlan is not { } plan
                 || locked.Target.Entity.TptHierarchy
                     is not { OwnedDescendantTables.Count: > 0 } hierarchy
-                || locked.Target.CascadeTargets.Count == 0
+                || locked.Target.CascadeGraphs.Count == 0
             )
             {
                 continue;
             }
 
             var referencedDescendants = new SortedSet<int>();
-            var cascadeTargets = locked.Target.CascadeTargets;
-            for (var c = 0; c < cascadeTargets.Count; c++)
+            var cascadeGraphs = locked.Target.CascadeGraphs;
+            for (var c = 0; c < cascadeGraphs.Count; c++)
             {
-                var cascadeTarget = cascadeTargets[c];
-                if (
-                    cascadeTarget.Hops.Count == 0
-                    || IsEmptyTphEntity(cascadeTarget.DescendantEntity)
-                )
+                var graph = cascadeGraphs[c];
+                if (graph.Edges.Count == 0 || !HasActiveDescendant(graph))
                 {
                     continue;
                 }
@@ -505,14 +532,7 @@ internal sealed class PostgresHostDeleteGuardStore(
                 for (var j = 0; j < hierarchy.OwnedDescendantTables.Count; j++)
                 {
                     var owned = hierarchy.OwnedDescendantTables[j];
-                    if (
-                        SchemaTableComparer.Equals(
-                            cascadeTarget.TargetSchema,
-                            cascadeTarget.TargetTable,
-                            owned.Schema,
-                            owned.TableName
-                        )
-                    )
+                    if ((graph.TargetSchema, graph.TargetTable) == (owned.Schema, owned.TableName))
                     {
                         referencedDescendants.Add(j);
                         break;
@@ -573,8 +593,8 @@ internal sealed class PostgresHostDeleteGuardStore(
         for (var i = 0; i < lockedTargets.Count; i++)
         {
             var locked = lockedTargets[i];
-            var cascadeTargets = locked.Target.CascadeTargets;
-            if (cascadeTargets.Count == 0)
+            var cascadeGraphs = locked.Target.CascadeGraphs;
+            if (cascadeGraphs.Count == 0)
             {
                 continue;
             }
@@ -584,13 +604,10 @@ internal sealed class PostgresHostDeleteGuardStore(
                 locked.PhysicalTarget.TableName
             );
 
-            for (var c = 0; c < cascadeTargets.Count; c++)
+            for (var c = 0; c < cascadeGraphs.Count; c++)
             {
-                var cascadeTarget = cascadeTargets[c];
-                if (
-                    cascadeTarget.Hops.Count == 0
-                    || IsEmptyTphEntity(cascadeTarget.DescendantEntity)
-                )
+                var graph = cascadeGraphs[c];
+                if (graph.Edges.Count == 0 || !HasActiveDescendant(graph))
                 {
                     continue;
                 }
@@ -599,178 +616,41 @@ internal sealed class PostgresHostDeleteGuardStore(
                     locked.Target.Entity,
                     locked.PhysicalTarget.Schema,
                     locked.PhysicalTarget.TableName,
-                    cascadeTarget.TargetSchema,
-                    cascadeTarget.TargetTable
+                    graph.TargetSchema,
+                    graph.TargetTable
                 );
                 if (binding is not { } targetBinding)
                 {
                     continue;
                 }
 
-                if (cascadeTarget.CycleEdges is { Count: > 0 })
-                {
-                    await LockCyclicCascadeAsync(
-                            unitOfWork,
-                            qualifiedOwning,
-                            locked.TableOid,
-                            locked.Ctid,
-                            targetBinding,
-                            cascadeTarget,
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    continue;
-                }
-
-                var hasSelfRef = HasAnySelfReferenceHop(cascadeTarget.Hops);
-                for (var depth = 0; depth < cascadeTarget.Hops.Count; depth++)
-                {
-                    var isLeaf = depth == cascadeTarget.Hops.Count - 1;
-                    var descendantForLock = isLeaf ? cascadeTarget.DescendantEntity : null;
-
-                    if (hasSelfRef)
-                    {
-                        await LockRecursiveCascadeDepthAsync(
-                                unitOfWork,
-                                qualifiedOwning,
-                                locked.TableOid,
-                                locked.Ctid,
-                                targetBinding,
-                                cascadeTarget,
-                                depth,
-                                descendantForLock,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await LockFlatCascadeDepthAsync(
-                                unitOfWork,
-                                qualifiedOwning,
-                                locked.TableOid,
-                                locked.Ctid,
-                                targetBinding,
-                                cascadeTarget,
-                                depth,
-                                descendantForLock,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false);
-                    }
-                }
+                await LockCascadeGraphAsync(
+                        unitOfWork,
+                        qualifiedOwning,
+                        locked.TableOid,
+                        locked.Ctid,
+                        targetBinding,
+                        graph,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
             }
         }
     }
 
-    private static async Task LockFlatCascadeDepthAsync(
+    private static async Task LockCascadeGraphAsync(
         PostgresUnitOfWork unitOfWork,
         string qualifiedOwning,
         string tableOid,
         string ctid,
         (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        int depth,
-        RetainedEntityMetadata? descendantForLock,
+        HostDeleteCascadeGraphTarget graph,
         CancellationToken cancellationToken
     )
     {
-        var sql = new StringBuilder();
-        sql.Append("SELECT 1 FROM ");
-        sql.Append(qualifiedOwning);
-        sql.Append(" p");
-
-        if (!string.IsNullOrEmpty(targetBinding.JoinClause))
-        {
-            sql.Append(' ');
-            sql.Append(targetBinding.JoinClause);
-        }
-
-        for (var h = 0; h <= depth; h++)
-        {
-            var hop = cascadeTarget.Hops[h];
-            var hopAlias = $"h{h.ToString(CultureInfo.InvariantCulture)}";
-            var prevAlias =
-                h == 0 ? targetBinding.Alias : $"h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-            var expectedParentSchema =
-                h == 0 ? cascadeTarget.TargetSchema : cascadeTarget.Hops[h - 1].ChildSchema;
-            var expectedParentTable =
-                h == 0 ? cascadeTarget.TargetTable : cascadeTarget.Hops[h - 1].ChildTable;
-
-            AppendHopJoin(sql, hop, hopAlias, prevAlias, expectedParentSchema, expectedParentTable);
-        }
-
-        var leafAlias = $"h{depth.ToString(CultureInfo.InvariantCulture)}";
-        var lockTargets = new List<string> { leafAlias };
-        if (descendantForLock is { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt)
-        {
-            var leafRoots = GetHopRoots(cascadeTarget, depth);
-            AppendTptDescendantLockJoins(
-                sql,
-                leafAlias,
-                leafRoots.ChildRootSchema,
-                leafRoots.ChildRootTable,
-                tpt,
-                lockTargets
-            );
-        }
-
-        sql.Append(" WHERE p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid ORDER BY ");
-        for (var l = 0; l < lockTargets.Count; l++)
-        {
-            if (l > 0)
-            {
-                sql.Append(", ");
-            }
-
-            sql.Append(lockTargets[l]);
-            sql.Append(".tableoid, ");
-            sql.Append(lockTargets[l]);
-            sql.Append(".ctid");
-        }
-
-        sql.Append(" FOR UPDATE OF ");
-        sql.Append(string.Join(", ", lockTargets));
-        sql.Append(';');
-
-        await using var cmd = new NpgsqlCommand(
-            sql.ToString(),
-            unitOfWork.Connection,
-            unitOfWork.Transaction
-        );
-        cmd.Parameters.Add(new NpgsqlParameter("tableOid", NpgsqlDbType.Text) { Value = tableOid });
-        cmd.Parameters.Add(new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid });
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task LockRecursiveCascadeDepthAsync(
-        PostgresUnitOfWork unitOfWork,
-        string qualifiedOwning,
-        string tableOid,
-        string ctid,
-        (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        int depth,
-        RetainedEntityMetadata? descendantForLock,
-        CancellationToken cancellationToken
-    )
-    {
-        var cteSql = BuildRecursiveCascadeCtes(
-            qualifiedOwning,
-            targetBinding,
-            cascadeTarget,
-            depth
-        );
-        var stepName = $"step_{depth.ToString(CultureInfo.InvariantCulture)}";
-        var leafHop = cascadeTarget.Hops[depth];
-        var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            leafHop.ChildSchema,
-            leafHop.ChildTable
-        );
-
+        var cteSql = BuildCascadeGraphCte(qualifiedOwning, targetBinding, graph);
         var findSql =
-            $"{cteSql}\nSELECT DISTINCT row_tableoid::text, row_ctid::text FROM {stepName};";
-        var lockLeafSql = BuildLockTuplesSql(qualifiedLeaf);
+            $"{cteSql}\nSELECT DISTINCT node_id, row_tableoid::text, row_ctid::text FROM cascade_walk WHERE NOT is_seed;";
 
         // Loop find + lock until a fresh READ COMMITTED snapshot after locking discovers zero new
         // unlocked tuples. This closes both READ COMMITTED races on recursive cascades:
@@ -779,96 +659,6 @@ internal sealed class PostgresHostDeleteGuardStore(
         //    ctid);
         // 2) a concurrent INSERT attaching a child under a not-yet-locked descendant is discovered
         //    and locked on the following pass once its parent is pinned FOR UPDATE.
-        var lockedTuples = new HashSet<(string TableOid, string Ctid)>();
-        var newOids = new List<string>();
-        var newCtids = new List<string>();
-
-        while (true)
-        {
-            newOids.Clear();
-            newCtids.Clear();
-
-            await using (
-                var findCmd = new NpgsqlCommand(
-                    findSql,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                )
-            )
-            {
-                findCmd.Parameters.Add(
-                    new NpgsqlParameter("tableOid", NpgsqlDbType.Text) { Value = tableOid }
-                );
-                findCmd.Parameters.Add(
-                    new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid }
-                );
-
-                await using var reader = await findCmd
-                    .ExecuteReaderAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    var rowOid = reader.GetString(0);
-                    var rowCtid = reader.GetString(1);
-                    if (!lockedTuples.Contains((rowOid, rowCtid)))
-                    {
-                        newOids.Add(rowOid);
-                        newCtids.Add(rowCtid);
-                    }
-                }
-            }
-
-            if (newOids.Count == 0)
-            {
-                break;
-            }
-
-            await LockTupleBatchAsync(
-                    unitOfWork,
-                    lockLeafSql,
-                    newOids,
-                    newCtids,
-                    lockedTuples,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-
-        if (
-            lockedTuples.Count > 0
-            && descendantForLock
-                is { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt
-        )
-        {
-            var leafRoots = GetHopRoots(cascadeTarget, depth);
-            await LockTptDescendantAncestorsAsync(
-                    unitOfWork,
-                    qualifiedLeaf,
-                    leafRoots.ChildRootSchema,
-                    leafRoots.ChildRootTable,
-                    tpt,
-                    lockedTuples,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        }
-    }
-
-    private static async Task LockCyclicCascadeAsync(
-        PostgresUnitOfWork unitOfWork,
-        string qualifiedOwning,
-        string tableOid,
-        string ctid,
-        (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        CancellationToken cancellationToken
-    )
-    {
-        var cyclicPlan = BuildCyclicCascadePlan(cascadeTarget);
-        var cteSql = BuildCyclicCascadeCte(qualifiedOwning, targetBinding, cyclicPlan);
-        var findSql =
-            $"{cteSql}\nSELECT DISTINCT node_id, row_tableoid::text, row_ctid::text FROM cascade_walk;";
-
         var lockedTuples = new HashSet<(int NodeId, string TableOid, string Ctid)>();
         var pendingByNode = new SortedDictionary<int, (List<string> Oids, List<string> Ctids)>();
 
@@ -922,7 +712,7 @@ internal sealed class PostgresHostDeleteGuardStore(
 
             foreach (var (nodeId, (oids, ctids)) in pendingByNode)
             {
-                var (nodeSchema, nodeTable) = cyclicPlan.Nodes[nodeId];
+                var (nodeSchema, nodeTable) = graph.Nodes[nodeId];
                 var qualifiedNode = PostgresBatchSweepEngine.QualifyTable(nodeSchema, nodeTable);
                 var lockNodeSql = BuildLockTuplesSql(qualifiedNode);
 
@@ -954,43 +744,49 @@ internal sealed class PostgresHostDeleteGuardStore(
             }
         }
 
-        if (
-            cascadeTarget.DescendantEntity
-            is not { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt
-        )
+        if (lockedTuples.Count == 0)
         {
             return;
         }
 
-        var leafTuples = new List<(string TableOid, string Ctid)>();
-        foreach (var (nodeId, lockedOid, lockedCtid) in lockedTuples)
+        for (var d = 0; d < graph.Descendants.Count; d++)
         {
-            if (nodeId == cyclicPlan.LeafNodeId)
-            {
-                leafTuples.Add((lockedOid, lockedCtid));
-            }
-        }
-
-        if (leafTuples.Count == 0)
-        {
-            return;
-        }
-
-        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
-        var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable
-        );
-        await LockTptDescendantAncestorsAsync(
-                unitOfWork,
-                qualifiedLeaf,
-                leafRoots.ChildRootSchema,
-                leafRoots.ChildRootTable,
-                tpt,
-                leafTuples,
-                cancellationToken
+            var descendant = graph.Descendants[d];
+            if (
+                descendant.DescendantEntity
+                is not { MappingKind: EntityMappingKind.Tpt, TptHierarchy: not null } tpt
             )
-            .ConfigureAwait(false);
+            {
+                continue;
+            }
+
+            var leafTuples = new List<(string TableOid, string Ctid)>();
+            foreach (var (nodeId, lockedOid, lockedCtid) in lockedTuples)
+            {
+                if (nodeId == descendant.NodeId)
+                {
+                    leafTuples.Add((lockedOid, lockedCtid));
+                }
+            }
+
+            if (leafTuples.Count == 0)
+            {
+                continue;
+            }
+
+            var (leafSchema, leafTable) = graph.Nodes[descendant.NodeId];
+            var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(leafSchema, leafTable);
+            await LockTptDescendantAncestorsAsync(
+                    unitOfWork,
+                    qualifiedLeaf,
+                    leafSchema,
+                    leafTable,
+                    tpt,
+                    leafTuples,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
     }
 
     private static string BuildLockTuplesSql(string qualifiedTable) => $"""
@@ -1003,49 +799,13 @@ internal sealed class PostgresHostDeleteGuardStore(
         FOR UPDATE OF lock_t;
         """;
 
-    private static async Task LockTupleBatchAsync(
-        PostgresUnitOfWork unitOfWork,
-        string lockSql,
-        List<string> oids,
-        List<string> ctids,
-        HashSet<(string TableOid, string Ctid)> lockedTuples,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var lockCmd = new NpgsqlCommand(
-            lockSql,
-            unitOfWork.Connection,
-            unitOfWork.Transaction
-        );
-        lockCmd.Parameters.Add(
-            new NpgsqlParameter("rowOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-            {
-                Value = oids.ToArray(),
-            }
-        );
-        lockCmd.Parameters.Add(
-            new NpgsqlParameter("rowCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-            {
-                Value = ctids.ToArray(),
-            }
-        );
-
-        await using var lockReader = await lockCmd
-            .ExecuteReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        while (await lockReader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            lockedTuples.Add((lockReader.GetString(0), lockReader.GetString(1)));
-        }
-    }
-
     private static async Task LockTptDescendantAncestorsAsync(
         PostgresUnitOfWork unitOfWork,
         string qualifiedLeaf,
         string leafSchema,
         string leafTable,
         RetainedEntityMetadata tptDescendant,
-        IReadOnlyCollection<(string TableOid, string Ctid)> lockedTuples,
+        List<(string TableOid, string Ctid)> lockedTuples,
         CancellationToken cancellationToken
     )
     {
@@ -1230,14 +990,8 @@ internal sealed class PostgresHostDeleteGuardStore(
                 .ExecuteScalarAsync(cancellationToken)
                 .ConfigureAwait(false);
             var rowTenantId = TryConvertProviderTenantId(tenantColumn, rawTenant);
-            if (rowTenantId is { } resolvedTenantId)
-            {
-                legalMinCutoff = await resolveTargetTenantCutoff(
-                        resolvedTenantId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
+            legalMinCutoff = await resolveTargetTenantCutoff(rowTenantId, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         var keyTextExpr = CohortHoldGuardSql.BuildKeyTextExpression(cohortSchema, quotedPkOnT);
@@ -1298,8 +1052,8 @@ internal sealed class PostgresHostDeleteGuardStore(
         CancellationToken cancellationToken
     )
     {
-        var cascadeTargets = locked.Target.CascadeTargets;
-        if (cascadeTargets.Count == 0)
+        var cascadeGraphs = locked.Target.CascadeGraphs;
+        if (cascadeGraphs.Count == 0)
         {
             return false;
         }
@@ -1309,10 +1063,10 @@ internal sealed class PostgresHostDeleteGuardStore(
             locked.PhysicalTarget.TableName
         );
 
-        for (var i = 0; i < cascadeTargets.Count; i++)
+        for (var i = 0; i < cascadeGraphs.Count; i++)
         {
-            var cascadeTarget = cascadeTargets[i];
-            if (cascadeTarget.Hops.Count == 0 || IsEmptyTphEntity(cascadeTarget.DescendantEntity))
+            var graph = cascadeGraphs[i];
+            if (graph.Edges.Count == 0 || !HasActiveDescendant(graph))
             {
                 continue;
             }
@@ -1321,239 +1075,62 @@ internal sealed class PostgresHostDeleteGuardStore(
                 locked.Target.Entity,
                 locked.PhysicalTarget.Schema,
                 locked.PhysicalTarget.TableName,
-                cascadeTarget.TargetSchema,
-                cascadeTarget.TargetTable
+                graph.TargetSchema,
+                graph.TargetTable
             );
             if (binding is not { } targetBinding)
             {
                 continue;
             }
 
-            bool protectedFound;
-            if (cascadeTarget.CycleEdges is { Count: > 0 })
-            {
-                protectedFound = await IsCyclicCascadeDescendantProtectedAsync(
-                        unitOfWork,
-                        cohortSchema,
-                        asOfUtc,
-                        qualifiedOwning,
-                        locked.TableOid,
-                        locked.Ctid,
-                        targetBinding,
-                        cascadeTarget,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-            else if (HasAnySelfReferenceHop(cascadeTarget.Hops))
-            {
-                protectedFound = await IsRecursiveCascadeDescendantProtectedAsync(
-                        unitOfWork,
-                        cohortSchema,
-                        asOfUtc,
-                        qualifiedOwning,
-                        locked.TableOid,
-                        locked.Ctid,
-                        targetBinding,
-                        cascadeTarget,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                protectedFound = await IsFlatCascadeDescendantProtectedAsync(
-                        unitOfWork,
-                        cohortSchema,
-                        asOfUtc,
-                        qualifiedOwning,
-                        locked.TableOid,
-                        locked.Ctid,
-                        targetBinding,
-                        cascadeTarget,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
+            var cteSql = BuildCascadeGraphCte(qualifiedOwning, targetBinding, graph);
 
-            if (protectedFound)
+            for (var d = 0; d < graph.Descendants.Count; d++)
             {
-                return true;
+                var descendant = graph.Descendants[d];
+                if (IsEmptyTphEntity(descendant.DescendantEntity))
+                {
+                    continue;
+                }
+
+                var (leafSchema, leafTable) = graph.Nodes[descendant.NodeId];
+                var isTptOwningLeaf = IsTptOwningLeaf(
+                    descendant.DescendantEntity,
+                    leafSchema,
+                    leafTable
+                );
+                var leafAlias = isTptOwningLeaf ? "t" : "leaf";
+                var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(leafSchema, leafTable);
+                var fromAndJoins =
+                    $"cascade_walk leaf_ref JOIN {qualifiedLeaf} {leafAlias} ON {leafAlias}.tableoid = leaf_ref.row_tableoid AND {leafAlias}.ctid = leaf_ref.row_ctid";
+                var baseWhere =
+                    $"leaf_ref.node_id = {descendant.NodeId.ToString(CultureInfo.InvariantCulture)} AND NOT leaf_ref.is_seed";
+
+                var protectedFound = await ExecuteDescendantProtectionCheckAsync(
+                        unitOfWork,
+                        cohortSchema,
+                        asOfUtc,
+                        locked.TableOid,
+                        locked.Ctid,
+                        descendant,
+                        leafSchema,
+                        leafTable,
+                        cteSql,
+                        fromAndJoins,
+                        baseWhere,
+                        leafAlias,
+                        isTptOwningLeaf,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+                if (protectedFound)
+                {
+                    return true;
+                }
             }
         }
 
         return false;
-    }
-
-    private Task<bool> IsFlatCascadeDescendantProtectedAsync(
-        PostgresUnitOfWork unitOfWork,
-        string cohortSchema,
-        DateTimeOffset asOfUtc,
-        string qualifiedOwning,
-        string tableOid,
-        string ctid,
-        (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        CancellationToken cancellationToken
-    )
-    {
-        var lastIndex = cascadeTarget.Hops.Count - 1;
-        var leafRoots = GetHopRoots(cascadeTarget, lastIndex);
-        var isTptOwningLeaf = IsTptOwningLeaf(
-            cascadeTarget.DescendantEntity,
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable
-        );
-        var leafAlias = isTptOwningLeaf
-            ? "t"
-            : $"h{lastIndex.ToString(CultureInfo.InvariantCulture)}";
-
-        var fromSql = new StringBuilder();
-        fromSql.Append(qualifiedOwning);
-        fromSql.Append(" p");
-        if (!string.IsNullOrEmpty(targetBinding.JoinClause))
-        {
-            fromSql.Append(' ');
-            fromSql.Append(targetBinding.JoinClause);
-        }
-
-        for (var h = 0; h < cascadeTarget.Hops.Count; h++)
-        {
-            var hop = cascadeTarget.Hops[h];
-            var hopAlias =
-                h == lastIndex && isTptOwningLeaf
-                    ? "t"
-                    : $"h{h.ToString(CultureInfo.InvariantCulture)}";
-            var prevAlias =
-                h == 0 ? targetBinding.Alias : $"h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-            var expectedParentSchema =
-                h == 0 ? cascadeTarget.TargetSchema : cascadeTarget.Hops[h - 1].ChildSchema;
-            var expectedParentTable =
-                h == 0 ? cascadeTarget.TargetTable : cascadeTarget.Hops[h - 1].ChildTable;
-
-            AppendHopJoin(
-                fromSql,
-                hop,
-                hopAlias,
-                prevAlias,
-                expectedParentSchema,
-                expectedParentTable
-            );
-        }
-
-        return ExecuteDescendantProtectionCheckAsync(
-            unitOfWork,
-            cohortSchema,
-            asOfUtc,
-            tableOid,
-            ctid,
-            cascadeTarget,
-            ctePrefixSql: string.Empty,
-            fromAndJoinsSql: fromSql.ToString(),
-            baseWherePredicate: "p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid",
-            leafAlias,
-            isTptOwningLeaf,
-            cancellationToken
-        );
-    }
-
-    private Task<bool> IsRecursiveCascadeDescendantProtectedAsync(
-        PostgresUnitOfWork unitOfWork,
-        string cohortSchema,
-        DateTimeOffset asOfUtc,
-        string qualifiedOwning,
-        string tableOid,
-        string ctid,
-        (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        CancellationToken cancellationToken
-    )
-    {
-        var lastIndex = cascadeTarget.Hops.Count - 1;
-        var lastHop = cascadeTarget.Hops[lastIndex];
-        var leafRoots = GetHopRoots(cascadeTarget, lastIndex);
-        var isTptOwningLeaf = IsTptOwningLeaf(
-            cascadeTarget.DescendantEntity,
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable
-        );
-        var leafAlias = isTptOwningLeaf ? "t" : "leaf";
-
-        var cteSql = BuildRecursiveCascadeCtes(
-            qualifiedOwning,
-            targetBinding,
-            cascadeTarget,
-            lastIndex
-        );
-        var stepName = $"step_{lastIndex.ToString(CultureInfo.InvariantCulture)}";
-        var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            lastHop.ChildSchema,
-            lastHop.ChildTable
-        );
-        var fromAndJoins =
-            $"{stepName} leaf_ref JOIN {qualifiedLeaf} {leafAlias} ON {leafAlias}.tableoid = leaf_ref.row_tableoid AND {leafAlias}.ctid = leaf_ref.row_ctid";
-
-        return ExecuteDescendantProtectionCheckAsync(
-            unitOfWork,
-            cohortSchema,
-            asOfUtc,
-            tableOid,
-            ctid,
-            cascadeTarget,
-            ctePrefixSql: cteSql,
-            fromAndJoinsSql: fromAndJoins,
-            baseWherePredicate: null,
-            leafAlias,
-            isTptOwningLeaf,
-            cancellationToken
-        );
-    }
-
-    private Task<bool> IsCyclicCascadeDescendantProtectedAsync(
-        PostgresUnitOfWork unitOfWork,
-        string cohortSchema,
-        DateTimeOffset asOfUtc,
-        string qualifiedOwning,
-        string tableOid,
-        string ctid,
-        (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        CancellationToken cancellationToken
-    )
-    {
-        var cyclicPlan = BuildCyclicCascadePlan(cascadeTarget);
-        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
-        var isTptOwningLeaf = IsTptOwningLeaf(
-            cascadeTarget.DescendantEntity,
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable
-        );
-        var leafAlias = isTptOwningLeaf ? "t" : "leaf";
-
-        var cteSql = BuildCyclicCascadeCte(qualifiedOwning, targetBinding, cyclicPlan);
-        var qualifiedLeaf = PostgresBatchSweepEngine.QualifyTable(
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable
-        );
-        var fromAndJoins =
-            $"cascade_walk leaf_ref JOIN {qualifiedLeaf} {leafAlias} ON {leafAlias}.tableoid = leaf_ref.row_tableoid AND {leafAlias}.ctid = leaf_ref.row_ctid";
-        var baseWhere =
-            $"leaf_ref.node_id = {cyclicPlan.LeafNodeId.ToString(CultureInfo.InvariantCulture)}";
-
-        return ExecuteDescendantProtectionCheckAsync(
-            unitOfWork,
-            cohortSchema,
-            asOfUtc,
-            tableOid,
-            ctid,
-            cascadeTarget,
-            ctePrefixSql: cteSql,
-            fromAndJoinsSql: fromAndJoins,
-            baseWherePredicate: baseWhere,
-            leafAlias,
-            isTptOwningLeaf,
-            cancellationToken
-        );
     }
 
     private async Task<bool> ExecuteDescendantProtectionCheckAsync(
@@ -1562,35 +1139,32 @@ internal sealed class PostgresHostDeleteGuardStore(
         DateTimeOffset asOfUtc,
         string tableOid,
         string ctid,
-        HostDeleteCascadeTarget cascadeTarget,
+        HostDeleteCascadeDescendant descendant,
+        string leafSchema,
+        string leafTable,
         string ctePrefixSql,
         string fromAndJoinsSql,
-        string? baseWherePredicate,
+        string baseWherePredicate,
         string leafAlias,
         bool isTptOwningLeaf,
         CancellationToken cancellationToken
     )
     {
-        var descendant = cascadeTarget.DescendantEntity;
-        var leafRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
+        var descendantEntity = descendant.DescendantEntity;
         var clause = BuildDescendantProtectionClause(
             cohortSchema,
-            descendant,
-            leafRoots.ChildRootSchema,
-            leafRoots.ChildRootTable,
+            descendantEntity,
+            leafSchema,
+            leafTable,
             leafAlias,
             isTptOwningLeaf,
-            needTenant: cascadeTarget.ResolveTenantLegalMinCutoff is not null
+            needTenant: descendant.ResolveTenantLegalMinCutoff is not null
         );
 
-        var filterConditions = new List<string>(
-            (baseWherePredicate is not null ? 1 : 0) + clause.FilterPredicates.Count
-        );
-        if (baseWherePredicate is not null)
+        var filterConditions = new List<string>(1 + clause.FilterPredicates.Count)
         {
-            filterConditions.Add(baseWherePredicate);
-        }
-
+            baseWherePredicate,
+        };
         for (var p = 0; p < clause.FilterPredicates.Count; p++)
         {
             filterConditions.Add(clause.FilterPredicates[p]);
@@ -1601,34 +1175,28 @@ internal sealed class PostgresHostDeleteGuardStore(
             : $"{fromAndJoinsSql} {clause.ExtraJoinsSql}";
 
         List<(Guid TenantId, HostDeleteLegalMinCutoff Cutoff)>? perTenantCutoffs = null;
+        HostDeleteLegalMinCutoff? nullTenantCutoff = null;
         string protectionPredicate;
 
         if (
-            cascadeTarget.ResolveTenantLegalMinCutoff is { } resolveTenantCutoff
+            descendant.ResolveTenantLegalMinCutoff is { } resolveTenantCutoff
             && clause.TenantExpr is not null
             && clause.TenantColumn is not null
         )
         {
-            var tenantWhere = new List<string>(filterConditions.Count + 1);
-            tenantWhere.AddRange(filterConditions);
-            tenantWhere.Add($"{clause.TenantExpr} IS NOT NULL");
-
             var tenantQuerySql = new StringBuilder();
-            if (!string.IsNullOrEmpty(ctePrefixSql))
-            {
-                tenantQuerySql.Append(ctePrefixSql);
-                tenantQuerySql.Append('\n');
-            }
-
+            tenantQuerySql.Append(ctePrefixSql);
+            tenantQuerySql.Append('\n');
             tenantQuerySql.Append("SELECT DISTINCT ");
             tenantQuerySql.Append(clause.TenantExpr);
             tenantQuerySql.Append(" FROM ");
             tenantQuerySql.Append(fullFromClause);
             tenantQuerySql.Append(" WHERE ");
-            tenantQuerySql.Append(string.Join(" AND ", tenantWhere));
+            tenantQuerySql.Append(string.Join(" AND ", filterConditions));
             tenantQuerySql.Append(';');
 
             var distinctTenantIds = new HashSet<Guid>();
+            var hasNullTenant = false;
             await using (
                 var tenantCmd = new NpgsqlCommand(
                     tenantQuerySql.ToString(),
@@ -1650,11 +1218,21 @@ internal sealed class PostgresHostDeleteGuardStore(
                     .ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    var rawTenant = reader.IsDBNull(0) ? null : reader.GetValue(0);
+                    if (reader.IsDBNull(0))
+                    {
+                        hasNullTenant = true;
+                        continue;
+                    }
+
+                    var rawTenant = reader.GetValue(0);
                     var converted = TryConvertProviderTenantId(clause.TenantColumn, rawTenant);
                     if (converted is { } tid)
                     {
                         distinctTenantIds.Add(tid);
+                    }
+                    else
+                    {
+                        hasNullTenant = true;
                     }
                 }
             }
@@ -1683,26 +1261,46 @@ internal sealed class PostgresHostDeleteGuardStore(
                 }
             }
 
-            if (perTenantCutoffs is { Count: > 0 })
+            if (hasNullTenant)
+            {
+                nullTenantCutoff = await resolveTenantCutoff(null, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (perTenantCutoffs is { Count: > 0 } || nullTenantCutoff is not null)
             {
                 var predBuilder = new StringBuilder();
                 predBuilder.Append('(');
                 predBuilder.Append(clause.ActiveHoldPredicate);
                 predBuilder.Append(')');
-                for (var i = 0; i < perTenantCutoffs.Count; i++)
+                if (perTenantCutoffs is not null)
                 {
-                    var idx = i.ToString(CultureInfo.InvariantCulture);
+                    for (var i = 0; i < perTenantCutoffs.Count; i++)
+                    {
+                        var idx = i.ToString(CultureInfo.InvariantCulture);
+                        predBuilder.Append(" OR (");
+                        predBuilder.Append(clause.TenantExpr);
+                        predBuilder.Append(" = @lmTenant");
+                        predBuilder.Append(idx);
+                        predBuilder.Append(" AND ");
+                        predBuilder.Append(clause.AnchorExpr);
+                        predBuilder.Append(" IS NOT NULL AND ");
+                        predBuilder.Append(clause.AnchorExpr);
+                        predBuilder.Append(" > @lmCutoff");
+                        predBuilder.Append(idx);
+                        predBuilder.Append(')');
+                    }
+                }
+
+                if (nullTenantCutoff is not null)
+                {
                     predBuilder.Append(" OR (");
                     predBuilder.Append(clause.TenantExpr);
-                    predBuilder.Append(" = @lmTenant");
-                    predBuilder.Append(idx);
-                    predBuilder.Append(" AND ");
+                    predBuilder.Append(" IS NULL AND ");
                     predBuilder.Append(clause.AnchorExpr);
                     predBuilder.Append(" IS NOT NULL AND ");
                     predBuilder.Append(clause.AnchorExpr);
-                    predBuilder.Append(" > @lmCutoff");
-                    predBuilder.Append(idx);
-                    predBuilder.Append(')');
+                    predBuilder.Append(" > @lmNullCutoff)");
                 }
 
                 protectionPredicate = predBuilder.ToString();
@@ -1714,28 +1312,19 @@ internal sealed class PostgresHostDeleteGuardStore(
         }
         else
         {
-            protectionPredicate = cascadeTarget.LegalMinCutoff is not null
+            protectionPredicate = descendant.LegalMinCutoff is not null
                 ? $"({clause.ActiveHoldPredicate}) OR ({clause.AnchorExpr} IS NOT NULL AND {clause.AnchorExpr} > @legalMinCutoff)"
                 : clause.ActiveHoldPredicate;
         }
 
         var sql = new StringBuilder();
-        if (!string.IsNullOrEmpty(ctePrefixSql))
-        {
-            sql.Append(ctePrefixSql);
-            sql.Append('\n');
-        }
-
+        sql.Append(ctePrefixSql);
+        sql.Append('\n');
         sql.Append("SELECT EXISTS (SELECT 1 FROM ");
         sql.Append(fullFromClause);
         sql.Append(" WHERE ");
-        if (filterConditions.Count > 0)
-        {
-            sql.Append(string.Join(" AND ", filterConditions));
-            sql.Append(" AND ");
-        }
-
-        sql.Append('(');
+        sql.Append(string.Join(" AND ", filterConditions));
+        sql.Append(" AND (");
         sql.Append(protectionPredicate);
         sql.Append("));");
 
@@ -1747,7 +1336,10 @@ internal sealed class PostgresHostDeleteGuardStore(
         cmd.Parameters.Add(new NpgsqlParameter("tableOid", NpgsqlDbType.Text) { Value = tableOid });
         cmd.Parameters.Add(new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid });
         cmd.Parameters.Add(
-            new NpgsqlParameter("descEntityId", NpgsqlDbType.Uuid) { Value = descendant.EntityId }
+            new NpgsqlParameter("descEntityId", NpgsqlDbType.Uuid)
+            {
+                Value = descendantEntity.EntityId,
+            }
         );
         cmd.Parameters.Add(
             new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOfUtc }
@@ -1776,16 +1368,28 @@ internal sealed class PostgresHostDeleteGuardStore(
                 );
             }
         }
+
+        if (nullTenantCutoff is not null)
+        {
+            cmd.Parameters.Add(
+                PostgresParameterBinder.CreateCutoffParameter(
+                    clause.AnchorColumn,
+                    nullTenantCutoff.CutoffUtc,
+                    nullTenantCutoff.CutoffDate,
+                    "lmNullCutoff"
+                )
+            );
+        }
         else if (
-            cascadeTarget.ResolveTenantLegalMinCutoff is null
-            && cascadeTarget.LegalMinCutoff is not null
+            descendant.ResolveTenantLegalMinCutoff is null
+            && descendant.LegalMinCutoff is not null
         )
         {
             cmd.Parameters.Add(
                 PostgresParameterBinder.CreateCutoffParameter(
                     clause.AnchorColumn,
-                    cascadeTarget.LegalMinCutoff.CutoffUtc,
-                    cascadeTarget.LegalMinCutoff.CutoffDate,
+                    descendant.LegalMinCutoff.CutoffUtc,
+                    descendant.LegalMinCutoff.CutoffDate,
                     "legalMinCutoff"
                 )
             );
@@ -1914,193 +1518,22 @@ internal sealed class PostgresHostDeleteGuardStore(
         );
     }
 
-    private static string BuildRecursiveCascadeCtes(
+    private static string BuildCascadeGraphCte(
         string qualifiedOwning,
         (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeTarget cascadeTarget,
-        int maxDepth
+        HostDeleteCascadeGraphTarget graph
     )
     {
         var sb = new StringBuilder();
-        sb.Append("WITH RECURSIVE step_root(row_tableoid, row_ctid) AS (SELECT ");
-        sb.Append(targetBinding.Alias);
-        sb.Append(".tableoid, ");
-        sb.Append(targetBinding.Alias);
-        sb.Append(".ctid FROM ");
-        sb.Append(qualifiedOwning);
-        sb.Append(" p");
-        if (!string.IsNullOrEmpty(targetBinding.JoinClause))
-        {
-            sb.Append(' ');
-            sb.Append(targetBinding.JoinClause);
-        }
-
-        sb.Append(" WHERE p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid)");
-
-        for (var h = 0; h <= maxDepth; h++)
-        {
-            var hop = cascadeTarget.Hops[h];
-            var stepName = $"step_{h.ToString(CultureInfo.InvariantCulture)}";
-            var prevCte =
-                h == 0 ? "step_root" : $"step_{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-            var prevSchema =
-                h == 0 ? cascadeTarget.TargetSchema : cascadeTarget.Hops[h - 1].ChildSchema;
-            var prevTable =
-                h == 0 ? cascadeTarget.TargetTable : cascadeTarget.Hops[h - 1].ChildTable;
-            var qualifiedPrev = PostgresBatchSweepEngine.QualifyTable(prevSchema, prevTable);
-            var qualifiedChild = PostgresBatchSweepEngine.QualifyTable(
-                hop.ChildSchema,
-                hop.ChildTable
-            );
-
-            sb.Append(", ");
-            sb.Append(stepName);
-            sb.Append("(row_tableoid, row_ctid) AS (");
-
-            if (!hop.IsSelfReference)
-            {
-                sb.Append("SELECT DISTINCT c.tableoid, c.ctid FROM ");
-                sb.Append(prevCte);
-                sb.Append(" prev_ref JOIN ");
-                sb.Append(qualifiedPrev);
-                sb.Append(
-                    " prev_t ON prev_t.tableoid = prev_ref.row_tableoid AND prev_t.ctid = prev_ref.row_ctid"
-                );
-                AppendHopJoin(sb, hop, "c", "prev_t", prevSchema, prevTable);
-            }
-            else
-            {
-                sb.Append("SELECT c.tableoid, c.ctid FROM ");
-                sb.Append(prevCte);
-                sb.Append(" prev_ref JOIN ");
-                sb.Append(qualifiedPrev);
-                sb.Append(
-                    " prev_t ON prev_t.tableoid = prev_ref.row_tableoid AND prev_t.ctid = prev_ref.row_ctid"
-                );
-                AppendHopJoin(sb, hop, "c", "prev_t", prevSchema, prevTable);
-                sb.Append(" AND (c.tableoid, c.ctid) <> (prev_t.tableoid, prev_t.ctid)");
-
-                sb.Append(" UNION SELECT c.tableoid, c.ctid FROM ");
-                sb.Append(stepName);
-                sb.Append(" prev_ref JOIN ");
-                sb.Append(qualifiedChild);
-                sb.Append(
-                    " prev_t ON prev_t.tableoid = prev_ref.row_tableoid AND prev_t.ctid = prev_ref.row_ctid"
-                );
-                AppendHopJoin(sb, hop, "c", "prev_t", hop.ChildSchema, hop.ChildTable);
-                sb.Append(" AND (c.tableoid, c.ctid) <> (prev_t.tableoid, prev_t.ctid)");
-            }
-
-            sb.Append(')');
-        }
-
-        return sb.ToString();
-    }
-
-    private static CyclicCascadePlan BuildCyclicCascadePlan(HostDeleteCascadeTarget cascadeTarget)
-    {
-        var nodeSet = new HashSet<(string Schema, string Table)>(SchemaTableComparer.Instance)
-        {
-            (cascadeTarget.TargetSchema, cascadeTarget.TargetTable),
-        };
-
-        for (var i = 0; i < cascadeTarget.Hops.Count; i++)
-        {
-            var roots = GetHopRoots(cascadeTarget, i);
-            nodeSet.Add((roots.ParentRootSchema, roots.ParentRootTable));
-            nodeSet.Add((roots.ChildRootSchema, roots.ChildRootTable));
-        }
-
-        if (cascadeTarget.CycleEdges is { Count: > 0 } cycleEdges)
-        {
-            for (var i = 0; i < cycleEdges.Count; i++)
-            {
-                var roots = GetCycleEdgeRoots(cascadeTarget, i);
-                nodeSet.Add((roots.ParentRootSchema, roots.ParentRootTable));
-                nodeSet.Add((roots.ChildRootSchema, roots.ChildRootTable));
-            }
-        }
-
-        var nodes = nodeSet.ToList();
-        nodes.Sort(
-            static (left, right) =>
-            {
-                var cmp = StringComparer.Ordinal.Compare(left.Schema, right.Schema);
-                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(left.Table, right.Table);
-            }
+        sb.Append(
+            "WITH RECURSIVE cascade_walk(node_id, row_tableoid, row_ctid, is_seed) AS (SELECT "
         );
-
-        var nodeIdByTable = new Dictionary<(string Schema, string Table), int>(
-            nodes.Count,
-            SchemaTableComparer.Instance
-        );
-        for (var i = 0; i < nodes.Count; i++)
-        {
-            nodeIdByTable[nodes[i]] = i;
-        }
-
-        var targetNodeId = nodeIdByTable[(cascadeTarget.TargetSchema, cascadeTarget.TargetTable)];
-        var lastHopRoots = GetHopRoots(cascadeTarget, cascadeTarget.Hops.Count - 1);
-        var leafNodeId = nodeIdByTable[(lastHopRoots.ChildRootSchema, lastHopRoots.ChildRootTable)];
-
-        var seenEdges = new HashSet<CyclicCascadeEdge>(CyclicCascadeEdgeComparer.Instance);
-        var edges = new List<CyclicCascadeEdge>();
-
-        void AddEdge(
-            (string Schema, string Table) fromNode,
-            (string Schema, string Table) toNode,
-            CascadePathHop hop
-        )
-        {
-            var entry = new CyclicCascadeEdge(nodeIdByTable[fromNode], nodeIdByTable[toNode], hop);
-            if (seenEdges.Add(entry))
-            {
-                edges.Add(entry);
-            }
-        }
-
-        for (var i = 0; i < cascadeTarget.Hops.Count; i++)
-        {
-            var hop = cascadeTarget.Hops[i];
-            var roots = GetHopRoots(cascadeTarget, i);
-            AddEdge(
-                (roots.ParentRootSchema, roots.ParentRootTable),
-                (roots.ChildRootSchema, roots.ChildRootTable),
-                hop
-            );
-        }
-
-        if (cascadeTarget.CycleEdges is { Count: > 0 } extraEdges)
-        {
-            for (var i = 0; i < extraEdges.Count; i++)
-            {
-                var edge = extraEdges[i];
-                var roots = GetCycleEdgeRoots(cascadeTarget, i);
-                AddEdge(
-                    (roots.ParentRootSchema, roots.ParentRootTable),
-                    (roots.ChildRootSchema, roots.ChildRootTable),
-                    edge
-                );
-            }
-        }
-
-        return new CyclicCascadePlan(nodes, targetNodeId, leafNodeId, edges);
-    }
-
-    private static string BuildCyclicCascadeCte(
-        string qualifiedOwning,
-        (string Alias, string JoinClause) targetBinding,
-        CyclicCascadePlan plan
-    )
-    {
-        var sb = new StringBuilder();
-        sb.Append("WITH RECURSIVE cascade_walk(node_id, row_tableoid, row_ctid) AS (SELECT ");
-        sb.Append(plan.TargetNodeId.ToString(CultureInfo.InvariantCulture));
+        sb.Append(graph.TargetNodeId.ToString(CultureInfo.InvariantCulture));
         sb.Append(", ");
         sb.Append(targetBinding.Alias);
         sb.Append(".tableoid, ");
         sb.Append(targetBinding.Alias);
-        sb.Append(".ctid FROM ");
+        sb.Append(".ctid, TRUE FROM ");
         sb.Append(qualifiedOwning);
         sb.Append(" p");
         if (!string.IsNullOrEmpty(targetBinding.JoinClause))
@@ -2111,18 +1544,18 @@ internal sealed class PostgresHostDeleteGuardStore(
 
         sb.Append(" WHERE p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid UNION ");
         sb.Append(
-            "SELECT next_row.node_id, next_row.row_tableoid, next_row.row_ctid FROM cascade_walk prev_ref CROSS JOIN LATERAL ("
+            "SELECT next_row.node_id, next_row.row_tableoid, next_row.row_ctid, FALSE FROM cascade_walk prev_ref CROSS JOIN LATERAL ("
         );
 
-        for (var i = 0; i < plan.Edges.Count; i++)
+        for (var i = 0; i < graph.Edges.Count; i++)
         {
             if (i > 0)
             {
                 sb.Append(" UNION ALL ");
             }
 
-            var edge = plan.Edges[i];
-            var (fromSchema, fromTable) = plan.Nodes[edge.FromNodeId];
+            var edge = graph.Edges[i];
+            var (fromSchema, fromTable) = graph.Nodes[edge.FromNodeId];
             var qualifiedFrom = PostgresBatchSweepEngine.QualifyTable(fromSchema, fromTable);
 
             sb.Append("SELECT ");
@@ -2130,12 +1563,15 @@ internal sealed class PostgresHostDeleteGuardStore(
             sb.Append(" AS node_id, c.tableoid AS row_tableoid, c.ctid AS row_ctid FROM ");
             sb.Append(qualifiedFrom);
             sb.Append(" prev_t");
-            AppendHopJoin(sb, edge.Hop, "c", "prev_t", fromSchema, fromTable);
-            if (edge.Hop.IsSelfReference)
-            {
-                sb.Append(" AND (c.tableoid, c.ctid) <> (prev_t.tableoid, prev_t.ctid)");
-            }
-
+            ForeignKeyBlockingSql.AppendHopJoin(
+                sb,
+                edge.Hop,
+                "c",
+                "prev_t",
+                fromSchema,
+                fromTable,
+                excludeSelfTuple: true
+            );
             sb.Append(" WHERE prev_ref.node_id = ");
             sb.Append(edge.FromNodeId.ToString(CultureInfo.InvariantCulture));
             sb.Append(
@@ -2145,46 +1581,6 @@ internal sealed class PostgresHostDeleteGuardStore(
 
         sb.Append(") AS next_row)");
         return sb.ToString();
-    }
-
-    private static void AppendHopJoin(
-        StringBuilder sql,
-        CascadePathHop hop,
-        string hopAlias,
-        string prevAlias,
-        string expectedParentSchema,
-        string expectedParentTable
-    )
-    {
-        sql.Append(" JOIN ");
-        sql.Append(PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable));
-        sql.Append(' ');
-        sql.Append(hopAlias);
-        sql.Append(" ON ");
-        ForeignKeyBlockingSql.AppendColumnJoin(
-            sql,
-            hopAlias,
-            hop.ChildColumns,
-            prevAlias,
-            hop.ParentColumns
-        );
-
-        if (
-            !SchemaTableComparer.Equals(
-                hop.ParentSchema,
-                hop.ParentTable,
-                expectedParentSchema,
-                expectedParentTable
-            )
-        )
-        {
-            ForeignKeyBlockingSql.AppendPartitionSubtreeFilter(
-                sql,
-                prevAlias,
-                hop.ParentSchema,
-                hop.ParentTable
-            );
-        }
     }
 
     private static void AppendTptDescendantLockJoins(
@@ -2202,12 +1598,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         if (
             descendant.Schema is not null
             && descendant.TableName is not null
-            && !SchemaTableComparer.Equals(
-                leafSchema,
-                leafTable,
-                descendant.Schema,
-                descendant.TableName
-            )
+            && (leafSchema, leafTable) != (descendant.Schema, descendant.TableName)
         )
         {
             var leafPhysical = ResolvePhysicalTable(descendant, leafSchema, leafTable);
@@ -2261,21 +1652,12 @@ internal sealed class PostgresHostDeleteGuardStore(
 
     internal static PhysicalTableTarget ResolveOwningPhysicalTable(RetainedEntityMetadata entity)
     {
-        ArgumentNullException.ThrowIfNull(entity);
-
         if (entity.Schema is not null && entity.TableName is not null)
         {
             for (var i = 0; i < entity.PhysicalTables.Count; i++)
             {
                 var table = entity.PhysicalTables[i];
-                if (
-                    SchemaTableComparer.Equals(
-                        table.Schema,
-                        table.TableName,
-                        entity.Schema,
-                        entity.TableName
-                    )
-                )
+                if ((table.Schema, table.TableName) == (entity.Schema, entity.TableName))
                 {
                     return table;
                 }
@@ -2293,12 +1675,10 @@ internal sealed class PostgresHostDeleteGuardStore(
         string tableName
     )
     {
-        ArgumentNullException.ThrowIfNull(entity);
-
         for (var i = 0; i < entity.PhysicalTables.Count; i++)
         {
             var table = entity.PhysicalTables[i];
-            if (SchemaTableComparer.Equals(table.Schema, table.TableName, schema, tableName))
+            if ((table.Schema, table.TableName) == (schema, tableName))
             {
                 return table;
             }
@@ -2309,7 +1689,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             for (var i = 0; i < hierarchy.OwnedDescendantTables.Count; i++)
             {
                 var table = hierarchy.OwnedDescendantTables[i];
-                if (SchemaTableComparer.Equals(table.Schema, table.TableName, schema, tableName))
+                if ((table.Schema, table.TableName) == (schema, tableName))
                 {
                     return table;
                 }
@@ -2362,41 +1742,6 @@ internal sealed class PostgresHostDeleteGuardStore(
         };
     }
 
-    private static CascadeEdgeRoots GetHopRoots(HostDeleteCascadeTarget cascadeTarget, int index)
-    {
-        if (cascadeTarget.HopRoots is { Count: > 0 } hopRoots && index < hopRoots.Count)
-        {
-            return hopRoots[index];
-        }
-
-        var hop = cascadeTarget.Hops[index];
-        return new CascadeEdgeRoots(
-            hop.ParentSchema,
-            hop.ParentTable,
-            hop.ChildSchema,
-            hop.ChildTable
-        );
-    }
-
-    private static CascadeEdgeRoots GetCycleEdgeRoots(
-        HostDeleteCascadeTarget cascadeTarget,
-        int index
-    )
-    {
-        if (cascadeTarget.CycleEdgeRoots is { Count: > 0 } cycleRoots && index < cycleRoots.Count)
-        {
-            return cycleRoots[index];
-        }
-
-        var edge = cascadeTarget.CycleEdges![index];
-        return new CascadeEdgeRoots(
-            edge.ParentSchema,
-            edge.ParentTable,
-            edge.ChildSchema,
-            edge.ChildTable
-        );
-    }
-
     private static bool IsTptOwningLeaf(
         RetainedEntityMetadata descendant,
         string leafRootSchema,
@@ -2405,12 +1750,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         descendant.MappingKind == EntityMappingKind.Tpt
         && descendant.Schema is not null
         && descendant.TableName is not null
-        && SchemaTableComparer.Equals(
-            leafRootSchema,
-            leafRootTable,
-            descendant.Schema,
-            descendant.TableName
-        );
+        && (leafRootSchema, leafRootTable) == (descendant.Schema, descendant.TableName);
 
     private static bool HasNullKeyValue(IReadOnlyList<object> keyValues)
     {
@@ -2430,11 +1770,11 @@ internal sealed class PostgresHostDeleteGuardStore(
         && entity.TphFilter is { MatchesAllRows: false } filter
         && filter.IncludedDiscriminatorValues.Count == 0;
 
-    private static bool HasAnySelfReferenceHop(IReadOnlyList<CascadePathHop> hops)
+    private static bool HasActiveDescendant(HostDeleteCascadeGraphTarget graph)
     {
-        for (var i = 0; i < hops.Count; i++)
+        for (var i = 0; i < graph.Descendants.Count; i++)
         {
-            if (hops[i].IsSelfReference)
+            if (!IsEmptyTphEntity(graph.Descendants[i].DescendantEntity))
             {
                 return true;
             }
@@ -2479,6 +1819,13 @@ internal sealed class PostgresHostDeleteGuardStore(
         return false;
     }
 
+    private enum TargetLockOutcome
+    {
+        NotFound = 0,
+        Locked = 1,
+        TenantMismatch = 2,
+    }
+
     private sealed record LockedTargetRow(
         HostDeleteTargetRow Target,
         PhysicalTableTarget PhysicalTarget,
@@ -2497,90 +1844,4 @@ internal sealed class PostgresHostDeleteGuardStore(
         ColumnMetadata? TenantColumn,
         TphFilterMetadata? TphFilter
     );
-
-    private sealed record CyclicCascadeEdge(int FromNodeId, int ToNodeId, CascadePathHop Hop);
-
-    private sealed record CyclicCascadePlan(
-        IReadOnlyList<(string Schema, string Table)> Nodes,
-        int TargetNodeId,
-        int LeafNodeId,
-        IReadOnlyList<CyclicCascadeEdge> Edges
-    );
-
-    private sealed class CyclicCascadeEdgeComparer : IEqualityComparer<CyclicCascadeEdge>
-    {
-        public static readonly CyclicCascadeEdgeComparer Instance = new();
-
-        public bool Equals(CyclicCascadeEdge? x, CyclicCascadeEdge? y)
-        {
-            if (ReferenceEquals(x, y))
-            {
-                return true;
-            }
-
-            if (x is null || y is null)
-            {
-                return false;
-            }
-
-            return x.FromNodeId == y.FromNodeId
-                && x.ToNodeId == y.ToNodeId
-                && x.Hop.IsSelfReference == y.Hop.IsSelfReference
-                && SchemaTableComparer.Equals(
-                    x.Hop.ChildSchema,
-                    x.Hop.ChildTable,
-                    y.Hop.ChildSchema,
-                    y.Hop.ChildTable
-                )
-                && SchemaTableComparer.Equals(
-                    x.Hop.ParentSchema,
-                    x.Hop.ParentTable,
-                    y.Hop.ParentSchema,
-                    y.Hop.ParentTable
-                )
-                && ColumnsEqual(x.Hop.ChildColumns, y.Hop.ChildColumns)
-                && ColumnsEqual(x.Hop.ParentColumns, y.Hop.ParentColumns);
-        }
-
-        public int GetHashCode(CyclicCascadeEdge obj)
-        {
-            var hash = new HashCode();
-            hash.Add(obj.FromNodeId);
-            hash.Add(obj.ToNodeId);
-            hash.Add(obj.Hop.IsSelfReference);
-            hash.Add(obj.Hop.ChildSchema, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ChildTable, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ParentSchema, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ParentTable, StringComparer.Ordinal);
-            for (var i = 0; i < obj.Hop.ChildColumns.Count; i++)
-            {
-                hash.Add(obj.Hop.ChildColumns[i], StringComparer.Ordinal);
-            }
-
-            for (var i = 0; i < obj.Hop.ParentColumns.Count; i++)
-            {
-                hash.Add(obj.Hop.ParentColumns[i], StringComparer.Ordinal);
-            }
-
-            return hash.ToHashCode();
-        }
-
-        private static bool ColumnsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
-        {
-            if (left.Count != right.Count)
-            {
-                return false;
-            }
-
-            for (var i = 0; i < left.Count; i++)
-            {
-                if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-    }
 }

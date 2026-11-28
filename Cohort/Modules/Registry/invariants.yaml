@@ -52,9 +52,10 @@ invariants:
       - CohortHoldGuardSqlTests.GuardHeldRows_attaches_recursively_to_subpartitioned_hierarchy_and_enforces_CH001
   - id: REG-004
     title: Foreign-key graph discovery reads pg_constraint live per sweep run with partition root resolution and deterministic child-first ordering
-    rule: PostgresForeignKeyGraphReader reads pg_catalog.pg_constraint (WHERE contype = 'f' AND conparentid = 0) fresh on every ReadAsync call via CohortConnectionLease with zero cross-run caching, resolves child and parent tables up pg_catalog.pg_inherits to their root partitioned tables while preserving concrete edge table names and PostgreSQL 15+ confdelsetcols column lists, and delegates to ForeignKeyGraphPlanner.Build for deterministic child-first topological ordering (breaking multi-entity cycles deterministically in a single pass and omitting self-references from ordering cycles) and per-entity blocking-path computation.
+    rule: PostgresForeignKeyGraphReader.ReadEdgesAsync reads pg_catalog.pg_constraint (WHERE contype = 'f' AND conparentid = 0) fresh on every call via CohortConnectionLease with zero cross-run caching, resolving child and parent tables up pg_catalog.pg_inherits to their root partitioned tables while preserving concrete edge table names; ReadAsync delegates directly to ForeignKeyGraphPlanner.Build (in Registry/Application) over contract types for deterministic child-first topological ordering (breaking multi-entity cycles deterministically via Tarjan SCC source components and omitting self-references from ordering cycles) and per-entity blocking-path computation.
     why: Live per-run catalog reads ensure host schema migrations altering ON DELETE actions take effect immediately, conparentid = 0 plus pg_inherits root resolution prevents duplicate partition constraints and maps leaf-targeted FKs onto partitioned retained entities, and deterministic child-first ordering lets due children retire before their parents without non-deterministic sweep order or infinite loops.
     owner:
+      - PostgresForeignKeyGraphReader.ReadEdgesAsync
       - PostgresForeignKeyGraphReader.ReadAsync
       - ForeignKeyGraphPlanner.Build
     proof:

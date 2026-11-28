@@ -1,4 +1,5 @@
-using Cohort.Modules.Registry.Domain;
+using Cohort.Modules.Registry.Application;
+using Cohort.Modules.Registry.Contracts;
 using FluentAssertions;
 using Xunit;
 
@@ -16,6 +17,7 @@ public sealed class ForeignKeyGraphPlannerTests
     {
         var graph = ForeignKeyGraphPlanner.Build([], []);
 
+        graph.Edges.Should().BeEmpty();
         graph.ChildFirstEntityOrder.Should().BeEmpty();
         graph.EntityPlans.Should().BeEmpty();
     }
@@ -38,7 +40,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -49,7 +51,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "children",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -63,7 +65,7 @@ public sealed class ForeignKeyGraphPlannerTests
             .ContainSingle(p =>
                 p.TargetSchema == "public"
                 && p.TargetTable == "parents"
-                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
                 && p.Hops.Count == 1
                 && p.Hops[0].ChildTable == "children"
                 && p.LeafMatchesAllRows
@@ -73,7 +75,7 @@ public sealed class ForeignKeyGraphPlannerTests
             .BlockingPaths.Should()
             .ContainSingle(p =>
                 p.TargetTable == "children"
-                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
                 && p.Hops.Count == 1
                 && p.Hops[0].ChildTable == "grandchildren"
             );
@@ -99,7 +101,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "roots",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 2,
@@ -110,7 +112,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "roots",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 3,
@@ -121,7 +123,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "alpha_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 4,
@@ -132,7 +134,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "zeta_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
         };
 
@@ -160,7 +162,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -171,7 +173,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "unmarked_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -182,9 +184,9 @@ public sealed class ForeignKeyGraphPlannerTests
         var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
         path.TargetSchema.Should().Be("public");
         path.TargetTable.Should().Be("parents");
-        path.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        path.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
         path.LeafMatchesAllRows.Should().BeTrue();
-        path.LeafPartialTphEntityIds.Should().BeEmpty();
+        path.LeafRetainedTphFilters.Should().BeEmpty();
         path.Hops.Should().HaveCount(2);
         path.Hops[0].ChildTable.Should().Be("unmarked_mid");
         path.Hops[0].ParentTable.Should().Be("parents");
@@ -207,7 +209,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -232,7 +234,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -243,7 +245,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "unmarked_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 3,
@@ -254,7 +256,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "unmarked_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.NoAction
+                ForeignKeyDeleteAction.NoAction
             ),
         };
 
@@ -263,20 +265,20 @@ public sealed class ForeignKeyGraphPlannerTests
         graph.EntityPlans[_idA].BlockingPaths.Should().HaveCount(2);
 
         var noActionPath = graph.EntityPlans[_idA].BlockingPaths[0];
-        noActionPath.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.NoAction);
+        noActionPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.NoAction);
         noActionPath.LeafMatchesAllRows.Should().BeTrue();
         noActionPath.Hops.Should().HaveCount(2);
         noActionPath.Hops[1].ChildTable.Should().Be("no_action_child");
 
         var restrictPath = graph.EntityPlans[_idA].BlockingPaths[1];
-        restrictPath.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        restrictPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
         restrictPath.LeafMatchesAllRows.Should().BeTrue();
         restrictPath.Hops.Should().HaveCount(2);
         restrictPath.Hops[1].ChildTable.Should().Be("restrict_child");
     }
 
     [Fact]
-    public void Partial_tph_leaf_collects_filter_ids_and_continues_walking_for_unmarked_siblings()
+    public void Partial_tph_leaf_collects_filters_and_continues_walking_for_unmarked_siblings()
     {
         var parent = Entity(_idA, "public", "parents");
         var tphSubtype = Entity(_idB, "public", "tph_items", matchesAllRows: false);
@@ -293,7 +295,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -304,7 +306,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tph_items",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 3,
@@ -315,7 +317,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tph_items",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
         };
 
@@ -328,20 +330,24 @@ public sealed class ForeignKeyGraphPlannerTests
 
         // 1-hop partial TPH blocking path
         paths[0].Hops.Should().HaveCount(1);
-        paths[0].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        paths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
         paths[0].LeafMatchesAllRows.Should().BeFalse();
-        paths[0].LeafPartialTphEntityIds.Should().Equal(_idB);
+        paths[0]
+            .LeafRetainedTphFilters.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(tphSubtype.TphFilter);
 
         // 2-hop continuation through unmarked siblings in tph_items -> retained_grandchildren
         paths[1].Hops.Should().HaveCount(2);
         paths[1].Hops[1].ChildTable.Should().Be("retained_grandchildren");
-        paths[1].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        paths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
         paths[1].LeafMatchesAllRows.Should().BeTrue();
 
         // 2-hop continuation through unmarked siblings in tph_items -> unmarked_blocker (RESTRICT)
         paths[2].Hops.Should().HaveCount(2);
         paths[2].Hops[1].ChildTable.Should().Be("unmarked_blocker");
-        paths[2].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        paths[2].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
         paths[2].LeafMatchesAllRows.Should().BeTrue();
     }
 
@@ -364,7 +370,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -375,7 +381,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tph_items",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -384,13 +390,13 @@ public sealed class ForeignKeyGraphPlannerTests
         var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
         path.Hops.Should().HaveCount(1);
         path.LeafMatchesAllRows.Should().BeTrue();
-        path.LeafPartialTphEntityIds.Should().BeEmpty();
+        path.LeafRetainedTphFilters.Should().BeEmpty();
     }
 
     [Fact]
     public void Intra_entity_tpt_inheritance_link_is_excluded_while_external_fks_and_other_entity_transitives_are_preserved()
     {
-        var tptLink = new DomainTptInheritanceLink(
+        var tptLink = new TptInheritanceLink(
             "public",
             "tpt_sub",
             ["id"],
@@ -399,14 +405,13 @@ public sealed class ForeignKeyGraphPlannerTests
             ["id"]
         );
 
-        var tptEntity = new RetainedEntityGraphInput(
+        var tptEntity = TptEntity(
             _idA,
             "public",
             "tpt_sub",
-            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_sub")],
-            [new DomainTableRef("public", "tpt_sub")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: [tptLink]
+            ancestors: [("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: [tptLink]
         );
         var externalParent = Entity(_idB, "public", "external_parents");
 
@@ -422,7 +427,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             // External FK referencing TPT base
             Edge(
@@ -434,7 +439,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             // External FK referencing TPT derived
             Edge(
@@ -446,7 +451,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_sub",
                 ["id"],
-                DomainForeignKeyDeleteAction.NoAction
+                ForeignKeyDeleteAction.NoAction
             ),
             // External parent cascading into TPT base (kept for externalParent)
             Edge(
@@ -458,7 +463,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "external_parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -472,10 +477,10 @@ public sealed class ForeignKeyGraphPlannerTests
         tptPaths.Should().HaveCount(2);
         tptPaths[0].TargetTable.Should().Be("tpt_base");
         tptPaths[0].Hops[0].ChildTable.Should().Be("ext_ref_base");
-        tptPaths[0].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        tptPaths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
         tptPaths[1].TargetTable.Should().Be("tpt_sub");
         tptPaths[1].Hops[0].ChildTable.Should().Be("ext_ref_sub");
-        tptPaths[1].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.NoAction);
+        tptPaths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.NoAction);
 
         // externalParent is blocked by transitive cascade into retained tpt_sub via tpt_base
         var extParentPaths = graph.EntityPlans[_idB].BlockingPaths;
@@ -483,7 +488,7 @@ public sealed class ForeignKeyGraphPlannerTests
             .Should()
             .ContainSingle(p =>
                 p.TargetTable == "external_parents"
-                && p.TriggeringAction == DomainForeignKeyDeleteAction.Cascade
+                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
                 && p.Hops.Count == 2
                 && p.Hops[0].ChildTable == "tpt_base"
                 && p.Hops[1].ChildTable == "tpt_sub"
@@ -495,7 +500,7 @@ public sealed class ForeignKeyGraphPlannerTests
     {
         // Premise: externalParent <-(CASCADE)- unmarked_tpt_base <-(CASCADE)- retained_tpt_sub
         // and unmarked_tpt_base <-(CASCADE)- unmarked_tpt_sibling <-(RESTRICT)- ext_blocker
-        var tptLink = new DomainTptInheritanceLink(
+        var tptLink = new TptInheritanceLink(
             "public",
             "tpt_sub",
             ["id"],
@@ -503,7 +508,7 @@ public sealed class ForeignKeyGraphPlannerTests
             "tpt_base",
             ["id"]
         );
-        var siblingLink = new DomainTptInheritanceLink(
+        var siblingLink = new TptInheritanceLink(
             "public",
             "tpt_other_sub",
             ["id"],
@@ -511,14 +516,13 @@ public sealed class ForeignKeyGraphPlannerTests
             "tpt_base",
             ["id"]
         );
-        var retainedSub = new RetainedEntityGraphInput(
+        var retainedSub = TptEntity(
             _idA,
             "public",
             "tpt_sub",
-            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_sub")],
-            [new DomainTableRef("public", "tpt_sub")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: [tptLink, siblingLink]
+            ancestors: [("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: [tptLink, siblingLink]
         );
         var externalParent = Entity(_idB, "public", "external_parents");
 
@@ -533,7 +537,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "external_parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -544,7 +548,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 3,
@@ -555,7 +559,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 4,
@@ -566,7 +570,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_other_sub",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
         };
 
@@ -577,12 +581,12 @@ public sealed class ForeignKeyGraphPlannerTests
         var paths = graph.EntityPlans[_idB].BlockingPaths;
         paths.Should().HaveCount(2);
 
-        paths[0].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        paths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
         paths[0].Hops.Should().HaveCount(2);
         paths[0].Hops[0].ChildTable.Should().Be("tpt_base");
         paths[0].Hops[1].ChildTable.Should().Be("tpt_sub");
 
-        paths[1].TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Restrict);
+        paths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
         paths[1].Hops.Should().HaveCount(3);
         paths[1].Hops[0].ChildTable.Should().Be("tpt_base");
         paths[1].Hops[1].ChildTable.Should().Be("tpt_other_sub");
@@ -592,7 +596,7 @@ public sealed class ForeignKeyGraphPlannerTests
     [Fact]
     public void Two_retained_tpt_subtypes_under_unmarked_base_order_before_earlier_named_parent_without_cycle()
     {
-        var linkA = new DomainTptInheritanceLink(
+        var linkA = new TptInheritanceLink(
             "public",
             "tpt_sub_a",
             ["id"],
@@ -600,7 +604,7 @@ public sealed class ForeignKeyGraphPlannerTests
             "tpt_base",
             ["id"]
         );
-        var linkB = new DomainTptInheritanceLink(
+        var linkB = new TptInheritanceLink(
             "public",
             "tpt_sub_b",
             ["id"],
@@ -611,23 +615,21 @@ public sealed class ForeignKeyGraphPlannerTests
         var allLinks = new[] { linkA, linkB };
 
         var parent = Entity(_idA, "public", "alpha_parents");
-        var subA = new RetainedEntityGraphInput(
+        var subA = TptEntity(
             _idB,
             "public",
             "tpt_sub_a",
-            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_sub_a")],
-            [new DomainTableRef("public", "tpt_sub_a")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: allLinks
+            ancestors: [("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: allLinks
         );
-        var subB = new RetainedEntityGraphInput(
+        var subB = TptEntity(
             _idC,
             "public",
             "tpt_sub_b",
-            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_sub_b")],
-            [new DomainTableRef("public", "tpt_sub_b")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: allLinks
+            ancestors: [("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: allLinks
         );
 
         var edges = new[]
@@ -641,7 +643,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "alpha_parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -652,7 +654,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 3,
@@ -663,7 +665,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -682,7 +684,7 @@ public sealed class ForeignKeyGraphPlannerTests
     [Fact]
     public void Dual_marked_three_level_tpt_hierarchy_orders_all_levels_before_earlier_named_parent_without_cycle()
     {
-        var linkMid = new DomainTptInheritanceLink(
+        var linkMid = new TptInheritanceLink(
             "public",
             "tpt_mid",
             ["id"],
@@ -690,7 +692,7 @@ public sealed class ForeignKeyGraphPlannerTests
             "tpt_base",
             ["id"]
         );
-        var linkLeaf = new DomainTptInheritanceLink(
+        var linkLeaf = new TptInheritanceLink(
             "public",
             "tpt_leaf",
             ["id"],
@@ -701,36 +703,29 @@ public sealed class ForeignKeyGraphPlannerTests
         var allLinks = new[] { linkMid, linkLeaf };
 
         var parent = Entity(_idA, "public", "alpha_parents");
-        var tptBase = new RetainedEntityGraphInput(
+        var tptBase = TptEntity(
             _idB,
             "public",
             "tpt_base",
-            [new DomainTableRef("public", "tpt_base")],
-            [new DomainTableRef("public", "tpt_base")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: allLinks
+            ancestors: [],
+            ownedDescendants: [],
+            inheritanceLinks: allLinks
         );
-        var tptMid = new RetainedEntityGraphInput(
+        var tptMid = TptEntity(
             _idC,
             "public",
             "tpt_mid",
-            [new DomainTableRef("public", "tpt_base"), new DomainTableRef("public", "tpt_mid")],
-            [new DomainTableRef("public", "tpt_mid")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: allLinks
+            ancestors: [("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: allLinks
         );
-        var tptLeaf = new RetainedEntityGraphInput(
+        var tptLeaf = TptEntity(
             _idD,
             "public",
             "tpt_leaf",
-            [
-                new DomainTableRef("public", "tpt_base"),
-                new DomainTableRef("public", "tpt_mid"),
-                new DomainTableRef("public", "tpt_leaf"),
-            ],
-            [new DomainTableRef("public", "tpt_leaf")],
-            MatchesAllRowsInPhysicalTable: true,
-            TptHierarchyLinks: allLinks
+            ancestors: [("public", "tpt_mid"), ("public", "tpt_base")],
+            ownedDescendants: [],
+            inheritanceLinks: allLinks
         );
 
         var edges = new[]
@@ -744,7 +739,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "alpha_parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -755,7 +750,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_base",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 3,
@@ -766,7 +761,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "tpt_mid",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -792,7 +787,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "nodes",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -803,7 +798,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "nodes",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 3,
@@ -814,7 +809,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "roots",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -828,7 +823,7 @@ public sealed class ForeignKeyGraphPlannerTests
         nodePaths
             .Select(p => p.TriggeringAction)
             .Should()
-            .Contain([DomainForeignKeyDeleteAction.Cascade, DomainForeignKeyDeleteAction.Restrict]);
+            .Contain([ForeignKeyDeleteAction.Cascade, ForeignKeyDeleteAction.Restrict]);
     }
 
     [Fact]
@@ -846,7 +841,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 2,
@@ -857,7 +852,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "u1",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 3,
@@ -868,7 +863,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "u2",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -895,7 +890,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "beta",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 2,
@@ -906,7 +901,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "gamma",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 3,
@@ -917,7 +912,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "alpha",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
         };
 
@@ -948,7 +943,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "gamma",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 2,
@@ -959,7 +954,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "beta",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 3,
@@ -970,7 +965,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "accounts",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 4,
@@ -981,7 +976,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "accounts",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
             Edge(
                 5,
@@ -992,7 +987,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "a_grandparents",
                 ["id"],
-                DomainForeignKeyDeleteAction.Restrict
+                ForeignKeyDeleteAction.Restrict
             ),
         };
 
@@ -1014,7 +1009,7 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var edges = new[]
         {
-            new RawForeignKeyEdge(
+            new ForeignKeyEdge(
                 1,
                 "fk_leaf_child_to_leaf_parent",
                 ChildSchema: "public",
@@ -1027,10 +1022,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 ParentRootSchema: "public",
                 ParentRootTable: "alpha_part_parents",
                 ParentColumns: ["id", "bucket"],
-                DeleteAction: DomainForeignKeyDeleteAction.Cascade,
-                IsDeferrable: false,
-                InitiallyDeferred: false,
-                SetNullColumns: null
+                DeleteAction: ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -1041,7 +1033,7 @@ public sealed class ForeignKeyGraphPlannerTests
         var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
         path.TargetSchema.Should().Be("public");
         path.TargetTable.Should().Be("alpha_part_parents");
-        path.TriggeringAction.Should().Be(DomainForeignKeyDeleteAction.Cascade);
+        path.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
         path.LeafMatchesAllRows.Should().BeTrue();
         path.Hops.Should().ContainSingle();
         path.Hops[0].ChildTable.Should().Be("zeta_part_children_p1");
@@ -1065,7 +1057,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "users",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
             Edge(
                 1,
@@ -1076,7 +1068,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "users",
                 ["id"],
-                DomainForeignKeyDeleteAction.Cascade
+                ForeignKeyDeleteAction.Cascade
             ),
         };
 
@@ -1106,7 +1098,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.SetNull
+                ForeignKeyDeleteAction.SetNull
             ),
             Edge(
                 2,
@@ -1117,7 +1109,7 @@ public sealed class ForeignKeyGraphPlannerTests
                 "public",
                 "parents",
                 ["id"],
-                DomainForeignKeyDeleteAction.SetDefault
+                ForeignKeyDeleteAction.SetDefault
             ),
         };
 
@@ -1127,18 +1119,92 @@ public sealed class ForeignKeyGraphPlannerTests
         graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
     }
 
-    private static RetainedEntityGraphInput Entity(
+    private static ColumnMetadata PkCol() => new("id", typeof(Guid), "uuid", null);
+
+    private static ColumnMetadata AnchorCol() =>
+        new("created_at", typeof(DateTimeOffset), "timestamp with time zone", null);
+
+    private static PhysicalTableTarget PhysicalTable(string schema, string table) =>
+        new(schema, table, [PkCol()], AnchorCol(), TenantColumn: null);
+
+    private static RetainedEntityMetadata Entity(
         Guid id,
         string schema,
         string table,
         bool matchesAllRows = true
+    ) =>
+        new(
+            typeof(object),
+            id,
+            table,
+            table,
+            schema,
+            [PkCol()],
+            AnchorCol(),
+            TenantColumn: null,
+            IsTenantless: true,
+            matchesAllRows ? EntityMappingKind.Plain : EntityMappingKind.Tph,
+            [PhysicalTable(schema, table)],
+            matchesAllRows
+                ? null
+                : new TphFilterMetadata(
+                    new ColumnMetadata("discriminator", typeof(string), "text", null),
+                    MatchesAllRows: false,
+                    IncludedDiscriminatorValues: [id.ToString("D")]
+                ),
+            TptHierarchy: null,
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
+
+    private static RetainedEntityMetadata TptEntity(
+        Guid id,
+        string schema,
+        string table,
+        IReadOnlyList<(string Schema, string Table)> ancestors,
+        IReadOnlyList<(string Schema, string Table)> ownedDescendants,
+        IReadOnlyList<TptInheritanceLink> inheritanceLinks
     )
     {
-        var tableRef = new DomainTableRef(schema, table);
-        return new(id, schema, table, [tableRef], [tableRef], matchesAllRows, []);
+        var ancestorTables = ancestors.Select(a => PhysicalTable(a.Schema, a.Table)).ToList();
+        var ownedDescendantTables = ownedDescendants
+            .Select(d => PhysicalTable(d.Schema, d.Table))
+            .ToList();
+        var physicalTables = new List<PhysicalTableTarget> { PhysicalTable(schema, table) };
+        physicalTables.AddRange(ancestorTables);
+        physicalTables.AddRange(ownedDescendantTables);
+
+        return new RetainedEntityMetadata(
+            typeof(object),
+            id,
+            table,
+            table,
+            schema,
+            [PkCol()],
+            AnchorCol(),
+            TenantColumn: null,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            physicalTables,
+            TphFilter: null,
+            new TptHierarchyMetadata(
+                ancestorTables,
+                ownedDescendantTables,
+                ExcludedSubtypeTables: [],
+                inheritanceLinks,
+                AnchorTableIndex: -1,
+                TenantTableIndex: null
+            ),
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
     }
 
-    private static RawForeignKeyEdge Edge(
+    private static ForeignKeyEdge Edge(
         uint oid,
         string name,
         string childSchema,
@@ -1147,7 +1213,7 @@ public sealed class ForeignKeyGraphPlannerTests
         string parentSchema,
         string parentTable,
         IReadOnlyList<string> parentColumns,
-        DomainForeignKeyDeleteAction action
+        ForeignKeyDeleteAction action
     ) =>
         new(
             oid,
@@ -1162,9 +1228,6 @@ public sealed class ForeignKeyGraphPlannerTests
             parentSchema,
             parentTable,
             parentColumns,
-            action,
-            IsDeferrable: false,
-            InitiallyDeferred: false,
-            SetNullColumns: null
+            action
         );
 }

@@ -1,7 +1,6 @@
 using System.Globalization;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
@@ -356,14 +355,7 @@ internal static class TptSqlPlanBuilder
             for (var i = 0; i < hierarchy.InheritanceLinks.Count; i++)
             {
                 var link = hierarchy.InheritanceLinks[i];
-                if (
-                    !SchemaTableComparer.Equals(
-                        link.ChildSchema,
-                        link.ChildTable,
-                        childSchema,
-                        childTable
-                    )
-                )
+                if ((link.ChildSchema, link.ChildTable) != (childSchema, childTable))
                 {
                     continue;
                 }
@@ -372,12 +364,8 @@ internal static class TptSqlPlanBuilder
                 {
                     var candidate = hierarchy.OwnedDescendantTables[j];
                     if (
-                        SchemaTableComparer.Equals(
-                            candidate.Schema,
-                            candidate.TableName,
-                            link.ParentSchema,
-                            link.ParentTable
-                        )
+                        (candidate.Schema, candidate.TableName)
+                        == (link.ParentSchema, link.ParentTable)
                     )
                     {
                         if (result.Add(j))
@@ -402,7 +390,7 @@ internal static class TptSqlPlanBuilder
         string targetTable
     )
     {
-        if (SchemaTableComparer.Equals(targetSchema, targetTable, owningSchema, owningTable))
+        if ((targetSchema, targetTable) == (owningSchema, owningTable))
         {
             return ("p", string.Empty);
         }

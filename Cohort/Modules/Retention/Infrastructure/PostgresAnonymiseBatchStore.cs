@@ -6,7 +6,6 @@ using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -768,10 +767,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         );
         var tables = new TableBucket[1 + hierarchy.AncestorTables.Count];
         tables[0] = new TableBucket(owningTarget, "t");
-        var tableIndexByKey = new Dictionary<(string Schema, string Table), int>(
-            tables.Length,
-            SchemaTableComparer.Instance
-        )
+        var tableIndexByKey = new Dictionary<(string Schema, string Table), int>(tables.Length)
         {
             [(owningTarget.Schema, owningTarget.TableName)] = 0,
         };

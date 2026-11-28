@@ -1472,9 +1472,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             "public",
             [pkCol],
             anchorCol,
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tpt,
             [target],
@@ -1532,9 +1530,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             "public",
             [pkCol],
             anchorCol,
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Tpt,
             [new PhysicalTableTarget("public", "missing_tpt_hierarchy", [pkCol], anchorCol, null)],
@@ -1739,9 +1735,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             "public",
             [pkCol],
             anchorCol,
-            IsAnchorNullable: false,
             TenantColumn: null,
-            IsTenantNullable: false,
             IsTenantless: true,
             EntityMappingKind.Plain,
             [new PhysicalTableTarget("public", "fail_run_test", [pkCol], anchorCol, null)],
@@ -2090,6 +2084,10 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
 
     private sealed class EmptyForeignKeyGraphReader : IForeignKeyGraphReader
     {
+        public Task<IReadOnlyList<ForeignKeyEdge>> ReadEdgesAsync(
+            CancellationToken cancellationToken = default
+        ) => Task.FromResult<IReadOnlyList<ForeignKeyEdge>>([]);
+
         public Task<ForeignKeyGraph> ReadAsync(
             IRetentionRegistry registry,
             CancellationToken cancellationToken = default
@@ -2892,6 +2890,14 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         ForeignKeyGraphReadCounter counter
     ) : IForeignKeyGraphReader
     {
+        public Task<IReadOnlyList<ForeignKeyEdge>> ReadEdgesAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Increment();
+            return inner.ReadEdgesAsync(cancellationToken);
+        }
+
         public Task<ForeignKeyGraph> ReadAsync(
             IRetentionRegistry registry,
             CancellationToken cancellationToken = default

@@ -107,22 +107,9 @@ internal sealed class PostgresPurgeBatchStore(
 
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
 
-        var deleteSql = $"""
-            WITH targets AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            deleted AS (
-                DELETE FROM {qualifiedTable} t
-                USING targets tg
-                WHERE t.tableoid = tg.row_tableoid
-                  AND t.ctid = tg.row_ctid
-                RETURNING tg.__cohort_record_key
-            )
-            SELECT COALESCE((SELECT array_agg(d.__cohort_record_key) FROM deleted d), ARRAY[]::text[]);
+        var deleteDmlClause = $"""
+            DELETE FROM {qualifiedTable} t
+            USING targets tg
             """;
 
         return PostgresBatchSweepEngine.ExecuteSingleTableAsync(
@@ -193,57 +180,17 @@ internal sealed class PostgresPurgeBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                var count = classification.EligibleRows.Count;
-                var retiringTableOids = new string[count];
-                var retiringCtids = new string[count];
-                var retiringKeys = new string[count];
-                for (var i = 0; i < count; i++)
-                {
-                    var row = classification.EligibleRows[i];
-                    retiringTableOids[i] = row.TableOid;
-                    retiringCtids[i] = row.Ctid;
-                    retiringKeys[i] = row.RecordKey;
-                }
-
-                string[] confirmedKeys = [];
-                await using (
-                    var deleteCmd = new NpgsqlCommand(
-                        deleteSql,
+                var confirmedKeys = await PostgresBatchSweepEngine
+                    .ExecuteSingleTableUnnestMutationAsync(
                         unitOfWork.Connection,
-                        unitOfWork.Transaction
+                        unitOfWork.Transaction,
+                        classification.EligibleRows,
+                        static row => row,
+                        deleteDmlClause,
+                        extraParameters: null,
+                        ct
                     )
-                )
-                {
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter(
-                            "retiringTableOids",
-                            NpgsqlDbType.Array | NpgsqlDbType.Text
-                        )
-                        {
-                            Value = retiringTableOids,
-                        }
-                    );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("retiringCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                        {
-                            Value = retiringCtids,
-                        }
-                    );
-                    deleteCmd.Parameters.Add(
-                        new NpgsqlParameter("retiringKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                        {
-                            Value = retiringKeys,
-                        }
-                    );
-
-                    await using var reader = await deleteCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    if (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        confirmedKeys = reader.GetFieldValue<string[]>(0);
-                    }
-                }
+                    .ConfigureAwait(false);
 
                 await PostgresBatchSweepEngine
                     .LogConfirmedRowsAndExecuteStepsAsync(
@@ -555,6 +502,7 @@ internal sealed class PostgresPurgeBatchStore(
                                     unitOfWork.Transaction,
                                     hierarchy.OwnedDescendantTables[tableIndex],
                                     rows,
+                                    selectCoreRow: static row => row,
                                     valuesTableAlias: "tg",
                                     buildChunkSql: static (
                                         qualifiedTable,
@@ -562,7 +510,7 @@ internal sealed class PostgresPurgeBatchStore(
                                         valuesAliasList,
                                         whereClause
                                     ) => $"""
-                                        WITH targets({valuesAliasList}, __cohort_record_key) AS (
+                                        WITH targets({valuesAliasList}) AS (
                                             VALUES {valuesTuples}
                                         ),
                                         matched AS (
@@ -603,6 +551,7 @@ internal sealed class PostgresPurgeBatchStore(
                                 unitOfWork.Transaction,
                                 targetTable,
                                 rows,
+                                selectCoreRow: static row => row,
                                 valuesTableAlias: "v",
                                 buildChunkSql: static (
                                     qualifiedTable,
@@ -611,7 +560,7 @@ internal sealed class PostgresPurgeBatchStore(
                                     whereClause
                                 ) => $"""
                                     DELETE FROM {qualifiedTable} t
-                                    USING (VALUES {valuesTuples}) AS v({valuesAliasList}, __cohort_record_key)
+                                    USING (VALUES {valuesTuples}) AS v({valuesAliasList})
                                     WHERE {whereClause}
                                     RETURNING v.__cohort_record_key;
                                     """,

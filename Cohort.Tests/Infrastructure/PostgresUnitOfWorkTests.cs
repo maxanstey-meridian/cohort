@@ -1358,14 +1358,55 @@ public sealed class PostgresUnitOfWorkTests(
             .NotContainKey(rolledBackRunId);
 
         Guid callerCommittedRunId;
+        var shortLockOptions = new CohortOptionsBuilder()
+            .LockTimeout(TimeSpan.FromMilliseconds(50))
+            .Build();
         await using (var txContext = CreateDbContext(db.MigratorConnectionString))
         {
             var ledger = new PostgresRetentionRunLedger(
                 new FixedDbContextAccessor(txContext),
-                cohortOptions
+                shortLockOptions
             );
 
             await using var efTx = await txContext.Database.BeginTransactionAsync();
+            var callerConn = (NpgsqlConnection)txContext.Database.GetDbConnection();
+            var callerTx = (NpgsqlTransaction)efTx.GetDbTransaction();
+            await ExecuteNonQueryAsync(callerConn, callerTx, "SET LOCAL lock_timeout = '500ms';");
+
+            // Hold a row lock on completedRunId from a separate connection so CompleteRunAsync hits
+            // options.LockTimeout inside a savepoint, restoring caller lock_timeout and keeping
+            // efTx healthy (not 25P02 aborted).
+            await using (var blockerConn = new NpgsqlConnection(db.MigratorConnectionString))
+            {
+                await blockerConn.OpenAsync();
+                await using var blockerTx = await blockerConn.BeginTransactionAsync();
+                await using (
+                    var lockCmd = new NpgsqlCommand(
+                        "SELECT 1 FROM public.retention_runs WHERE run_id = @runId FOR UPDATE;",
+                        blockerConn,
+                        blockerTx
+                    )
+                )
+                {
+                    lockCmd.Parameters.Add(
+                        new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = completedRunId }
+                    );
+                    await lockCmd.ExecuteScalarAsync();
+                }
+
+                var lockEx = await FluentActions
+                    .Awaiting(() =>
+                        ledger.CompleteRunAsync("public", completedRunId, now.AddMinutes(1))
+                    )
+                    .Should()
+                    .ThrowAsync<PostgresException>();
+                lockEx.Which.SqlState.Should().Be(PostgresErrorCodes.LockNotAvailable);
+
+                await blockerTx.RollbackAsync();
+            }
+
+            (await ReadLockTimeoutAsync(callerConn, callerTx)).Should().Be("500ms");
+
             callerCommittedRunId = await ledger.BeginRunAsync("public", tenantId, "sweep", now);
             await ledger.FailRunAsync("public", callerCommittedRunId, now.AddMinutes(1));
             await efTx.CommitAsync();

@@ -1089,8 +1089,7 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         await SeedRunRowAsync(db.MigratorConnectionString, runId);
         var store = CreateStore(context, options);
 
-        // 1. FlagAndTimestamp on DateOnly column (using options.TimeZone fallback when
-        // item.TimeZone is null)
+        // 1. FlagAndTimestamp on DateOnly column using explicit tokyoTz
         var dateFlagEntity = registry.Entities.Single(e =>
             e.EntityType == typeof(DateOnlySoftDeleteRecord)
         );
@@ -1120,7 +1119,7 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
         );
         dateFlagCount.Affected.Should().Be(1);
 
-        // 2. TimestampOnly on DateOnly column (using explicit item.TimeZone)
+        // 2. TimestampOnly on DateOnly column using explicit tokyoTz
         var dateTsEntity = registry.Entities.Single(e =>
             e.EntityType == typeof(DateOnlyTimestampRecord)
         );

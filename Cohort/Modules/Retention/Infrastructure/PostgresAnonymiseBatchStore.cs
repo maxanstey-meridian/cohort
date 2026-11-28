@@ -429,62 +429,26 @@ internal sealed class PostgresAnonymiseBatchStore(
 
         if (perRowCount == 0)
         {
-            var unheldOids = new string[rows.Count];
-            var unheldCtids = new string[rows.Count];
-            var unheldKeys = new string[rows.Count];
-            for (var i = 0; i < rows.Count; i++)
+            if (builtStaticSet is null)
             {
-                var row = rows[i].Row;
-                unheldOids[i] = row.TableOid;
-                unheldCtids[i] = row.Ctid;
-                unheldKeys[i] = row.RecordKey;
+                return [];
             }
 
-            var sql = $"""
-                WITH rows_to_update AS (
-                    SELECT u.row_tableoid::oid AS row_tableoid,
-                           u.row_ctid::tid AS row_ctid,
-                           u.__cohort_record_key
-                    FROM unnest(@unheldTableOids, @unheldCtids, @unheldKeys)
-                        AS u(row_tableoid, row_ctid, __cohort_record_key)
-                ),
-                updated AS (
+            return await PostgresBatchSweepEngine
+                .ExecuteSingleTableUnnestMutationAsync(
+                    connection,
+                    transaction,
+                    rows,
+                    static row => row.Row,
+                    $"""
                     UPDATE {qualifiedTable} t
-                    SET {builtStaticSet!.SetSql}
-                    FROM rows_to_update v
-                    WHERE t.tableoid = v.row_tableoid
-                      AND t.ctid = v.row_ctid
-                    RETURNING v.__cohort_record_key
+                    SET {builtStaticSet.SetSql}
+                    FROM targets tg
+                    """,
+                    extraParameters: builtStaticSet.Parameters,
+                    cancellationToken
                 )
-                SELECT COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]);
-                """;
-
-            await using var cmd = new NpgsqlCommand(sql, connection, transaction);
-            cmd.Parameters.Add(
-                new NpgsqlParameter("unheldTableOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                {
-                    Value = unheldOids,
-                }
-            );
-            cmd.Parameters.Add(
-                new NpgsqlParameter("unheldCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                {
-                    Value = unheldCtids,
-                }
-            );
-            cmd.Parameters.Add(
-                new NpgsqlParameter("unheldKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                {
-                    Value = unheldKeys,
-                }
-            );
-            PostgresBatchSweepEngine.AddClonedParameters(cmd, builtStaticSet.Parameters);
-
-            await using var staticReader = await cmd.ExecuteReaderAsync(cancellationToken)
                 .ConfigureAwait(false);
-            return await staticReader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                ? staticReader.GetFieldValue<string[]>(0)
-                : [];
         }
 
         var valueAliases = new List<string>(3 + perRowCount)
@@ -590,7 +554,7 @@ internal sealed class PostgresAnonymiseBatchStore(
             : [];
     }
 
-    private static async Task<HashSet<string>> UpdateTptTableByPrimaryKeyValuesAsync(
+    private static Task<HashSet<string>> UpdateTptTableByPrimaryKeyValuesAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         PhysicalTableTarget target,
@@ -601,23 +565,7 @@ internal sealed class PostgresAnonymiseBatchStore(
         CancellationToken cancellationToken
     )
     {
-        var pkColumns = target.PrimaryKeyColumns;
-        var pkCount = pkColumns.Count;
         var perRowCount = perRowSlots.Count;
-        var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
-
-        var valueColAliases = new List<string>(pkCount + 1 + perRowCount);
-        var joinParts = new string[pkCount];
-        for (var c = 0; c < pkCount; c++)
-        {
-            var alias = $"k{c.ToString(CultureInfo.InvariantCulture)}";
-            valueColAliases.Add(alias);
-            joinParts[c] =
-                $"t.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[c].ColumnName)} = v.{alias}";
-        }
-
-        valueColAliases.Add("__cohort_record_key");
-
         var setClauses = new List<string>(staticAssignments.Count + perRowCount);
         var builtStaticSet =
             staticAssignments.Count > 0
@@ -628,109 +576,62 @@ internal sealed class PostgresAnonymiseBatchStore(
             setClauses.Add(builtStaticSet.SetSql);
         }
 
+        var extraValueAliases = new List<string>(perRowCount);
         for (var p = 0; p < perRowCount; p++)
         {
             var alias = $"f{p.ToString(CultureInfo.InvariantCulture)}";
-            valueColAliases.Add(alias);
+            extraValueAliases.Add(alias);
             setClauses.Add(
                 $"{CohortHoldGuardSql.QuoteIdentifier(perRowSlots[p].Column.ColumnName)} = v.{alias}"
             );
         }
 
-        var staticParamCount = builtStaticSet?.Parameters.Count ?? 0;
-        var paramsPerRow = pkCount + 1 + perRowCount;
-        var maxRowsPerChunk = Math.Max(
-            1,
-            (PostgresBatchSweepEngine.MaxParametersPerValuesMutationStatement - staticParamCount)
-                / paramsPerRow
-        );
-
         var setSql = string.Join(", ", setClauses);
-        var valueColAliasesSql = string.Join(", ", valueColAliases);
-        var whereSql = string.Join(" AND ", joinParts);
-        var confirmedKeys = new HashSet<string>(rows.Count, StringComparer.Ordinal);
 
-        for (var offset = 0; offset < rows.Count; offset += maxRowsPerChunk)
-        {
-            var chunkSize = Math.Min(maxRowsPerChunk, rows.Count - offset);
-            await using var cmd = new NpgsqlCommand
-            {
-                Connection = connection,
-                Transaction = transaction,
-            };
-
-            var rowTuples = new string[chunkSize];
-            for (var r = 0; r < chunkSize; r++)
-            {
-                var prepared = rows[offset + r];
-                var row = prepared.Row;
-                var rStr = r.ToString(CultureInfo.InvariantCulture);
-                var tupleParts = new string[paramsPerRow];
-
-                for (var c = 0; c < pkCount; c++)
-                {
-                    var paramName = $"p{rStr}_{c.ToString(CultureInfo.InvariantCulture)}";
-                    tupleParts[c] = $"@{paramName}";
-                    cmd.Parameters.Add(
-                        PostgresParameterBinder.CreateProviderParameter(
-                            pkColumns[c],
-                            paramName,
-                            row.PkValues[c]
-                        )
-                    );
-                }
-
-                var keyParam = $"k{rStr}_key";
-                tupleParts[pkCount] = $"@{keyParam}";
-                cmd.Parameters.Add(
-                    new NpgsqlParameter(keyParam, NpgsqlDbType.Text) { Value = row.RecordKey }
-                );
-
-                for (var p = 0; p < perRowCount; p++)
-                {
-                    var slot = perRowSlots[p];
-                    var generatedValue = prepared.PerRowValues[slot.PerRowSlot];
-                    var valParam = $"f{rStr}_{p.ToString(CultureInfo.InvariantCulture)}";
-                    cmd.Parameters.Add(
-                        ColumnAssignmentSql.CreateNullableTypedParameter(
-                            slot.Column,
-                            valParam,
-                            generatedValue,
-                            timeZone
-                        )
-                    );
-                    tupleParts[pkCount + 1 + p] = FormatValuesParameterExpression(
-                        valParam,
-                        slot.Column,
-                        generatedValue
-                    );
-                }
-
-                rowTuples[r] = $"({string.Join(", ", tupleParts)})";
-            }
-
-            if (builtStaticSet is not null)
-            {
-                PostgresBatchSweepEngine.AddClonedParameters(cmd, builtStaticSet.Parameters);
-            }
-
-            cmd.CommandText = $"""
+        return PostgresBatchSweepEngine.ExecuteChunkedPrimaryKeyValuesMutationAsync(
+            connection,
+            transaction,
+            target,
+            rows,
+            selectCoreRow: static row => row.Row,
+            valuesTableAlias: "v",
+            buildChunkSql: (qualifiedTable, valuesTuples, valuesAliasList, whereClause) => $"""
                 UPDATE {qualifiedTable} t
                 SET {setSql}
-                FROM (VALUES {string.Join(", ", rowTuples)}) AS v({valueColAliasesSql})
-                WHERE {whereSql}
+                FROM (VALUES {valuesTuples}) AS v({valuesAliasList})
+                WHERE {whereClause}
                 RETURNING v.__cohort_record_key;
-                """;
-
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-                .ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                confirmedKeys.Add(reader.GetString(0));
-            }
-        }
-
-        return confirmedKeys;
+                """,
+            extraParameters: builtStaticSet?.Parameters,
+            readConfirmedKey: null,
+            cancellationToken,
+            extraValueColumnAliases: extraValueAliases.Count > 0 ? extraValueAliases : null,
+            bindExtraRowValues: perRowCount > 0
+                ? (cmd, prepared, rowIndex, tupleParts, startIndex) =>
+                {
+                    var rStr = rowIndex.ToString(CultureInfo.InvariantCulture);
+                    for (var p = 0; p < perRowCount; p++)
+                    {
+                        var slot = perRowSlots[p];
+                        var generatedValue = prepared.PerRowValues[slot.PerRowSlot];
+                        var valParam = $"f{rStr}_{p.ToString(CultureInfo.InvariantCulture)}";
+                        cmd.Parameters.Add(
+                            ColumnAssignmentSql.CreateNullableTypedParameter(
+                                slot.Column,
+                                valParam,
+                                generatedValue,
+                                timeZone
+                            )
+                        );
+                        tupleParts[startIndex + p] = FormatValuesParameterExpression(
+                            valParam,
+                            slot.Column,
+                            generatedValue
+                        );
+                    }
+                }
+                : null
+        );
     }
 
     private static (

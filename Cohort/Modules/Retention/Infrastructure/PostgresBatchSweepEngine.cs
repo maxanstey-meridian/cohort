@@ -879,38 +879,127 @@ internal static class PostgresBatchSweepEngine
             .ConfigureAwait(false);
     }
 
-    internal static async Task<HashSet<string>> ExecuteChunkedPrimaryKeyValuesMutationAsync(
+    internal static async Task<string[]> ExecuteSingleTableUnnestMutationAsync<TRow>(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        IReadOnlyList<TRow> rows,
+        Func<TRow, ClassifiedLockedRow> selectCoreRow,
+        string mutationDmlClause,
+        IReadOnlyList<NpgsqlParameter>? extraParameters,
+        CancellationToken cancellationToken
+    )
+    {
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        var count = rows.Count;
+        var retiringTableOids = new string[count];
+        var retiringCtids = new string[count];
+        var retiringKeys = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            var row = selectCoreRow(rows[i]);
+            retiringTableOids[i] = row.TableOid;
+            retiringCtids[i] = row.Ctid;
+            retiringKeys[i] = row.RecordKey;
+        }
+
+        var sql = $"""
+            WITH targets AS (
+                SELECT u.row_tableoid::oid AS row_tableoid,
+                       u.row_ctid::tid AS row_ctid,
+                       u.__cohort_record_key
+                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
+                    AS u(row_tableoid, row_ctid, __cohort_record_key)
+            ),
+            mutated AS (
+                {mutationDmlClause}
+                WHERE t.tableoid = tg.row_tableoid
+                  AND t.ctid = tg.row_ctid
+                RETURNING tg.__cohort_record_key
+            )
+            SELECT COALESCE((SELECT array_agg(m.__cohort_record_key) FROM mutated m), ARRAY[]::text[]);
+            """;
+
+        await using var cmd = new NpgsqlCommand(sql, connection, transaction);
+        cmd.Parameters.Add(
+            new NpgsqlParameter("retiringTableOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+            {
+                Value = retiringTableOids,
+            }
+        );
+        cmd.Parameters.Add(
+            new NpgsqlParameter("retiringCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
+            {
+                Value = retiringCtids,
+            }
+        );
+        cmd.Parameters.Add(
+            new NpgsqlParameter("retiringKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
+            {
+                Value = retiringKeys,
+            }
+        );
+        if (extraParameters is { Count: > 0 })
+        {
+            AddClonedParameters(cmd, extraParameters);
+        }
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? reader.GetFieldValue<string[]>(0)
+            : [];
+    }
+
+    internal static async Task<HashSet<string>> ExecuteChunkedPrimaryKeyValuesMutationAsync<TRow>(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         PhysicalTableTarget target,
-        IReadOnlyList<ClassifiedLockedRow> rows,
+        IReadOnlyList<TRow> rows,
+        Func<TRow, ClassifiedLockedRow> selectCoreRow,
         string valuesTableAlias,
         Func<string, string, string, string, string> buildChunkSql,
         IReadOnlyList<NpgsqlParameter>? extraParameters,
         Func<NpgsqlDataReader, string?>? readConfirmedKey,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? extraValueColumnAliases = null,
+        Action<NpgsqlCommand, TRow, int, string[], int>? bindExtraRowValues = null
     )
     {
         var pkColumns = target.PrimaryKeyColumns;
         var pkCount = pkColumns.Count;
+        var extraValueCount = extraValueColumnAliases?.Count ?? 0;
         var qualifiedTable = QualifyTable(target.Schema, target.TableName);
 
-        var valueColAliases = new string[pkCount];
+        var valueColAliases = new List<string>(pkCount + 1 + extraValueCount);
         var joinParts = new string[pkCount];
         for (var c = 0; c < pkCount; c++)
         {
             var alias = $"k{c.ToString(CultureInfo.InvariantCulture)}";
-            valueColAliases[c] = alias;
+            valueColAliases.Add(alias);
             joinParts[c] =
                 $"t.{CohortHoldGuardSql.QuoteIdentifier(pkColumns[c].ColumnName)} = {valuesTableAlias}.{alias}";
+        }
+
+        valueColAliases.Add("__cohort_record_key");
+        if (extraValueColumnAliases is { Count: > 0 })
+        {
+            for (var e = 0; e < extraValueColumnAliases.Count; e++)
+            {
+                valueColAliases.Add(extraValueColumnAliases[e]);
+            }
         }
 
         var valuesAliasList = string.Join(", ", valueColAliases);
         var whereClause = string.Join(" AND ", joinParts);
         var extraParamCount = extraParameters?.Count ?? 0;
+        var paramsPerRow = pkCount + 1 + extraValueCount;
         var maxRowsPerChunk = Math.Max(
             1,
-            (MaxParametersPerValuesMutationStatement - extraParamCount) / (pkCount + 1)
+            (MaxParametersPerValuesMutationStatement - extraParamCount) / paramsPerRow
         );
 
         var confirmedKeys = new HashSet<string>(rows.Count, StringComparer.Ordinal);
@@ -933,28 +1022,37 @@ internal static class PostgresBatchSweepEngine
             for (var r = 0; r < chunkSize; r++)
             {
                 var row = rows[offset + r];
-                var paramNames = new string[pkCount + 1];
+                var coreRow = selectCoreRow(row);
+                var rStr = r.ToString(CultureInfo.InvariantCulture);
+                var tupleParts = new string[paramsPerRow];
                 for (var c = 0; c < pkCount; c++)
                 {
-                    var paramName =
-                        $"p{r.ToString(CultureInfo.InvariantCulture)}_{c.ToString(CultureInfo.InvariantCulture)}";
-                    paramNames[c] = $"@{paramName}";
+                    var paramName = $"p{rStr}_{c.ToString(CultureInfo.InvariantCulture)}";
+                    tupleParts[c] = $"@{paramName}";
                     cmd.Parameters.Add(
                         PostgresParameterBinder.CreateProviderParameter(
                             pkColumns[c],
                             paramName,
-                            row.PkValues[c]
+                            coreRow.PkValues[c]
                         )
                     );
                 }
 
-                var keyParamName = $"p{r.ToString(CultureInfo.InvariantCulture)}_k";
-                paramNames[pkCount] = $"@{keyParamName}";
+                var keyParamName = $"p{rStr}_k";
+                tupleParts[pkCount] = $"@{keyParamName}";
                 cmd.Parameters.Add(
-                    new NpgsqlParameter(keyParamName, NpgsqlDbType.Text) { Value = row.RecordKey }
+                    new NpgsqlParameter(keyParamName, NpgsqlDbType.Text)
+                    {
+                        Value = coreRow.RecordKey,
+                    }
                 );
 
-                rowTuples[r] = $"({string.Join(", ", paramNames)})";
+                if (extraValueCount > 0 && bindExtraRowValues is not null)
+                {
+                    bindExtraRowValues(cmd, row, r, tupleParts, pkCount + 1);
+                }
+
+                rowTuples[r] = $"({string.Join(", ", tupleParts)})";
             }
 
             cmd.CommandText = buildChunkSql(

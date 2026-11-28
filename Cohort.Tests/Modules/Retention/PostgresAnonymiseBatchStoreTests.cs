@@ -287,13 +287,6 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var originalValueFactory = new RecordingOriginalValueFactory();
         var nullScoreFactory = new AlwaysNullIntFactory();
 
-        var services = new ServiceCollection();
-        services.AddSingleton(staticFactory);
-        services.AddSingleton(perRowFactory);
-        services.AddSingleton(originalValueFactory);
-        services.AddSingleton(nullScoreFactory);
-        using var provider = services.BuildServiceProvider();
-
         var options = new CohortOptionsBuilder()
             .MultiTenant(nameof(FactoryRecord.TenantId))
             .BatchSize(2)
@@ -697,7 +690,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
     }
 
     [Fact]
-    public async Task ExecuteEntityAsync_CoversFastPathWithSteps_StaticOnlyFactoryPath_AndEmptyPhysicalTablesFastReturn()
+    public async Task ExecuteEntityAsync_CoversBuiltInWithSteps_StaticOnlyFactory_AndEmptyPhysicalTablesFastReturn()
     {
         var asOf = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
         var cutoff = asOf.AddDays(-7);
@@ -748,7 +741,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var options = new CohortOptionsBuilder().SingleTenant().BatchSize(10).Build();
         var registry = EfRetentionRegistry.Build(context.Model, options);
 
-        // 1. Fast path (!HasAnyFactories) WITH registered IRetentionStep<TEntity>.
+        // 1. Built-in-only anonymisation WITH registered IRetentionStep<TEntity>.
         var stepOrder = new List<string>();
         var stepExecutor = new RetentionStepBatchExecutor([
             new TypedRetentionStepExecutor<BuiltInRecord, RecordingBuiltInStep>(
@@ -786,7 +779,7 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         updatedBuiltIn.Email.Should().BeNull();
         updatedBuiltIn.AnonymisedAt.Should().Be(asOf);
 
-        // 2. Static-only factory path (HasAnyFactories == true, PerRowFactoryCount == 0).
+        // 2. Static-only factory anonymisation (no per-row factories).
         var staticMeta = registry.Entities.Single(e => e.EntityType == typeof(StaticOnlyRecord));
         var staticCount = await store.ExecuteEntityAsync(
             CohortTableSchema.DefaultSchema,
@@ -1574,14 +1567,6 @@ public sealed class PostgresAnonymiseBatchStoreTests(PostgresContainerFixture po
         var originalValueFactory = new RecordingOriginalValueFactory();
         var nullScoreFactory = new AlwaysNullIntFactory();
         var tptChildFactory = new CountingPrefixOriginalStringFactory("anon:");
-
-        var services = new ServiceCollection();
-        services.AddSingleton(staticFactory);
-        services.AddSingleton(perRowFactory);
-        services.AddSingleton(originalValueFactory);
-        services.AddSingleton(nullScoreFactory);
-        services.AddSingleton<PrefixOriginalStringFactory>(tptChildFactory);
-        using var provider = services.BuildServiceProvider();
 
         var resolvedFactories = new Dictionary<Type, IAnonymiseValueFactory>
         {

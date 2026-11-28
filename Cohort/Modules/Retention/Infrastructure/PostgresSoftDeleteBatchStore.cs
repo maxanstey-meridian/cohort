@@ -6,8 +6,6 @@ using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
-using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
@@ -104,23 +102,10 @@ internal sealed class PostgresSoftDeleteBatchStore(
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
         var hasSteps = stepExecutor.HasSteps(entity.EntityType);
 
-        var updateSql = $"""
-            WITH targets AS (
-                SELECT u.row_tableoid::oid AS row_tableoid,
-                       u.row_ctid::tid AS row_ctid,
-                       u.__cohort_record_key
-                FROM unnest(@retiringTableOids, @retiringCtids, @retiringKeys)
-                    AS u(row_tableoid, row_ctid, __cohort_record_key)
-            ),
-            updated AS (
-                UPDATE {qualifiedTable} t
-                SET {setClause.SetSql}
-                FROM targets tg
-                WHERE t.tableoid = tg.row_tableoid
-                  AND t.ctid = tg.row_ctid
-                RETURNING tg.__cohort_record_key
-            )
-            SELECT COALESCE((SELECT array_agg(u.__cohort_record_key) FROM updated u), ARRAY[]::text[]);
+        var updateDmlClause = $"""
+            UPDATE {qualifiedTable} t
+            SET {setClause.SetSql}
+            FROM targets tg
             """;
 
         return PostgresBatchSweepEngine.ExecuteSingleTableAsync(
@@ -172,58 +157,17 @@ internal sealed class PostgresSoftDeleteBatchStore(
                     )
                     .ConfigureAwait(false);
 
-                var count = classification.EligibleRows.Count;
-                var retiringTableOids = new string[count];
-                var retiringCtids = new string[count];
-                var retiringKeys = new string[count];
-                for (var i = 0; i < count; i++)
-                {
-                    var row = classification.EligibleRows[i];
-                    retiringTableOids[i] = row.TableOid;
-                    retiringCtids[i] = row.Ctid;
-                    retiringKeys[i] = row.RecordKey;
-                }
-
-                string[] confirmedKeys = [];
-                await using (
-                    var updateCmd = new NpgsqlCommand(
-                        updateSql,
+                var confirmedKeys = await PostgresBatchSweepEngine
+                    .ExecuteSingleTableUnnestMutationAsync(
                         unitOfWork.Connection,
-                        unitOfWork.Transaction
+                        unitOfWork.Transaction,
+                        classification.EligibleRows,
+                        static row => row,
+                        updateDmlClause,
+                        extraParameters: setClause.Parameters,
+                        ct
                     )
-                )
-                {
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter(
-                            "retiringTableOids",
-                            NpgsqlDbType.Array | NpgsqlDbType.Text
-                        )
-                        {
-                            Value = retiringTableOids,
-                        }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("retiringCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                        {
-                            Value = retiringCtids,
-                        }
-                    );
-                    updateCmd.Parameters.Add(
-                        new NpgsqlParameter("retiringKeys", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                        {
-                            Value = retiringKeys,
-                        }
-                    );
-                    PostgresBatchSweepEngine.AddClonedParameters(updateCmd, setClause.Parameters);
-
-                    await using var reader = await updateCmd
-                        .ExecuteReaderAsync(ct)
-                        .ConfigureAwait(false);
-                    if (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        confirmedKeys = reader.GetFieldValue<string[]>(0);
-                    }
-                }
+                    .ConfigureAwait(false);
 
                 await PostgresBatchSweepEngine
                     .LogConfirmedRowsAndExecuteStepsAsync(
@@ -364,6 +308,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                                 unitOfWork.Transaction,
                                 group.Target,
                                 rows,
+                                selectCoreRow: static row => row,
                                 valuesTableAlias: "v",
                                 buildChunkSql: (
                                     qualifiedTable,
@@ -373,7 +318,7 @@ internal sealed class PostgresSoftDeleteBatchStore(
                                 ) => $"""
                                     UPDATE {qualifiedTable} t
                                     SET {group.SetClause.SetSql}
-                                    FROM (VALUES {valuesTuples}) AS v({valuesAliasList}, __cohort_record_key)
+                                    FROM (VALUES {valuesTuples}) AS v({valuesAliasList})
                                     WHERE {whereClause}
                                     RETURNING v.__cohort_record_key;
                                     """,

@@ -726,6 +726,88 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
     }
 
     [Fact]
+    public async Task LoadEntitiesKeyedAsync_CompositePk_Over100Tuples_HandlesExplicitByteConversion()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        const int perGroup = 60; // 2 byte-converted values * 60 = 120 rows (> 100 chunk size)
+
+        var allTargetKeys = new List<(UnconvertedIntKind Kind, int Seq)>();
+        await using (var setupContext = CreateDbContext(db.MigratorConnectionString))
+        {
+            await setupContext.Database.EnsureCreatedAsync();
+
+            foreach (var kind in new[] { UnconvertedIntKind.Second, UnconvertedIntKind.First })
+            {
+                for (var seq = 1; seq <= perGroup; seq++)
+                {
+                    allTargetKeys.Add((kind, seq));
+                    setupContext.ByteConvertedCompositePkItems.Add(
+                        new ByteConvertedCompositePkItem
+                        {
+                            Kind = kind,
+                            Sequence = seq,
+                            Note = $"target-{kind}-{seq:D2}",
+                        }
+                    );
+
+                    // Cross-product decoy with a non-requested sequence.
+                    setupContext.ByteConvertedCompositePkItems.Add(
+                        new ByteConvertedCompositePkItem
+                        {
+                            Kind = kind,
+                            Sequence = seq + 1000,
+                            Note = $"decoy-{kind}-{seq:D2}",
+                        }
+                    );
+                }
+            }
+
+            await setupContext.SaveChangesAsync();
+        }
+
+        // Supply raw PostgreSQL provider values (short for smallint) out of order.
+        var unsortedInput = allTargetKeys
+            .OrderByDescending(k => k.Seq)
+            .ThenByDescending(k => (int)k.Kind)
+            .Select(k => ($"rk-{k.Kind}-{k.Seq:D2}", new object[] { (short)k.Kind, k.Seq }))
+            .ToList();
+
+        var expectedOrder = allTargetKeys
+            .OrderBy(k => (byte)k.Kind)
+            .ThenBy(k => k.Seq)
+            .Select(k => (k.Kind, k.Seq, $"target-{k.Kind}-{k.Seq:D2}"))
+            .ToList();
+
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        var executor = new RetentionStepBatchExecutor([]);
+
+        await using var lease = await CohortConnectionLease.AcquireAsync(context);
+        await using var uow = await PostgresUnitOfWork.BeginAsync(
+            context,
+            lease,
+            TimeSpan.FromSeconds(5)
+        );
+
+        var loaded = await executor.LoadEntitiesKeyedAsync(
+            context,
+            uow,
+            typeof(ByteConvertedCompositePkItem),
+            unsortedInput
+        );
+        await uow.CommitAsync();
+
+        loaded.Should().HaveCount(120);
+        loaded
+            .Select(x =>
+            {
+                var item = (ByteConvertedCompositePkItem)x.Entity;
+                return (item.Kind, item.Sequence, item.Note);
+            })
+            .Should()
+            .Equal(expectedOrder);
+    }
+
+    [Fact]
     public void ConvertPkValue_CoercesTemporalTypes_WithAndWithoutValueConverters()
     {
         using var context = CreateDbContext("Host=localhost;Database=unused");
@@ -1213,6 +1295,15 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
         public string Note { get; set; } = string.Empty;
     }
 
+    private sealed class ByteConvertedCompositePkItem
+    {
+        public UnconvertedIntKind Kind { get; set; }
+
+        public int Sequence { get; set; }
+
+        public string Note { get; set; } = string.Empty;
+    }
+
     // Deliberately non-IComparable and without a ToString() override to prove C# fallback is
     // never used.
     private sealed class OpaquePartitionKey(string value) : IEquatable<OpaquePartitionKey>
@@ -1314,6 +1405,9 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
 
         public DbSet<EnumCompositePkItem> EnumCompositePkItems => Set<EnumCompositePkItem>();
 
+        public DbSet<ByteConvertedCompositePkItem> ByteConvertedCompositePkItems =>
+            Set<ByteConvertedCompositePkItem>();
+
         public DbSet<ShadowPkItem> ShadowPkItems => Set<ShadowPkItem>();
 
         public DbSet<TpcAlpha> TpcAlphas => Set<TpcAlpha>();
@@ -1378,6 +1472,15 @@ public sealed class RetentionStepBatchExecutorTests(PostgresContainerFixture pos
                 });
                 b.Property(x => x.Kind).HasColumnName("kind_code");
                 b.Property(x => x.SubKind).HasColumnName("sub_kind_code");
+                b.Property(x => x.Sequence).HasColumnName("seq_num");
+                b.Property(x => x.Note).HasColumnName("note_text");
+            });
+
+            modelBuilder.Entity<ByteConvertedCompositePkItem>(b =>
+            {
+                b.ToTable("byte_converted_composite_pk_items");
+                b.HasKey(x => new { x.Kind, x.Sequence });
+                b.Property(x => x.Kind).HasColumnName("kind_byte").HasConversion<byte>();
                 b.Property(x => x.Sequence).HasColumnName("seq_num");
                 b.Property(x => x.Note).HasColumnName("note_text");
             });

@@ -533,7 +533,7 @@ internal sealed class RetentionStepBatchExecutor
             var storeType = storeObject is { } so2
                 ? prop.GetColumnType(so2) ?? prop.GetColumnType()
                 : prop.GetColumnType();
-            var converter = prop.GetValueConverter() ?? prop.FindTypeMapping()?.Converter;
+            var converter = prop.FindTypeMapping()?.Converter ?? prop.GetValueConverter();
             columnNames[i] = colName;
             pkColumns[i] = new ColumnMetadata(colName, prop.ClrType, storeType, converter);
         }
@@ -786,7 +786,7 @@ internal sealed class RetentionStepBatchExecutor
         var storeType = storeObject is { } so
             ? property.GetColumnType(so) ?? property.GetColumnType()
             : property.GetColumnType();
-        var converter = property.GetValueConverter() ?? property.FindTypeMapping()?.Converter;
+        var converter = property.FindTypeMapping()?.Converter ?? property.GetValueConverter();
 
         return PostgresParameterBinder.ConvertProviderValueToModel(
             property.ClrType,

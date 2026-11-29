@@ -190,7 +190,7 @@ internal static class PostgresBatchSweepEngine
 {
     internal const int MaxParametersPerValuesMutationStatement = 30000;
 
-    internal static async Task<EntitySweepCount> ExecuteEntityAsync(
+    internal static Task<EntitySweepCount> ExecuteEntityAsync(
         ICohortDbContextAccessor dbContextAccessor,
         RetainedEntityMetadata entity,
         RetentionStrategy strategy,
@@ -212,13 +212,60 @@ internal static class PostgresBatchSweepEngine
             Task<EntitySweepCount>
         > executeTptAsync,
         CancellationToken cancellationToken
+    ) =>
+        ExecuteEntityAsync(
+            dbContextAccessor,
+            entity,
+            tenantId,
+            zeroTotals: new TableSweepTotals(0, 0, 0, 0, 0, 0, 0),
+            addTotals: static (acc, next) =>
+                new TableSweepTotals(
+                    acc.Affected + next.Affected,
+                    acc.Held + next.Held,
+                    acc.Blocked + next.Blocked,
+                    acc.Skipped + next.Skipped,
+                    acc.NullAnchor + next.NullAnchor,
+                    acc.Retained + next.Retained,
+                    acc.Deferred + next.Deferred
+                ),
+            buildResult: (scopedTenantId, totals) =>
+                ToEntitySweepCount(entity, strategy, scopedTenantId, totals),
+            executeSingleTableAsync,
+            executeTptAsync,
+            cancellationToken
+        );
+
+    internal static async Task<TResult> ExecuteEntityAsync<TTableTotals, TResult>(
+        ICohortDbContextAccessor dbContextAccessor,
+        RetainedEntityMetadata entity,
+        Guid? tenantId,
+        TTableTotals zeroTotals,
+        Func<TTableTotals, TTableTotals, TTableTotals> addTotals,
+        Func<Guid?, TTableTotals, TResult> buildResult,
+        Func<
+            DbContext,
+            CohortConnectionLease,
+            PhysicalTableTarget,
+            TphFilterMetadata?,
+            Guid?,
+            CancellationToken,
+            Task<TTableTotals>
+        > executeSingleTableAsync,
+        Func<
+            DbContext,
+            CohortConnectionLease,
+            Guid?,
+            CancellationToken,
+            Task<TResult>
+        > executeTptAsync,
+        CancellationToken cancellationToken
     )
     {
         var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(entity, tenantId);
 
         if (entity.PhysicalTables.Count == 0)
         {
-            return ZeroCount(entity, strategy, scopedTenantId);
+            return buildResult(scopedTenantId, zeroTotals);
         }
 
         if (
@@ -227,7 +274,7 @@ internal static class PostgresBatchSweepEngine
             && emptyFilter.IncludedDiscriminatorValues.Count == 0
         )
         {
-            return ZeroCount(entity, strategy, scopedTenantId);
+            return buildResult(scopedTenantId, zeroTotals);
         }
 
         var dbContext = dbContextAccessor.GetRequiredDbContext();
@@ -246,8 +293,10 @@ internal static class PostgresBatchSweepEngine
                         dbContext,
                         lease,
                         entity,
-                        strategy,
                         scopedTenantId,
+                        zeroTotals,
+                        addTotals,
+                        buildResult,
                         executeSingleTableAsync,
                         cancellationToken
                     )
@@ -266,8 +315,59 @@ internal static class PostgresBatchSweepEngine
                         cancellationToken
                     )
                     .ConfigureAwait(false);
-                return ToEntitySweepCount(entity, strategy, scopedTenantId, totals);
+                return buildResult(scopedTenantId, totals);
         }
+    }
+
+    internal static bool TryFilterErasureFilterForTarget(
+        RetainedEntityMetadata entity,
+        PhysicalTableTarget target,
+        ErasureFilter? erasureFilter,
+        string paramName,
+        out ErasureFilter? effectiveErasureFilter
+    )
+    {
+        effectiveErasureFilter = erasureFilter;
+        if (effectiveErasureFilter is null)
+        {
+            return true;
+        }
+
+        if (effectiveErasureFilter.SubjectColumns.Count == 0)
+        {
+            throw new ArgumentException("ErasureFilter.SubjectColumns cannot be empty.", paramName);
+        }
+
+        if (entity.MappingKind != EntityMappingKind.Tpc)
+        {
+            return true;
+        }
+
+        var matchingColumns = new List<ErasureSubjectColumnMetadata>(
+            effectiveErasureFilter.SubjectColumns.Count
+        );
+        for (var i = 0; i < effectiveErasureFilter.SubjectColumns.Count; i++)
+        {
+            var col = effectiveErasureFilter.SubjectColumns[i];
+            if (
+                (
+                    col.TableSchema ?? entity.Schema ?? string.Empty,
+                    col.TableName ?? entity.TableName ?? string.Empty
+                ) == (target.Schema, target.TableName)
+            )
+            {
+                matchingColumns.Add(col);
+            }
+        }
+
+        if (matchingColumns.Count == 0)
+        {
+            effectiveErasureFilter = null;
+            return false;
+        }
+
+        effectiveErasureFilter = effectiveErasureFilter with { SubjectColumns = matchingColumns };
+        return true;
     }
 
     internal static Task<TableSweepTotals> ExecuteSingleTableAsync(
@@ -294,46 +394,17 @@ internal static class PostgresBatchSweepEngine
         TimeZoneInfo? timeZone = null
     )
     {
-        var effectiveErasureFilter = erasureFilter;
-        if (effectiveErasureFilter is not null)
+        if (
+            !TryFilterErasureFilterForTarget(
+                entity,
+                target,
+                erasureFilter,
+                nameof(erasureFilter),
+                out var effectiveErasureFilter
+            )
+        )
         {
-            if (effectiveErasureFilter.SubjectColumns.Count == 0)
-            {
-                throw new ArgumentException(
-                    "ErasureFilter.SubjectColumns cannot be empty.",
-                    nameof(erasureFilter)
-                );
-            }
-
-            if (entity.MappingKind == EntityMappingKind.Tpc)
-            {
-                var matchingColumns = new List<ErasureSubjectColumnMetadata>(
-                    effectiveErasureFilter.SubjectColumns.Count
-                );
-                for (var i = 0; i < effectiveErasureFilter.SubjectColumns.Count; i++)
-                {
-                    var col = effectiveErasureFilter.SubjectColumns[i];
-                    if (
-                        (
-                            col.TableSchema ?? entity.Schema ?? string.Empty,
-                            col.TableName ?? entity.TableName ?? string.Empty
-                        ) == (target.Schema, target.TableName)
-                    )
-                    {
-                        matchingColumns.Add(col);
-                    }
-                }
-
-                if (matchingColumns.Count == 0)
-                {
-                    return Task.FromResult(new TableSweepTotals(0, 0, 0, 0, 0, 0, 0));
-                }
-
-                effectiveErasureFilter = effectiveErasureFilter with
-                {
-                    SubjectColumns = matchingColumns,
-                };
-            }
+            return Task.FromResult(new TableSweepTotals(0, 0, 0, 0, 0, 0, 0));
         }
 
         var rowSource = SweepRowSource.ForSingleTable(entity, target, tphFilter, scopedTenantId);
@@ -1150,28 +1221,40 @@ internal static class PostgresBatchSweepEngine
             }
         }
 
-        var descendantLeftJoinClause = string.Empty;
-        if (referencedDescendants is { Count: > 0 } && rowSource.TptHierarchy is { } tptHierarchy)
-        {
-            var joins = new List<string>(referencedDescendants.Count);
-            foreach (var descIdx in referencedDescendants)
-            {
-                var desc = tptHierarchy.OwnedDescendantTables[descIdx];
-                var descAlias = $"d{descIdx.ToString(CultureInfo.InvariantCulture)}";
-                var joinCond = PostgresRowLocatorSql.BuildTptPkJoin(
-                    descAlias,
-                    desc.PrimaryKeyColumns,
-                    rowSource.QuotedPkOnT
-                );
-                joins.Add(
-                    $"LEFT JOIN {PostgresRowLocatorSql.QualifyTable(desc.Schema, desc.TableName)} {descAlias} ON {joinCond}"
-                );
-            }
-
-            descendantLeftJoinClause = string.Join("\n", joins);
-        }
+        var descendantLeftJoinClause = BuildTptDescendantLeftJoinClause(
+            rowSource,
+            referencedDescendants
+        );
 
         return ($"({string.Join(" OR ", parts)})", descendantLeftJoinClause, parameters);
+    }
+
+    internal static string BuildTptDescendantLeftJoinClause(
+        SweepRowSource rowSource,
+        IReadOnlyCollection<int>? descendantIndices
+    )
+    {
+        if (descendantIndices is not { Count: > 0 } || rowSource.TptHierarchy is not { } hierarchy)
+        {
+            return string.Empty;
+        }
+
+        var joins = new List<string>(descendantIndices.Count);
+        foreach (var descIdx in descendantIndices)
+        {
+            var desc = hierarchy.OwnedDescendantTables[descIdx];
+            var descAlias = $"d{descIdx.ToString(CultureInfo.InvariantCulture)}";
+            var joinCond = PostgresRowLocatorSql.BuildTptPkJoin(
+                descAlias,
+                desc.PrimaryKeyColumns,
+                rowSource.QuotedPkOnT
+            );
+            joins.Add(
+                $"LEFT JOIN {PostgresRowLocatorSql.QualifyTable(desc.Schema, desc.TableName)} {descAlias} ON {joinCond}"
+            );
+        }
+
+        return string.Join("\n", joins);
     }
 
     internal static void AddClonedParameters(
@@ -1683,12 +1766,14 @@ internal static class PostgresBatchSweepEngine
         return cmd;
     }
 
-    private static async Task<EntitySweepCount> ExecuteTpcEntityAsync(
+    private static async Task<TResult> ExecuteTpcEntityAsync<TTableTotals, TResult>(
         DbContext dbContext,
         CohortConnectionLease lease,
         RetainedEntityMetadata entity,
-        RetentionStrategy strategy,
         Guid? scopedTenantId,
+        TTableTotals zeroTotals,
+        Func<TTableTotals, TTableTotals, TTableTotals> addTotals,
+        Func<Guid?, TTableTotals, TResult> buildResult,
         Func<
             DbContext,
             CohortConnectionLease,
@@ -1696,18 +1781,12 @@ internal static class PostgresBatchSweepEngine
             TphFilterMetadata?,
             Guid?,
             CancellationToken,
-            Task<TableSweepTotals>
+            Task<TTableTotals>
         > executeSingleTableAsync,
         CancellationToken cancellationToken
     )
     {
-        long totalAffected = 0;
-        long totalHeld = 0;
-        long totalBlocked = 0;
-        long totalSkipped = 0;
-        long totalNullAnchor = 0;
-        long totalRetained = 0;
-        long totalDeferred = 0;
+        var totals = zeroTotals;
 
         foreach (var target in entity.PhysicalTables)
         {
@@ -1721,29 +1800,10 @@ internal static class PostgresBatchSweepEngine
                 )
                 .ConfigureAwait(false);
 
-            totalAffected += tableTotals.Affected;
-            totalHeld += tableTotals.Held;
-            totalBlocked += tableTotals.Blocked;
-            totalSkipped += tableTotals.Skipped;
-            totalNullAnchor += tableTotals.NullAnchor;
-            totalRetained += tableTotals.Retained;
-            totalDeferred += tableTotals.Deferred;
+            totals = addTotals(totals, tableTotals);
         }
 
-        return ToEntitySweepCount(
-            entity,
-            strategy,
-            scopedTenantId,
-            new TableSweepTotals(
-                totalAffected,
-                totalHeld,
-                totalBlocked,
-                totalSkipped,
-                totalNullAnchor,
-                totalRetained,
-                totalDeferred
-            )
-        );
+        return buildResult(scopedTenantId, totals);
     }
 
     private static async Task<TableSweepTotals> ExecuteTableSweepLoopAsync(

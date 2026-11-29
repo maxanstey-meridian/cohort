@@ -1,4 +1,3 @@
-using System.Globalization;
 using Cohort.Domain;
 using Cohort.Infrastructure.Postgres;
 using Cohort.Migrations;
@@ -6,6 +5,7 @@ using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
@@ -22,7 +22,7 @@ internal sealed class PostgresRetentionPreviewStore(
     IHoldSqlContract holdSqlContract
 ) : IRetentionPreviewStore
 {
-    public async Task<EntityPreviewCount> PreviewEntityAsync(
+    public Task<EntityPreviewCount> PreviewEntityAsync(
         string cohortSchema,
         Guid? tenantId,
         DateTimeOffset asOf,
@@ -34,107 +34,38 @@ internal sealed class PostgresRetentionPreviewStore(
         ArgumentNullException.ThrowIfNull(item);
 
         var plan = UnpackWorkItem(item);
-        var entity = plan.Entity;
-        var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(entity, tenantId);
-
-        if (entity.PhysicalTables.Count == 0)
-        {
-            return ZeroCount(entity, plan.Strategy, scopedTenantId);
-        }
-
-        if (
-            entity.MappingKind == EntityMappingKind.Tph
-            && entity.TphFilter is { MatchesAllRows: false } emptyFilter
-            && emptyFilter.IncludedDiscriminatorValues.Count == 0
-        )
-        {
-            return ZeroCount(entity, plan.Strategy, scopedTenantId);
-        }
-
-        var dbContext = dbContextAccessor.GetRequiredDbContext();
-        await using var lease = await CohortConnectionLease
-            .AcquireAsync(dbContext, cancellationToken)
-            .ConfigureAwait(false);
-
-        var currentTransaction =
-            dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
-
-        switch (entity.MappingKind)
-        {
-            case EntityMappingKind.Tpt:
-                return await PreviewTptEntityAsync(
-                        lease.Connection,
-                        currentTransaction,
-                        cohortSchema,
-                        asOf,
-                        plan,
-                        scopedTenantId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-
-            case EntityMappingKind.Tpc:
-                return await PreviewTpcEntityAsync(
-                        lease.Connection,
-                        currentTransaction,
-                        cohortSchema,
-                        asOf,
-                        plan,
-                        scopedTenantId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-
-            default:
-                var target = entity.PhysicalTables[0];
-                var tphFilter =
-                    entity.MappingKind == EntityMappingKind.Tph ? entity.TphFilter : null;
-                var totals = await PreviewSingleTableAsync(
-                        lease.Connection,
-                        currentTransaction,
-                        cohortSchema,
-                        asOf,
-                        plan,
-                        target,
-                        tphFilter,
-                        scopedTenantId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                return ToEntityPreviewCount(entity, plan.Strategy, scopedTenantId, totals);
-        }
-    }
-
-    private async Task<EntityPreviewCount> PreviewTpcEntityAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        string cohortSchema,
-        DateTimeOffset asOf,
-        PreviewWorkPlan plan,
-        Guid? scopedTenantId,
-        CancellationToken cancellationToken
-    )
-    {
-        var totals = TablePreviewTotals.Zero;
-        foreach (var target in plan.Entity.PhysicalTables)
-        {
-            var tableTotals = await PreviewSingleTableAsync(
-                    connection,
-                    transaction,
+        return PostgresBatchSweepEngine.ExecuteEntityAsync(
+            dbContextAccessor,
+            plan.Entity,
+            tenantId,
+            zeroTotals: TablePreviewTotals.Zero,
+            addTotals: static (acc, next) => acc.Add(next),
+            buildResult: (scopedTenantId, totals) =>
+                ToEntityPreviewCount(plan.Entity, plan.Strategy, scopedTenantId, totals),
+            executeSingleTableAsync: (dbContext, lease, target, tphFilter, scopedTenantId, ct) =>
+                PreviewSingleTableAsync(
+                    lease.Connection,
+                    GetCurrentTransaction(dbContext),
                     cohortSchema,
                     asOf,
                     plan,
                     target,
-                    tphFilter: null,
+                    tphFilter,
                     scopedTenantId,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-            totals = totals.Add(tableTotals);
-        }
-
-        return ToEntityPreviewCount(plan.Entity, plan.Strategy, scopedTenantId, totals);
+                    ct
+                ),
+            executeTptAsync: (dbContext, lease, scopedTenantId, ct) =>
+                PreviewTptEntityAsync(
+                    lease.Connection,
+                    GetCurrentTransaction(dbContext),
+                    cohortSchema,
+                    asOf,
+                    plan,
+                    scopedTenantId,
+                    ct
+                ),
+            cancellationToken
+        );
     }
 
     private Task<TablePreviewTotals> PreviewSingleTableAsync(
@@ -150,50 +81,28 @@ internal sealed class PostgresRetentionPreviewStore(
     )
     {
         var entity = plan.Entity;
-        var effectiveErasureFilter = plan.ErasureFilter;
-        if (effectiveErasureFilter is not null)
+        if (
+            !PostgresBatchSweepEngine.TryFilterErasureFilterForTarget(
+                entity,
+                target,
+                plan.ErasureFilter,
+                nameof(plan),
+                out var effectiveErasureFilter
+            )
+        )
         {
-            if (effectiveErasureFilter.SubjectColumns.Count == 0)
-            {
-                throw new ArgumentException(
-                    "ErasureFilter.SubjectColumns cannot be empty.",
-                    nameof(plan)
-                );
-            }
-
-            if (entity.MappingKind == EntityMappingKind.Tpc)
-            {
-                var matchingColumns = new List<ErasureSubjectColumnMetadata>(
-                    effectiveErasureFilter.SubjectColumns.Count
-                );
-                for (var i = 0; i < effectiveErasureFilter.SubjectColumns.Count; i++)
-                {
-                    var col = effectiveErasureFilter.SubjectColumns[i];
-                    if (
-                        (
-                            col.TableSchema ?? entity.Schema ?? string.Empty,
-                            col.TableName ?? entity.TableName ?? string.Empty
-                        ) == (target.Schema, target.TableName)
-                    )
-                    {
-                        matchingColumns.Add(col);
-                    }
-                }
-
-                if (matchingColumns.Count == 0)
-                {
-                    return Task.FromResult(TablePreviewTotals.Zero);
-                }
-
-                effectiveErasureFilter = effectiveErasureFilter with
-                {
-                    SubjectColumns = matchingColumns,
-                };
-            }
+            return Task.FromResult(TablePreviewTotals.Zero);
         }
 
         var rowSource = SweepRowSource.ForSingleTable(entity, target, tphFilter, scopedTenantId);
-        var (isEligibleSql, eligibilityParameter) = BuildSingleTableEligibility(plan, target);
+        var markerColumn = plan.MarkerPropertyName is not null
+            ? TptSqlPlanBuilder.ResolveTargetColumn(target, entity, plan.MarkerPropertyName)
+            : null;
+        var (isEligibleSql, eligibilityParameter) = BuildEligibility(
+            plan,
+            markerColumn,
+            markerAlias: "t"
+        );
 
         BlockingSqlClause? blockingClause = null;
         if (plan.Strategy == RetentionStrategy.Purge && plan.BlockingGraphs is { Count: > 0 })
@@ -266,7 +175,11 @@ internal sealed class PostgresRetentionPreviewStore(
             markerPropertyName: plan.MarkerPropertyName
         );
         var rowSource = SweepRowSource.ForTpt(entity, hierarchy, tptPlan);
-        var (isEligibleSql, eligibilityParameter) = BuildTptEligibility(plan, tptPlan);
+        var (isEligibleSql, eligibilityParameter) = BuildEligibility(
+            plan,
+            tptPlan.MarkerColumn,
+            tptPlan.MarkerAlias
+        );
 
         BlockingSqlClause? blockingClause = null;
         SortedSet<int>? blockingDescendants = null;
@@ -407,7 +320,7 @@ internal sealed class PostgresRetentionPreviewStore(
             }
         }
 
-        var descendantLeftJoinClause = BuildTptDescendantLeftJoinClause(
+        var descendantLeftJoinClause = PostgresBatchSweepEngine.BuildTptDescendantLeftJoinClause(
             rowSource,
             descendantIndices
         );
@@ -554,9 +467,13 @@ internal sealed class PostgresRetentionPreviewStore(
         );
     }
 
-    private static (string IsEligibleSql, NpgsqlParameter? Parameter) BuildSingleTableEligibility(
+    private static NpgsqlTransaction? GetCurrentTransaction(DbContext dbContext) =>
+        dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
+
+    private static (string IsEligibleSql, NpgsqlParameter? Parameter) BuildEligibility(
         PreviewWorkPlan plan,
-        PhysicalTableTarget target
+        ColumnMetadata? markerColumn,
+        string? markerAlias
     )
     {
         switch (plan.Strategy)
@@ -566,61 +483,25 @@ internal sealed class PostgresRetentionPreviewStore(
 
             case RetentionStrategy.SoftDelete:
             {
-                var markerColumn = TptSqlPlanBuilder.ResolveTargetColumn(
-                    target,
-                    plan.Entity,
-                    plan.MarkerPropertyName!
-                );
-                var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(
-                    markerColumn,
-                    tableAlias: "t"
-                );
-                return ($"COALESCE(({notSoftDeleted.Sql}), FALSE)", notSoftDeleted.Parameter);
-            }
-
-            case RetentionStrategy.Anonymise:
-            {
-                var anonymisedAtColumn = TptSqlPlanBuilder.ResolveTargetColumn(
-                    target,
-                    plan.Entity,
-                    plan.MarkerPropertyName!
-                );
-                var quoted = CohortHoldGuardSql.QuoteIdentifier(anonymisedAtColumn.ColumnName);
-                return ($"(t.{quoted} IS NULL)", null);
-            }
-
-            default:
-                throw new InvalidOperationException(
-                    $"Unsupported retention strategy '{plan.Strategy}'."
-                );
-        }
-    }
-
-    private static (string IsEligibleSql, NpgsqlParameter? Parameter) BuildTptEligibility(
-        PreviewWorkPlan plan,
-        TptSqlPlan tptPlan
-    )
-    {
-        switch (plan.Strategy)
-        {
-            case RetentionStrategy.Purge:
-                return ("TRUE", null);
-
-            case RetentionStrategy.SoftDelete:
-            {
-                var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(
-                    tptPlan.MarkerColumn!,
-                    tableAlias: tptPlan.MarkerAlias
-                );
-                return ($"COALESCE(({notSoftDeleted.Sql}), FALSE)", notSoftDeleted.Parameter);
-            }
-
-            case RetentionStrategy.Anonymise:
-            {
-                var markerExpr = tptPlan.MarkerExpr
+                var column = markerColumn
                     ?? throw new InvalidOperationException(
                         $"Property '{plan.MarkerPropertyName}' is not mapped on entity '{plan.Entity.EntityType.Name}'."
                     );
+                var notSoftDeleted = ColumnAssignmentSql.BuildNotSoftDeletedPredicate(
+                    column,
+                    tableAlias: markerAlias
+                );
+                return ($"COALESCE(({notSoftDeleted.Sql}), FALSE)", notSoftDeleted.Parameter);
+            }
+
+            case RetentionStrategy.Anonymise:
+            {
+                var column = markerColumn
+                    ?? throw new InvalidOperationException(
+                        $"Property '{plan.MarkerPropertyName}' is not mapped on entity '{plan.Entity.EntityType.Name}'."
+                    );
+                var quoted = CohortHoldGuardSql.QuoteIdentifier(column.ColumnName);
+                var markerExpr = markerAlias is not null ? $"{markerAlias}.{quoted}" : quoted;
                 return ($"({markerExpr} IS NULL)", null);
             }
 
@@ -629,34 +510,6 @@ internal sealed class PostgresRetentionPreviewStore(
                     $"Unsupported retention strategy '{plan.Strategy}'."
                 );
         }
-    }
-
-    private static string BuildTptDescendantLeftJoinClause(
-        SweepRowSource rowSource,
-        SortedSet<int>? descendantIndices
-    )
-    {
-        if (descendantIndices is not { Count: > 0 } || rowSource.TptHierarchy is not { } hierarchy)
-        {
-            return string.Empty;
-        }
-
-        var joins = new List<string>(descendantIndices.Count);
-        foreach (var descIdx in descendantIndices)
-        {
-            var desc = hierarchy.OwnedDescendantTables[descIdx];
-            var alias = $"d{descIdx.ToString(CultureInfo.InvariantCulture)}";
-            var joinCond = TptSqlPlanBuilder.BuildTptPkJoin(
-                alias,
-                desc.PrimaryKeyColumns,
-                rowSource.QuotedPkOnT
-            );
-            joins.Add(
-                $"LEFT JOIN {PostgresBatchSweepEngine.QualifyTable(desc.Schema, desc.TableName)} {alias} ON {joinCond}"
-            );
-        }
-
-        return string.Join("\n", joins);
     }
 
     private static PreviewWorkPlan UnpackWorkItem(RetentionWorkItem item) =>
@@ -696,24 +549,6 @@ internal sealed class PostgresRetentionPreviewStore(
                 $"Unsupported retention work item '{item.GetType().FullName}'."
             ),
         };
-
-    private static EntityPreviewCount ZeroCount(
-        RetainedEntityMetadata entity,
-        RetentionStrategy strategy,
-        Guid? scopedTenantId
-    ) =>
-        new(
-            EntityType: entity.EntityType,
-            Category: entity.Category,
-            TenantId: scopedTenantId,
-            Strategy: strategy,
-            WouldAffect: 0,
-            HeldCount: 0,
-            CurrentlyBlockedCount: 0,
-            SkippedCount: 0,
-            NullAnchorCount: 0,
-            RetainedCount: 0
-        );
 
     private static EntityPreviewCount ToEntityPreviewCount(
         RetainedEntityMetadata entity,

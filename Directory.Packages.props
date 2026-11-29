@@ -16,6 +16,7 @@
         <PackageVersion Include="Npgsql" Version="10.0.4" />
         <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
         <PackageVersion Include="NSubstitute" Version="6.2.0" />
+        <PackageVersion Include="System.CommandLine" Version="2.0.15" />
         <PackageVersion Include="Testcontainers.PostgreSql" Version="4.17.0" />
         <PackageVersion Include="TngTech.ArchUnitNET.xUnit" Version="0.13.4" />
         <PackageVersion Include="xunit" Version="2.9.3" />

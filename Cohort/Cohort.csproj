@@ -19,6 +19,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="Cohort.Cli" />
         <InternalsVisibleTo Include="Cohort.Tests" />
     </ItemGroup>
 </Project>

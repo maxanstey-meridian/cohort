@@ -11,6 +11,12 @@ using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLea
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
+/// <summary>
+/// Verifies PostgreSQL server version, Cohort schema tables, and hold-guard triggers on first use.
+/// Intentionally auto-installs missing hold-guard functions and triggers at runtime (under an
+/// advisory lock) in addition to the migration API so hosts get zero-config safety and newly
+/// attached leaf partitions (<c>ATTACH PARTITION</c>) are guarded automatically.
+/// </summary>
 internal sealed class PostgresCohortReadiness(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,

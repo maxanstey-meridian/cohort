@@ -7,6 +7,11 @@ using Cohort.Modules.Retention.Application.Ports;
 
 namespace Cohort.Modules.Retention.Application;
 
+/// <summary>
+/// Validates anonymisation markers, update hooks, and value-factory registrations for an entity
+/// and builds an <see cref="AnonymiseEntityWorkItem"/> shared by both sweeps and data-subject
+/// erasure.
+/// </summary>
 internal static class AnonymiseWorkItemBuilder
 {
     internal static bool TryBuild(

@@ -22,6 +22,13 @@ internal sealed record PlannedHostDeleteCascadeGraph(
     IReadOnlyList<PlannedHostDeleteCascadeDescendant> Descendants
 );
 
+/// <summary>
+/// Plans the partition-root-keyed <c>ON DELETE CASCADE</c> reachability graph from a host-deleted
+/// target table to retained descendants (including cycles, self-references, and unmarked
+/// intermediates). Exists alongside database <c>CH001</c> hold triggers because triggers cannot
+/// evaluate dynamic <c>LegalMin</c> rules from
+/// <see cref="Cohort.Application.IRetentionRuleProvider"/>.
+/// </summary>
 internal static class HostDeleteCascadePlanner
 {
     internal static IReadOnlyDictionary<Guid, IReadOnlyList<PlannedHostDeleteCascadeGraph>> Plan(

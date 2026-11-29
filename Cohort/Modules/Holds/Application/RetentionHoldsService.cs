@@ -6,6 +6,11 @@ using Cohort.Modules.Registry.Contracts;
 
 namespace Cohort.Modules.Holds.Application;
 
+/// <summary>
+/// Application service implementing <see cref="IRetentionHolds"/>: validates tenancy and hold
+/// requests, ensures readiness, and delegates per-row hold placement and tenant-scoped removal to
+/// the hold store inside <see cref="IRetentionExecutionScope"/>.
+/// </summary>
 internal sealed class RetentionHoldsService(
     ICohortReadiness readiness,
     IHoldStore holdStore,

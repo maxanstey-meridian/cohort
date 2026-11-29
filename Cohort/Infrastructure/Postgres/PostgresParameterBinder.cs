@@ -7,6 +7,13 @@ using NpgsqlTypes;
 
 namespace Cohort.Infrastructure.Postgres;
 
+/// <summary>
+/// Binds typed Npgsql parameters and converts PostgreSQL reader values back to CLR/model types
+/// across value converters, temporal kinds, arrays, and cross-type erasure subjects. Intentionally
+/// does not delegate blindly to EF Core's <c>RelationalTypeMapping.CreateParameter</c> because
+/// several Cohort call sites already hold provider-converted values (which EF's mapper would
+/// double-convert) and require explicit <see cref="DateTimeKind"/> normalization.
+/// </summary>
 internal static class PostgresParameterBinder
 {
     internal static bool TryCoerceTemporalValue(

@@ -7,6 +7,13 @@ using Cohort.Modules.Retention.Domain;
 
 namespace Cohort.Modules.Retention.Application;
 
+/// <summary>
+/// Application service implementing <see cref="Cohort.Application.IRetentionErasure"/>: selects
+/// retained entities matching an <c>[ErasureSubject]</c> kind, overrides soft delete to strict
+/// purge or anonymise, enforces positive <c>LegalMin</c>, holds, and unsafe FKs, and delegates to
+/// <see cref="RetentionRunPipeline"/> with count-only ledger logging (zero
+/// <c>retention_run_rows</c>).
+/// </summary>
 internal sealed class RetentionErasureService(
     ICohortReadiness readiness,
     RetentionRunPipeline runPipeline,

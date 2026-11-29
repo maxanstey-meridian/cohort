@@ -13,6 +13,11 @@ using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+/// <summary>
+/// PostgreSQL batch store for <see cref="Cohort.Domain.RetentionStrategy.Anonymise"/>: applies
+/// built-in redactions, static and per-row <see cref="Cohort.Application.IAnonymiseValueFactory"/>
+/// values, <c>AnonymisedAt</c> stamps, and optional update hooks atomically in one <c>UPDATE</c>.
+/// </summary>
 internal sealed class PostgresAnonymiseBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,

@@ -10,6 +10,11 @@ using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+/// <summary>
+/// Writes run lifecycle rows (<c>retention_runs</c>) and per-entity summary counts
+/// (<c>retention_run_entity_summaries</c>) to PostgreSQL, auto-committing single-row writes when
+/// no caller transaction is active and enlisting via savepoints when one is.
+/// </summary>
 internal sealed class PostgresRetentionRunLedger(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options

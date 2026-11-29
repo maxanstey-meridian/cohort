@@ -39,6 +39,10 @@ internal sealed record TptSqlPlan(
             : null;
 }
 
+/// <summary>
+/// Builds table-per-type (TPT) join plans, table alias maps, and subtype-exclusion predicates
+/// across base, ancestor, and owned descendant tables for sweeps, erasure, and host deletes.
+/// </summary>
 internal static class TptSqlPlanBuilder
 {
     internal static TptSqlPlan BuildTptSqlPlan(

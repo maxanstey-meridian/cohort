@@ -8,6 +8,11 @@ using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
+/// <summary>
+/// Validates Cohort options, provider configuration, EF Core entity mappings, and marker
+/// attributes up front, collecting every startup refusal into a single
+/// <see cref="CohortReadinessException"/> before any data is touched.
+/// </summary>
 internal static class CohortReadinessValidator
 {
     internal const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";

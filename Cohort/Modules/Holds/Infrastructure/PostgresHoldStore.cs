@@ -12,6 +12,11 @@ using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLea
 
 namespace Cohort.Modules.Holds.Infrastructure;
 
+/// <summary>
+/// PostgreSQL adapter for placing and removing per-row legal holds: locks the target row via
+/// <see cref="PostgresRowLocatorSql"/> before inserting into <c>retention_holds</c> and enforces
+/// tenant-scoped removal in multi-tenant hosts.
+/// </summary>
 internal sealed class PostgresHoldStore(
     ICohortDbContextAccessor dbContextAccessor,
     IRetentionExecutionScope executionScope,

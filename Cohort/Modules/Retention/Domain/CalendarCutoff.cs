@@ -2,6 +2,11 @@ using Cohort.Domain;
 
 namespace Cohort.Modules.Retention.Domain;
 
+/// <summary>
+/// Single domain authority for inclusive calendar cutoff calculations in
+/// <see cref="Cohort.Hosting.CohortOptions.TimeZone"/>: subtracts years, months (clamped to
+/// month-end), then days, resolving DST gaps and ambiguous fall-back hours consistently.
+/// </summary>
 internal static class CalendarCutoff
 {
     internal static DateTimeOffset Compute(

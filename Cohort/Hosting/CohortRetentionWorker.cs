@@ -10,6 +10,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Cohort.Hosting;
 
+/// <summary>
+/// Thin Cronos-scheduled background service that runs periodic retention sweeps over active
+/// tenants (plus a conditional tenantless pass in multi-tenant hosts). Intentionally omits
+/// distributed locks, leader election, and catch-up replay: concurrent pods rely on PostgreSQL
+/// row locks (<c>FOR UPDATE SKIP LOCKED</c>) and idempotent batch sweeps
+/// (<c>ruling-worker-thin</c>).
+/// </summary>
 internal sealed class CohortRetentionWorker : BackgroundService
 {
     // Task.Delay caps timers at uint.MaxValue - 1 milliseconds (~49.7 days); 45-day chunks

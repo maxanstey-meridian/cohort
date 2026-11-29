@@ -12,6 +12,11 @@ internal sealed record BuiltSetClause(string SetSql, IReadOnlyList<NpgsqlParamet
 
 internal sealed record SqlPredicateClause(string Sql, NpgsqlParameter? Parameter);
 
+/// <summary>
+/// Translates host-configured soft-delete and anonymise
+/// <see cref="Cohort.Domain.ColumnAssignment"/> operations (<c>Set</c> and <c>Increment</c>) and
+/// already-soft-deleted predicates into parameterized PostgreSQL SQL clauses.
+/// </summary>
 internal static class ColumnAssignmentSql
 {
     internal static BuiltSetClause BuildSetClause(

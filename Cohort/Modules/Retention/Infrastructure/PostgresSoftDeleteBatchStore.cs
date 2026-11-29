@@ -8,6 +8,12 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+/// <summary>
+/// PostgreSQL batch store for <see cref="Cohort.Domain.RetentionStrategy.SoftDelete"/>: skips
+/// already-soft-deleted rows, applies host-configured
+/// <see cref="Cohort.Application.ISoftDeleteWriter"/> assignments via <c>UPDATE ... RETURNING</c>,
+/// and runs in-transaction retirement steps.
+/// </summary>
 internal sealed class PostgresSoftDeleteBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,

@@ -7,6 +7,12 @@ using Cohort.Modules.Retention.Domain;
 
 namespace Cohort.Modules.Retention.Application;
 
+/// <summary>
+/// Application service implementing <see cref="Cohort.Application.IHostDeleteGuard"/>: validates
+/// target rows, resolves per-tenant <c>LegalMin</c> rules inside
+/// <see cref="Cohort.Application.IRetentionExecutionScope"/>, and coordinates locking and
+/// protection checks before permitting the host's delete action to execute.
+/// </summary>
 internal sealed class HostDeleteGuardService(
     ICohortReadiness readiness,
     IForeignKeyGraphReader foreignKeyGraphReader,

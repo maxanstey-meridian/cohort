@@ -6,6 +6,11 @@ using Npgsql;
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
+/// <summary>
+/// Reads PostgreSQL's live <c>pg_constraint</c> catalog (including partition-root normalization)
+/// per run so foreign-key ordering and blocking reflect the actual database schema, including
+/// constraints added outside EF Core.
+/// </summary>
 internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbContextAccessor)
     : IForeignKeyGraphReader
 {

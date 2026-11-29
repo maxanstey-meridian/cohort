@@ -2,6 +2,11 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace Cohort.Hosting;
 
+/// <summary>
+/// Resolves IANA or Windows time-zone identifiers configured in
+/// <see cref="CohortOptions.TimeZone"/> consistently across sweeps, erasure, host deletes, and
+/// the background worker.
+/// </summary>
 internal static class CohortTimeZone
 {
     internal static bool TryResolve(

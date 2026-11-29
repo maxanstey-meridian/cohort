@@ -4,6 +4,11 @@ using Npgsql;
 
 namespace Cohort.Infrastructure.Postgres;
 
+/// <summary>
+/// Acquires an open <see cref="Npgsql.NpgsqlConnection"/> from the host <c>DbContext</c> and
+/// enforces the connection-lifetime invariant: Cohort closes the connection on disposal if and only
+/// if Cohort opened it, leaving caller-opened connections untouched.
+/// </summary>
 internal sealed class CohortConnectionLease : IAsyncDisposable
 {
     private readonly DbContext _dbContext;

@@ -2,6 +2,12 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Cohort.Infrastructure.Postgres;
 
+/// <summary>
+/// Temporarily enlists the host <c>DbContext</c> into Cohort's active
+/// <see cref="PostgresUnitOfWork"/> transaction so host retirement steps can call
+/// <c>SaveChangesAsync</c> (for example, writing outbox messages) atomically with the retiring
+/// batch.
+/// </summary>
 internal sealed class DbContextTransactionEnlistment : IAsyncDisposable
 {
     private readonly DbContext _dbContext;

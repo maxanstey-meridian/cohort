@@ -8,6 +8,12 @@ using Cohort.Modules.Retention.Domain;
 
 namespace Cohort.Modules.Retention.Application;
 
+/// <summary>
+/// Application service implementing <see cref="Cohort.Application.IRetentionSweep"/>: resolves
+/// retention rules per category inside
+/// <see cref="Cohort.Application.IRetentionExecutionScope"/>, computes calendar cutoffs, and
+/// delegates batched retirement to <see cref="RetentionRunPipeline"/>.
+/// </summary>
 internal sealed class RetentionSweepService(
     ICohortReadiness readiness,
     RetentionRunPipeline runPipeline,

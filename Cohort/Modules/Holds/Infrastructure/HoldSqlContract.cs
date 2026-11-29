@@ -3,6 +3,10 @@ using Cohort.Modules.Holds.Contracts;
 
 namespace Cohort.Modules.Holds.Infrastructure;
 
+/// <summary>
+/// Publishes the SQL predicate fragments that test whether a retained row has an active, unexpired
+/// hold, keeping the <c>retention_holds</c> table schema encapsulated inside the Holds module.
+/// </summary>
 internal sealed class HoldSqlContract : IHoldSqlContract
 {
     public string QualifiedHoldsTable(string cohortSchema)

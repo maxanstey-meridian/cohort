@@ -12,6 +12,12 @@ internal sealed record BlockingSqlClause(
     IReadOnlyList<NpgsqlParameter> Parameters
 );
 
+/// <summary>
+/// Generates <c>EXISTS</c> blocking predicates and intermediate <c>FOR UPDATE</c> lock statements
+/// for <c>Purge</c> sweeps so parent rows referenced by surviving children across <c>CASCADE</c>,
+/// <c>RESTRICT</c>, and <c>NO ACTION</c> foreign keys are blocked rather than causing FK errors or
+/// wiping retained children.
+/// </summary>
 internal static class ForeignKeyBlockingSql
 {
     internal static BlockingSqlClause BuildPredicate(

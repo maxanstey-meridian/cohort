@@ -36,6 +36,13 @@ internal sealed class TypedRetentionStepExecutor<TEntity, TStep>(TStep step)
 
 internal sealed record LoadedRetentionEntity(string RecordKey, object Entity);
 
+/// <summary>
+/// Loads pre-mutation EF Core entities for confirmed retiring rows and invokes registered
+/// <see cref="IRetentionStep{TEntity}"/> instances inside the batch transaction. Pre-mutation
+/// loading is required so steps on purged or anonymised rows still see original column values
+/// (such as blob keys for outbox messages), and composite-key batches over 100 rows are pre-sorted
+/// in PostgreSQL via <c>unnest</c> under each column's actual catalog collation.
+/// </summary>
 internal sealed class RetentionStepBatchExecutor
 {
     private const int CompositePkChunkSize = 100;

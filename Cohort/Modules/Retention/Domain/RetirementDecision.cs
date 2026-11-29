@@ -11,6 +11,11 @@ internal enum RetirementOutcome
     Held,
 }
 
+/// <summary>
+/// Pure domain decider for row retirement eligibility (<c>RET-001</c>). Intentionally has no
+/// production caller because sweeps evaluate eligibility directly in PostgreSQL SQL; kept in
+/// Domain so parity tests pin the SQL predicates against one authoritative C# reference.
+/// </summary>
 internal static class RetirementDecision
 {
     internal static RetirementOutcome Evaluate(

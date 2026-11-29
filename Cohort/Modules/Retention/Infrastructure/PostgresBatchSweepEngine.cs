@@ -178,6 +178,14 @@ internal sealed record SweepRowSource(
         );
 }
 
+/// <summary>
+/// Shared keyset-paginated batch engine used by Purge, SoftDelete, Anonymise, and Erasure.
+/// Deliberately splits locking (<c>FOR UPDATE SKIP LOCKED</c>) from classification/mutation into
+/// separate statements so <c>READ COMMITTED</c> takes a fresh snapshot and sees concurrent holds
+/// committed before locking; keeps <c>(tableoid, ctid)</c> row identity for plain and partitioned
+/// tables (<c>RET-002</c>) separate from TPT primary-key <c>VALUES</c> updates, and retries TPT
+/// batches via savepoint narrowing if a host <c>BEFORE</c> trigger vetoes a row mid-hierarchy.
+/// </summary>
 internal static class PostgresBatchSweepEngine
 {
     internal const int MaxParametersPerValuesMutationStatement = 30000;

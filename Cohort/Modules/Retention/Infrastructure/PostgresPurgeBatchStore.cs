@@ -12,6 +12,11 @@ using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+/// <summary>
+/// PostgreSQL batch store for <see cref="Cohort.Domain.RetentionStrategy.Purge"/>: coordinates
+/// intermediate FK locks, hold/FK classification, pre-mutation step loading, and <c>DELETE ...
+/// RETURNING</c> across plain, TPH, TPT, TPC, and partitioned tables.
+/// </summary>
 internal sealed class PostgresPurgeBatchStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,

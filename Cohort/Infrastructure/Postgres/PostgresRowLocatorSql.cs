@@ -14,6 +14,11 @@ internal sealed record TptAncestorsAndExclusions(
     ColumnMetadata? TenantColumn
 );
 
+/// <summary>
+/// Shared SQL builder for locating and locking individual retained rows by primary key across
+/// Plain, TPH, TPT, TPC, and partitioned mappings, reused by both legal holds and the host-delete
+/// guard so row-targeting logic lives in one place below both modules.
+/// </summary>
 internal static class PostgresRowLocatorSql
 {
     internal static string QualifyTable(string schema, string table) =>

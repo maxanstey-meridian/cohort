@@ -32,6 +32,11 @@ internal sealed record SoftDeleteRetentionWorkItem(SoftDeleteEntityWorkItem Work
 internal sealed record AnonymiseRetentionWorkItem(AnonymiseEntityWorkItem WorkItem)
     : RetentionWorkItem(WorkItem.Entity);
 
+/// <summary>
+/// Shared execution pipeline for both scheduled sweeps and data-subject erasure: resolves tenancy
+/// scope, reads the live foreign-key graph when needed, orders entities child-first, dispatches
+/// each strategy store, and records run lifecycle and per-entity summaries in the run ledger.
+/// </summary>
 internal sealed partial class RetentionRunPipeline(
     IForeignKeyGraphReader foreignKeyGraphReader,
     IRetentionRunLedger ledger,

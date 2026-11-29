@@ -11,6 +11,10 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
+/// <summary>
+/// Projects EF Core's <see cref="IModel"/> into Cohort's immutable table, column, key, anchor,
+/// tenant, discriminator, anonymise, and erasure-subject metadata consumed by SQL builders.
+/// </summary>
 // TODO(v1.1): Smell — this class walks EF Core's logical IEntityType inheritance trees (BaseType,
 // GetDerivedTypes, GetMappingStrategy, and StoreObjectIdentifier.Table) by hand instead of reading
 // EF Core's pre-computed relational model via IEntityType.GetTableMappings() and

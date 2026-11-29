@@ -2,6 +2,12 @@ using Cohort.Modules.Registry.Contracts;
 
 namespace Cohort.Modules.Registry.Application;
 
+/// <summary>
+/// Pure foreign-key graph planner that computes child-first retirement order and blocking
+/// <c>ON DELETE</c> paths from PostgreSQL's live <c>pg_constraint</c> edges. Uses Tarjan
+/// strongly-connected-components cycle breaking so acyclic parent chains below a cycle are swept
+/// after the cycle rather than stalling across multiple runs.
+/// </summary>
 internal static class ForeignKeyGraphPlanner
 {
     internal static ForeignKeyGraph Build(

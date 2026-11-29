@@ -13,6 +13,13 @@ using NpgsqlTypes;
 
 namespace Cohort.Modules.Retention.Infrastructure;
 
+/// <summary>
+/// PostgreSQL adapter for <see cref="Cohort.Application.IHostDeleteGuard"/>: locks target rows
+/// and cascade-reachable retained descendants via a recursive graph CTE, checks active holds and
+/// per-tenant <c>LegalMin</c> protection (including wrong-tenant checks), and runs the host's
+/// delete action only when unprotected, mapping any <c>CH001</c> trigger error to
+/// <c>HostDeleteOutcome.Protected</c>.
+/// </summary>
 internal sealed class PostgresHostDeleteGuardStore(
     ICohortDbContextAccessor dbContextAccessor,
     CohortOptions options,

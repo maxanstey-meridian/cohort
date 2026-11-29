@@ -6,6 +6,13 @@ using DataIsolationLevel = System.Data.IsolationLevel;
 
 namespace Cohort.Infrastructure.Postgres;
 
+/// <summary>
+/// Manages one PostgreSQL transaction boundary for Cohort work: opens an owned
+/// <c>READ COMMITTED</c> transaction when idle, or enlists inside an active caller transaction
+/// (EF <c>BeginTransaction</c>, <c>UseTransaction</c>, <c>TransactionScope</c>, raw
+/// <c>NpgsqlTransaction</c>, or raw SQL <c>BEGIN</c>) via savepoints while restoring
+/// <c>lock_timeout</c> on exit.
+/// </summary>
 internal sealed class PostgresUnitOfWork : IAsyncDisposable
 {
     private readonly NpgsqlTransaction? _ownedTransaction;

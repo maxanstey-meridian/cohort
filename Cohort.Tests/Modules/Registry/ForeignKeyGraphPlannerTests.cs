@@ -1523,6 +1523,75 @@ public sealed class ForeignKeyGraphPlannerTests
         blockingGraph.RestrictTerminals.Should().BeEmpty();
     }
 
+    [Fact]
+    public void Self_referencing_partial_tph_target_marks_target_as_cascade_intermediate_while_full_table_owner_does_not()
+    {
+        var partialTph = Entity(_idA, "public", "tph_nodes", matchesAllRows: false);
+        var fullTable = Entity(_idB, "public", "full_nodes", matchesAllRows: true);
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tph_self",
+                "public",
+                "tph_nodes",
+                ["parent_node_id"],
+                "public",
+                "tph_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_tph_restrict",
+                "public",
+                "tph_blockers",
+                ["node_id"],
+                "public",
+                "tph_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                3,
+                "fk_full_self",
+                "public",
+                "full_nodes",
+                ["parent_node_id"],
+                "public",
+                "full_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([partialTph, fullTable], edges);
+
+        var partialGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        partialGraph.HasCascadeIntermediates.Should().BeTrue();
+        partialGraph.IsTargetCascadeIntermediate().Should().BeTrue();
+        partialGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e =>
+                e.FromNodeId == partialGraph.TargetNodeId
+                && e.ToNodeId == partialGraph.TargetNodeId
+                && e.Hop.IsSelfReference
+            );
+        partialGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => t.NodeId == partialGraph.TargetNodeId && !t.MatchesAllRows);
+        partialGraph
+            .RestrictTerminals.Should()
+            .ContainSingle(r =>
+                r.FromNodeId == partialGraph.TargetNodeId && r.Hop.ChildTable == "tph_blockers"
+            );
+
+        var fullGraph = graph.EntityPlans[_idB].BlockingGraphs.Should().ContainSingle().Subject;
+        fullGraph.HasCascadeIntermediates.Should().BeFalse();
+        fullGraph.IsTargetCascadeIntermediate().Should().BeFalse();
+    }
+
     private static ColumnMetadata PkCol() => new("id", typeof(Guid), "uuid", null);
 
     private static ColumnMetadata AnchorCol() =>

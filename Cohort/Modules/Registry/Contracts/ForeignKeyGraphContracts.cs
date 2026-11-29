@@ -236,8 +236,55 @@ internal sealed record BlockingForeignKeyGraph(
                 }
             }
 
+            return IsTargetCascadeIntermediate();
+        }
+    }
+
+    internal bool IsTargetCascadeIntermediate()
+    {
+        for (var i = 0; i < RetainedTerminals.Count; i++)
+        {
+            if (RetainedTerminals[i].NodeId == TargetNodeId && RetainedTerminals[i].MatchesAllRows)
+            {
+                return false;
+            }
+        }
+
+        var targetEnteredByCascade = false;
+        var targetHasOutgoingEdge = false;
+        for (var i = 0; i < CascadeEdges.Count; i++)
+        {
+            var edge = CascadeEdges[i];
+            if (edge.ToNodeId == TargetNodeId)
+            {
+                targetEnteredByCascade = true;
+            }
+
+            if (edge.FromNodeId == TargetNodeId)
+            {
+                targetHasOutgoingEdge = true;
+            }
+        }
+
+        if (!targetEnteredByCascade)
+        {
             return false;
         }
+
+        if (targetHasOutgoingEdge)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < RestrictTerminals.Count; i++)
+        {
+            if (RestrictTerminals[i].FromNodeId == TargetNodeId)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 

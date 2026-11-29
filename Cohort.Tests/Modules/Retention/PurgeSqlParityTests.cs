@@ -3737,6 +3737,112 @@ public sealed class PurgeSqlParityTests(
     }
 
     [Fact]
+    public async Task Self_referencing_partial_tph_target_blocks_retained_grandchild_and_restrict_child_through_unmarked_child_and_purges_unmarked_chain()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<SelfRefPartialTphParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-srptph-parent", rule),
+                ("parity-srptph-retained", rule)
+            ),
+            options => options.SingleTenant(),
+            clock: new FakeTimeProvider(asOf)
+        );
+
+        // Add a RESTRICT child referencing parity_srptph_nodes and three self-referencing chains
+        // rooted at due retained rows in parity_srptph_nodes:
+        //   1 (retained, due) -> 2 (unmarked) -> 3 (retained, not due): must block 1, leave 3.
+        //   10 (retained, due) -> 11 (unmarked) -> 100 (RESTRICT child): must block 10, no 23503.
+        //   20 (retained, due) -> 21 (unmarked) -> 22 (unmarked): must purge 20 cleanly.
+        await ExecuteSqlAsync(
+            host.Database.MigratorConnectionString,
+            """
+            CREATE TABLE public.parity_srptph_restricts (
+                "Id" integer PRIMARY KEY,
+                "NodeId" integer NOT NULL
+                    REFERENCES public.parity_srptph_nodes ("Id") ON DELETE RESTRICT
+            );
+            INSERT INTO public.parity_srptph_nodes ("Id", "ParentId", "ParentNodeId", "Kind", "Anchor")
+            VALUES (1, NULL, NULL, 'retained', '2026-06-01T00:00:00Z'),
+                   (2, NULL, 1, 'unmarked', '2026-06-01T00:00:00Z'),
+                   (3, NULL, 2, 'retained', '2026-06-28T00:00:00Z'),
+                   (10, NULL, NULL, 'retained', '2026-06-01T00:00:00Z'),
+                   (11, NULL, 10, 'unmarked', '2026-06-01T00:00:00Z'),
+                   (20, NULL, NULL, 'retained', '2026-06-01T00:00:00Z'),
+                   (21, NULL, 20, 'unmarked', '2026-06-01T00:00:00Z'),
+                   (22, NULL, 21, 'unmarked', '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_srptph_restricts ("Id", "NodeId")
+            VALUES (100, 11);
+            """
+        );
+
+        // Verify CollectIntermediateNodeIds includes TargetNodeId for the self-referencing
+        // partial-TPH target so Fixpoint FOR UPDATE locking pins cascaded unmarked rows.
+        var graph = new BlockingForeignKeyGraph(
+            "public",
+            "parity_srptph_nodes",
+            [("public", "parity_srptph_nodes")],
+            TargetNodeId: 0,
+            CascadeEdges:
+            [
+                new CascadeGraphEdge(
+                    0,
+                    0,
+                    new CascadePathHop(
+                        "public",
+                        "parity_srptph_nodes",
+                        ["ParentNodeId"],
+                        "public",
+                        "parity_srptph_nodes",
+                        ["Id"],
+                        IsSelfReference: true
+                    )
+                ),
+            ],
+            RetainedTerminals:
+            [
+                new BlockingRetainedNode(
+                    0,
+                    MatchesAllRows: false,
+                    [
+                        new TphFilterMetadata(
+                            new ColumnMetadata("Kind", typeof(string), "text", null),
+                            MatchesAllRows: false,
+                            ["retained"]
+                        ),
+                    ]
+                ),
+            ],
+            RestrictTerminals: []
+        );
+        ForeignKeyBlockingSql.CollectIntermediateNodeIds(graph).Should().Equal(0);
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        result.EntityFailures.Should().BeEmpty();
+        var retainedCount = SingleCount<SelfRefPartialTphRetainedNode>(result);
+        retainedCount.Affected.Should().Be(1);
+        retainedCount.BlockedCount.Should().Be(2);
+
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_srptph_nodes",
+            1,
+            2,
+            3,
+            10,
+            11
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_srptph_restricts",
+            100
+        );
+    }
+
+    [Fact]
     public async Task Concurrent_child_insert_under_depth_2_cyclic_intermediate_and_parent_purge_under_read_committed_never_cascades_over_committed_retained_child()
     {
         // Invariant: A Purge sweep under READ COMMITTED never deletes a parent row if a concurrent

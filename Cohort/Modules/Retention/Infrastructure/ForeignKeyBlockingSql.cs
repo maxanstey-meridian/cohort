@@ -108,6 +108,11 @@ internal static class ForeignKeyBlockingSql
             }
         }
 
+        if (graph.IsTargetCascadeIntermediate())
+        {
+            intermediateNodeIds.Add(graph.TargetNodeId);
+        }
+
         return intermediateNodeIds;
     }
 

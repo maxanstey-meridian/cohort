@@ -65,6 +65,18 @@ file static class Discoverer
 
     public static string ResolveRepoRoot(string[] cliArgs)
     {
+        var envRoot = Environment.GetEnvironmentVariable("COHORT_REPO_ROOT");
+        if (!string.IsNullOrWhiteSpace(envRoot))
+        {
+            var fullEnvRoot = Path.GetFullPath(envRoot);
+            if (!Directory.Exists(fullEnvRoot))
+            {
+                throw new DiscoveryException($"COHORT_REPO_ROOT does not exist: '{fullEnvRoot}'.");
+            }
+
+            return fullEnvRoot;
+        }
+
         if (cliArgs.Length > 0 && !string.IsNullOrWhiteSpace(cliArgs[0]))
         {
             var fromArg = WalkUpForSolution(cliArgs[0]);
@@ -82,7 +94,7 @@ file static class Discoverer
 
         throw new DiscoveryException(
             "Could not locate repository root containing Cohort.slnx. "
-                + "Run from inside the repository or pass the repository root as an argument."
+                + "Set COHORT_REPO_ROOT or run from inside the repository."
         );
     }
 
@@ -749,6 +761,7 @@ file static class Discoverer
 
     private static void ValidateRows(List<OracleRow> rows, HashSet<string> canonicalSlices)
     {
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         var normalizedOwners = new Dictionary<string, string>(StringComparer.Ordinal);
         var sliceCounts = canonicalSlices.ToDictionary(
             static slice => slice,
@@ -773,6 +786,11 @@ file static class Discoverer
             }
 
             sliceCounts[row.Slice] = currentCount + 1;
+
+            if (!seenIds.Add(row.Id))
+            {
+                throw new DiscoveryException($"Duplicate row ID '{row.Id}' ({row.Where}).");
+            }
 
             var normalized = NormalizeLedgerId(row.Id);
             if (!normalizedOwners.TryAdd(normalized, row.Id))

@@ -11,6 +11,11 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Cohort.Modules.Registry.Infrastructure;
 
+// TODO(v1.1): Smell — this class walks EF Core's logical IEntityType inheritance trees (BaseType,
+// GetDerivedTypes, GetMappingStrategy, and StoreObjectIdentifier.Table) by hand instead of reading
+// EF Core's pre-computed relational model via IEntityType.GetTableMappings() and
+// IModel.GetRelationalModel(). Leaving as-is for v1.0 because all 164 oracle and 507 Layer B cases
+// are green; simplify onto GetTableMappings() / GetRelationalModel() in v1.1.
 internal sealed class EfRetentionRegistry : IRetentionRegistry
 {
     private static readonly HashSet<Type> _cohortInternalEntityTypes =

@@ -1332,7 +1332,7 @@ public sealed class PurgeSqlParityTests(
         }
 
         // 3. TPT multi-hop intermediate locks across owning, ancestor, and owned descendant
-        // tables (ExecuteTptBatchAsync + ForeignKeyBlockingSql.BuildIntermediateLockStatements).
+        // tables (ExecuteTptEntityAsync + PostgresCascadeWalkSql.LockReachableRowsToFixpointAsync).
         await using (
             var baseHost = await CreateHostAsync<TptDualMarkedParityDbContext>(
                 new StaticRuleProvider(
@@ -1466,7 +1466,7 @@ public sealed class PurgeSqlParityTests(
 
         // Phase 1: Hold an uncommitted grandchild INSERT transaction (locking parity_tc_middles
         // with FOR KEY SHARE while leaving parity_tc_parents unlocked), wait via pg_locks until
-        // purgeTask blocks at BuildIntermediateLockStatements's FOR UPDATE OF h0, then commit the
+        // purgeTask blocks at PostgresCascadeWalkSql's FOR UPDATE OF lock_t, then commit the
         // grandchild INSERT and assert parent, middle, and leaf all survive with BlockedCount == 1.
         await ExecuteSqlAsync(
             host.Database.AdminConnectionString,
@@ -1495,11 +1495,11 @@ public sealed class PurgeSqlParityTests(
 
             await PgLockWaiter.WaitForBlockedBackendAsync(
                 host.Database.AdminConnectionString,
-                querySubstring: "FOR UPDATE OF h0"
+                querySubstring: "FOR UPDATE OF lock_t"
             );
             phase1PurgeTask
                 .IsCompleted.Should()
-                .BeFalse("purge must block on BuildIntermediateLockStatements's FOR UPDATE OF h0");
+                .BeFalse("purge must block on PostgresCascadeWalkSql's FOR UPDATE OF lock_t");
 
             await insertTx.CommitAsync();
 
@@ -1514,8 +1514,8 @@ public sealed class PurgeSqlParityTests(
         await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_middles", 10);
         await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_leaves", 100);
 
-        // Phase 2: Gate Statement 2 after Statement 1 and BuildIntermediateLockStatements have
-        // locked both parent and middle FOR UPDATE; wait until grandchild INSERT blocks on
+        // Phase 2: Gate Statement 2 after Statement 1 and PostgresCascadeWalkSql have locked
+        // both parent and middle FOR UPDATE; wait until grandchild INSERT blocks on
         // parity_tc_middles, then release Statement 2 so parent and middle purge and grandchild
         // INSERT fails cleanly with 23503.
         await ExecuteSqlAsync(
@@ -3257,7 +3257,7 @@ public sealed class PurgeSqlParityTests(
                 runId,
                 tenantId: null,
                 asOf,
-                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingPaths: [])
+                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingGraphs: [])
             );
 
             count.Affected.Should().Be(1);
@@ -3383,7 +3383,7 @@ public sealed class PurgeSqlParityTests(
                 runId,
                 tenantId: null,
                 asOf,
-                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingPaths: [])
+                new PurgeEntityWorkItem(entity, cutoffUtc, cutoffDate, BlockingGraphs: [])
             );
 
             count.Affected.Should().Be(2);
@@ -3481,56 +3481,414 @@ public sealed class PurgeSqlParityTests(
     }
 
     [Fact]
-    public void ForeignKeyBlockingSql_BuildIntermediateLockStatements_emits_deterministic_order_by_before_for_update()
+    public void PostgresCascadeWalkSql_BuildLockTuplesSql_emits_deterministic_order_by_before_for_update()
     {
-        var path = new BlockingForeignKeyPath(
+        var graph = new BlockingForeignKeyGraph(
             TargetSchema: "public",
             TargetTable: "parents",
-            TriggeringAction: ForeignKeyDeleteAction.Restrict,
-            Hops:
+            Nodes: [("public", "middles"), ("public", "parents"), ("public", "sub_middles")],
+            TargetNodeId: 1,
+            CascadeEdges:
             [
-                new CascadePathHop(
-                    ChildSchema: "public",
-                    ChildTable: "middles",
-                    ChildColumns: ["parent_id"],
-                    ParentSchema: "public",
-                    ParentTable: "parents",
-                    ParentColumns: ["id"],
-                    IsSelfReference: false
+                new CascadeGraphEdge(
+                    FromNodeId: 1,
+                    ToNodeId: 0,
+                    Hop: new CascadePathHop(
+                        ChildSchema: "public",
+                        ChildTable: "middles",
+                        ChildColumns: ["parent_id"],
+                        ParentSchema: "public",
+                        ParentTable: "parents",
+                        ParentColumns: ["id"],
+                        IsSelfReference: false
+                    )
                 ),
-                new CascadePathHop(
-                    ChildSchema: "public",
-                    ChildTable: "sub_middles",
-                    ChildColumns: ["middle_id"],
-                    ParentSchema: "public",
-                    ParentTable: "middles",
-                    ParentColumns: ["id"],
-                    IsSelfReference: false
-                ),
-                new CascadePathHop(
-                    ChildSchema: "public",
-                    ChildTable: "leaves",
-                    ChildColumns: ["sub_middle_id"],
-                    ParentSchema: "public",
-                    ParentTable: "sub_middles",
-                    ParentColumns: ["id"],
-                    IsSelfReference: false
+                new CascadeGraphEdge(
+                    FromNodeId: 0,
+                    ToNodeId: 2,
+                    Hop: new CascadePathHop(
+                        ChildSchema: "public",
+                        ChildTable: "sub_middles",
+                        ChildColumns: ["middle_id"],
+                        ParentSchema: "public",
+                        ParentTable: "middles",
+                        ParentColumns: ["id"],
+                        IsSelfReference: false
+                    )
                 ),
             ],
-            LeafMatchesAllRows: true,
-            LeafRetainedTphFilters: []
+            RetainedTerminals: [],
+            RestrictTerminals:
+            [
+                new BlockingRestrictEdge(
+                    FromNodeId: 2,
+                    TriggeringAction: ForeignKeyDeleteAction.Restrict,
+                    Hop: new CascadePathHop(
+                        ChildSchema: "public",
+                        ChildTable: "leaves",
+                        ChildColumns: ["sub_middle_id"],
+                        ParentSchema: "public",
+                        ParentTable: "sub_middles",
+                        ParentColumns: ["id"],
+                        IsSelfReference: false
+                    )
+                ),
+            ]
         );
 
-        var statements = ForeignKeyBlockingSql.BuildIntermediateLockStatements(
-            [path],
-            "\"public\".\"parents\"",
-            "lockedTableOids",
-            "lockedCtids"
+        graph.HasCascadeIntermediates.Should().BeTrue();
+        ForeignKeyBlockingSql.CollectIntermediateNodeIds(graph).Should().BeEquivalentTo([0, 2]);
+
+        var lockSql = PostgresCascadeWalkSql.BuildLockTuplesSql("\"public\".\"middles\"");
+        lockSql.Should().Contain("ORDER BY lock_t.tableoid, lock_t.ctid");
+        lockSql.Should().Contain("FOR UPDATE OF lock_t;");
+    }
+
+    [Fact]
+    public async Task Self_referencing_unretained_intermediate_blocks_parent_and_protects_held_child_without_CH001()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<SelfRefIntermediateParityDbContext>(
+            new StaticRuleProvider(("parity-sri-parent", rule), ("parity-sri-child", rule)),
+            options => options.SingleTenant(),
+            clock: new FakeTimeProvider(asOf)
         );
 
-        statements.Should().HaveCount(2);
-        statements[0].Should().EndWith("ORDER BY h0.tableoid, h0.ctid FOR UPDATE OF h0;");
-        statements[1].Should().EndWith("ORDER BY h1.tableoid, h1.ctid FOR UPDATE OF h1;");
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_sri_parents ("Id", "Anchor")
+            VALUES (1, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_sri_folders ("Id", "ParentId", "ParentFolderId")
+            VALUES (10, 1, NULL), (11, NULL, 10);
+            INSERT INTO public.parity_sri_children ("Id", "FolderId", "Anchor")
+            VALUES (100, 11, '2026-06-28T00:00:00Z');
+            """
+        );
+
+        // Place an active hold on the retained child so any accidental CASCADE would trigger CH001.
+        await PlaceHoldAsync(
+            host.Holds,
+            Guid.Parse("d5000000-0000-0000-0000-000000000040"),
+            100,
+            "cyclic-cascade-protection"
+        );
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        result.EntityFailures.Should().BeEmpty();
+        var parentCount = SingleCount<SelfRefIntermediateParent>(result);
+        parentCount.Affected.Should().Be(0);
+        parentCount.BlockedCount.Should().Be(1);
+
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_sri_parents", 1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_sri_folders",
+            10,
+            11
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_sri_children",
+            100
+        );
+    }
+
+    [Fact]
+    public async Task Two_table_unretained_cycle_blocks_parent_and_leaves_retained_child_untouched()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<TwoTableCycleParityDbContext>(
+            new StaticRuleProvider(("parity-ttc-parent", rule), ("parity-ttc-child", rule)),
+            options => options.SingleTenant(),
+            clock: new FakeTimeProvider(asOf)
+        );
+
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_ttc_parents ("Id", "Anchor")
+            VALUES (1, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_ttc_ua ("Id", "ParentId", "UbId")
+            VALUES (10, 1, NULL);
+            INSERT INTO public.parity_ttc_ub ("Id", "UaId")
+            VALUES (20, 10);
+            INSERT INTO public.parity_ttc_ua ("Id", "ParentId", "UbId")
+            VALUES (11, NULL, 20);
+            INSERT INTO public.parity_ttc_children ("Id", "UaId", "Anchor")
+            VALUES (100, 11, '2026-06-28T00:00:00Z');
+            """
+        );
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        result.EntityFailures.Should().BeEmpty();
+        var parentCount = SingleCount<TwoTableCycleParent>(result);
+        parentCount.Affected.Should().Be(0);
+        parentCount.BlockedCount.Should().Be(1);
+
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_ttc_parents", 1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_ttc_children",
+            100
+        );
+    }
+
+    [Fact]
+    public async Task Cyclic_unretained_intermediate_leading_to_restrict_blocks_parent_without_23503()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<CyclicRestrictParityDbContext>(
+            new StaticRuleProvider(("parity-cr-parent", rule)),
+            options => options.SingleTenant(),
+            clock: new FakeTimeProvider(asOf)
+        );
+
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_cr_parents ("Id", "Anchor")
+            VALUES (1, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_cr_nodes ("Id", "ParentId", "ParentNodeId")
+            VALUES (10, 1, NULL), (11, NULL, 10);
+            INSERT INTO public.parity_cr_restricts ("Id", "NodeId")
+            VALUES (100, 11);
+            """
+        );
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        result.EntityFailures.Should().BeEmpty();
+        var parentCount = SingleCount<CyclicRestrictParent>(result);
+        parentCount.Affected.Should().Be(0);
+        parentCount.BlockedCount.Should().Be(1);
+
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_cr_parents", 1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_cr_nodes",
+            10,
+            11
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_cr_restricts",
+            100
+        );
+    }
+
+    [Fact]
+    public async Task Self_referencing_partial_tph_intermediate_blocks_retained_descendant_and_purges_unmarked_chain()
+    {
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<SelfRefPartialTphParityDbContext>(
+            new StaticRuleProvider(
+                ("parity-srptph-parent", rule),
+                ("parity-srptph-retained", rule)
+            ),
+            options => options.SingleTenant(),
+            clock: new FakeTimeProvider(asOf)
+        );
+
+        // Parent 1 -> unmarked 10 -> retained 11 (not due): must block parent 1.
+        // Parent 2 -> unmarked 20 -> unmarked 21: must purge parent 2 cleanly (Affected == 1).
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_srptph_parents ("Id", "Anchor")
+            VALUES (1, '2026-06-01T00:00:00Z'),
+                   (2, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_srptph_nodes ("Id", "ParentId", "ParentNodeId", "Kind", "Anchor")
+            VALUES (10, 1, NULL, 'unmarked', '2026-06-01T00:00:00Z'),
+                   (11, NULL, 10, 'retained', '2026-06-28T00:00:00Z'),
+                   (20, 2, NULL, 'unmarked', '2026-06-01T00:00:00Z'),
+                   (21, NULL, 20, 'unmarked', '2026-06-01T00:00:00Z');
+            """
+        );
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        result.EntityFailures.Should().BeEmpty();
+        var parentCount = SingleCount<SelfRefPartialTphParent>(result);
+        parentCount.Affected.Should().Be(1);
+        parentCount.BlockedCount.Should().Be(1);
+
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_srptph_parents",
+            1
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_srptph_nodes",
+            10,
+            11
+        );
+    }
+
+    [Fact]
+    public async Task Concurrent_child_insert_under_depth_2_cyclic_intermediate_and_parent_purge_under_read_committed_never_cascades_over_committed_retained_child()
+    {
+        // Invariant: A Purge sweep under READ COMMITTED never deletes a parent row if a concurrent
+        // transaction commits a retained child referencing a depth-2+ cyclic intermediate row.
+        // Breaking interleaving without fixpoint FOR UPDATE locking: Statement 2 evaluates the
+        // blocking CTE before the concurrent INSERT under depth-2 u2 commits, sees zero retained
+        // children, and DELETE cascades through u1 -> u2 -> newly committed retained child c.
+        // Fixpoint FOR UPDATE locking on all cascade-reachable intermediates (u1 and u2) arbitrates
+        // at the database row lock boundary so either INSERT commits before lock acquisition (and
+        // Statement 2's fresh snapshot blocks parent) or INSERT waits on u2 until DELETE commits
+        // and fails with 23503.
+        var asOf = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+        var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
+
+        await using var host = await CreateHostAsync<SelfRefIntermediateParityDbContext>(
+            new StaticRuleProvider(("parity-sri-parent", rule), ("parity-sri-child", rule)),
+            options => options.SingleTenant().BatchSize(1),
+            clock: new FakeTimeProvider(asOf)
+        );
+
+        await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+
+        // Phase 1: Uncommitted INSERT of retained child c referencing depth-2 folder u2 (id=11)
+        // holds FOR KEY SHARE on u2 while leaving parent p (id=1) and u1 (id=10) unlocked.
+        // Purge must block on PostgresCascadeWalkSql's FOR UPDATE OF lock_t; once INSERT commits,
+        // Statement 2 sees c and blocks p (BlockedCount == 1, Affected == 0).
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            DELETE FROM public.parity_sri_children;
+            DELETE FROM public.parity_sri_folders;
+            DELETE FROM public.parity_sri_parents;
+            INSERT INTO public.parity_sri_parents ("Id", "Anchor")
+            VALUES (1, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_sri_folders ("Id", "ParentId", "ParentFolderId")
+            VALUES (10, 1, NULL), (11, NULL, 10);
+            """
+        );
+
+        await using (
+            var insertTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                """
+                INSERT INTO public.parity_sri_children ("Id", "FolderId", "Anchor")
+                VALUES (100, 11, '2026-06-28T00:00:00Z');
+                """
+            )
+        )
+        {
+            var phase1PurgeTask = StartSweepInNewScope(host, asOf);
+
+            await PgLockWaiter.WaitForBlockedBackendAsync(
+                host.Database.AdminConnectionString,
+                querySubstring: "FOR UPDATE OF lock_t"
+            );
+            phase1PurgeTask
+                .IsCompleted.Should()
+                .BeFalse("purge must block locking depth-2 intermediate u2 FOR UPDATE");
+
+            await insertTx.CommitAsync();
+
+            var phase1Result = await phase1PurgeTask;
+            phase1Result.EntityFailures.Should().BeEmpty();
+            var phase1ParentCount = SingleCount<SelfRefIntermediateParent>(phase1Result);
+            phase1ParentCount.Affected.Should().Be(0);
+            phase1ParentCount.BlockedCount.Should().Be(1);
+        }
+
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_sri_parents", 1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_sri_folders",
+            10,
+            11
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_sri_children",
+            100
+        );
+
+        // Phase 2: Gate Statement 2 after Statement 1 and fixpoint locking have pinned p, u1, and
+        // u2 FOR UPDATE; concurrent INSERT under u2 must block on u2 until Purge commits, then
+        // fail cleanly with 23503 (never silently wiped).
+        await ExecuteSqlAsync(
+            host.Database.AdminConnectionString,
+            """
+            DELETE FROM public.parity_sri_children;
+            DELETE FROM public.parity_sri_folders;
+            DELETE FROM public.parity_sri_parents;
+            INSERT INTO public.parity_sri_parents ("Id", "Anchor")
+            VALUES (2, '2026-06-01T00:00:00Z');
+            INSERT INTO public.parity_sri_folders ("Id", "ParentId", "ParentFolderId")
+            VALUES (20, 2, NULL), (21, NULL, 20);
+            """
+        );
+
+        const long advisoryLockKey = 99887779;
+        await InstallRlsAdvisoryGateAsync(
+            host.Database.AdminConnectionString,
+            "parity_sri_parents",
+            "parity_sri_stmt2_gate",
+            "cohort_test.sri_stmt2_gated",
+            "%__cohort_is_blocked%",
+            "parity_sri",
+            advisoryLockKey
+        );
+
+        await using var gateTx = await OpenLockTransactionAsync(
+            host.Database.AdminConnectionString,
+            $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});"
+        );
+
+        var phase2PurgeTask = StartSweepInNewScope(host, asOf);
+
+        await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
+            host.Database.AdminConnectionString,
+            advisoryLockKey
+        );
+        phase2PurgeTask.IsCompleted.Should().BeFalse("Statement 2 must pause on the advisory gate");
+
+        var insertTask = StartConcurrentInsertAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_sri_children ("Id", "FolderId", "Anchor")
+            VALUES (200, 21, '2026-06-28T00:00:00Z');
+            """
+        );
+
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            host.Database.AdminConnectionString,
+            querySubstring: "INSERT INTO public.parity_sri_children"
+        );
+        insertTask
+            .IsCompleted.Should()
+            .BeFalse("concurrent child INSERT must block on locked depth-2 intermediate u2");
+
+        await gateTx.CommitAsync();
+
+        var phase2Result = await phase2PurgeTask;
+        phase2Result.EntityFailures.Should().BeEmpty();
+        var phase2ParentCount = SingleCount<SelfRefIntermediateParent>(phase2Result);
+        phase2ParentCount.Affected.Should().Be(1);
+        phase2ParentCount.BlockedCount.Should().Be(0);
+
+        var insertOutcome = await insertTask;
+        insertOutcome.Inserted.Should().BeFalse();
+        insertOutcome.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
+
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_sri_parents");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_sri_folders");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_sri_children");
     }
 
     private static bool IsHoldActive(HoldKind hold) =>
@@ -4932,6 +5290,322 @@ public sealed class PurgeSqlParityTests(
             modelBuilder.Entity<TptTwoLevelLeaf>(entity =>
             {
                 entity.ToTable("parity_tpt_2lvl_leaves");
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000039")]
+    [Retain("parity-sri-parent", "Anchor")]
+    private sealed class SelfRefIntermediateParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class SelfRefIntermediateFolder
+    {
+        public int Id { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public int? ParentFolderId { get; set; }
+
+        public SelfRefIntermediateParent? Parent { get; set; }
+
+        public SelfRefIntermediateFolder? ParentFolder { get; set; }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000040")]
+    [Retain("parity-sri-child", "Anchor")]
+    private sealed class SelfRefIntermediateChild
+    {
+        public int Id { get; set; }
+
+        public int FolderId { get; set; }
+
+        public SelfRefIntermediateFolder Folder { get; set; } = null!;
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class SelfRefIntermediateParityDbContext(
+        DbContextOptions<SelfRefIntermediateParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<SelfRefIntermediateParent>(entity =>
+            {
+                entity.ToTable("parity_sri_parents");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<SelfRefIntermediateFolder>(entity =>
+            {
+                entity.ToTable("parity_sri_folders");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(f => f.Parent)
+                    .WithMany()
+                    .HasForeignKey(f => f.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity
+                    .HasOne(f => f.ParentFolder)
+                    .WithMany()
+                    .HasForeignKey(f => f.ParentFolderId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<SelfRefIntermediateChild>(entity =>
+            {
+                entity.ToTable("parity_sri_children");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(c => c.Folder)
+                    .WithMany()
+                    .HasForeignKey(c => c.FolderId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000041")]
+    [Retain("parity-ttc-parent", "Anchor")]
+    private sealed class TwoTableCycleParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TwoTableCycleUa
+    {
+        public int Id { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public int? UbId { get; set; }
+
+        public TwoTableCycleParent? Parent { get; set; }
+
+        public TwoTableCycleUb? Ub { get; set; }
+    }
+
+    private sealed class TwoTableCycleUb
+    {
+        public int Id { get; set; }
+
+        public int UaId { get; set; }
+
+        public TwoTableCycleUa Ua { get; set; } = null!;
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000042")]
+    [Retain("parity-ttc-child", "Anchor")]
+    private sealed class TwoTableCycleChild
+    {
+        public int Id { get; set; }
+
+        public int UaId { get; set; }
+
+        public TwoTableCycleUa Ua { get; set; } = null!;
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class TwoTableCycleParityDbContext(
+        DbContextOptions<TwoTableCycleParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<TwoTableCycleParent>(entity =>
+            {
+                entity.ToTable("parity_ttc_parents");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<TwoTableCycleUa>(entity =>
+            {
+                entity.ToTable("parity_ttc_ua");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(a => a.Parent)
+                    .WithMany()
+                    .HasForeignKey(a => a.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity
+                    .HasOne(a => a.Ub)
+                    .WithMany()
+                    .HasForeignKey(a => a.UbId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<TwoTableCycleUb>(entity =>
+            {
+                entity.ToTable("parity_ttc_ub");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(b => b.Ua)
+                    .WithMany()
+                    .HasForeignKey(b => b.UaId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<TwoTableCycleChild>(entity =>
+            {
+                entity.ToTable("parity_ttc_children");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(c => c.Ua)
+                    .WithMany()
+                    .HasForeignKey(c => c.UaId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000043")]
+    [Retain("parity-cr-parent", "Anchor")]
+    private sealed class CyclicRestrictParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class CyclicRestrictNode
+    {
+        public int Id { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public int? ParentNodeId { get; set; }
+
+        public CyclicRestrictParent? Parent { get; set; }
+
+        public CyclicRestrictNode? ParentNode { get; set; }
+    }
+
+    private sealed class CyclicRestrictBlocker
+    {
+        public int Id { get; set; }
+
+        public int NodeId { get; set; }
+
+        public CyclicRestrictNode Node { get; set; } = null!;
+    }
+
+    private sealed class CyclicRestrictParityDbContext(
+        DbContextOptions<CyclicRestrictParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<CyclicRestrictParent>(entity =>
+            {
+                entity.ToTable("parity_cr_parents");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<CyclicRestrictNode>(entity =>
+            {
+                entity.ToTable("parity_cr_nodes");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(n => n.Parent)
+                    .WithMany()
+                    .HasForeignKey(n => n.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity
+                    .HasOne(n => n.ParentNode)
+                    .WithMany()
+                    .HasForeignKey(n => n.ParentNodeId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<CyclicRestrictBlocker>(entity =>
+            {
+                entity.ToTable("parity_cr_restricts");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasOne(r => r.Node)
+                    .WithMany()
+                    .HasForeignKey(r => r.NodeId)
+                    .OnDelete(DeleteBehavior.Restrict);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000044")]
+    [Retain("parity-srptph-parent", "Anchor")]
+    private sealed class SelfRefPartialTphParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private abstract class SelfRefPartialTphNodeBase
+    {
+        public int Id { get; set; }
+
+        public int? ParentId { get; set; }
+
+        public int? ParentNodeId { get; set; }
+
+        public SelfRefPartialTphParent? Parent { get; set; }
+
+        public SelfRefPartialTphNodeBase? ParentNode { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("d5000000-0000-0000-0000-000000000045")]
+    [Retain("parity-srptph-retained", "Anchor")]
+    private sealed class SelfRefPartialTphRetainedNode : SelfRefPartialTphNodeBase;
+
+    private sealed class SelfRefPartialTphUnmarkedNode : SelfRefPartialTphNodeBase;
+
+    private sealed class SelfRefPartialTphParityDbContext(
+        DbContextOptions<SelfRefPartialTphParityDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<SelfRefPartialTphParent>(entity =>
+            {
+                entity.ToTable("parity_srptph_parents");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<SelfRefPartialTphNodeBase>(entity =>
+            {
+                entity.ToTable("parity_srptph_nodes");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity
+                    .HasDiscriminator<string>("Kind")
+                    .HasValue<SelfRefPartialTphRetainedNode>("retained")
+                    .HasValue<SelfRefPartialTphUnmarkedNode>("unmarked");
+                entity
+                    .HasOne(n => n.Parent)
+                    .WithMany()
+                    .HasForeignKey(n => n.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity
+                    .HasOne(n => n.ParentNode)
+                    .WithMany()
+                    .HasForeignKey(n => n.ParentNodeId)
+                    .OnDelete(DeleteBehavior.Cascade);
             });
             modelBuilder.ConfigureCohortTables();
         }

@@ -102,4 +102,28 @@ internal sealed record RetainedEntityMetadata(
     IReadOnlyList<AnonymiseMemberMetadata> AnonymiseMembers,
     string? AnonymisedAtPropertyName,
     IReadOnlyList<ErasureSubjectColumnMetadata> ErasureSubjectColumns
-);
+)
+{
+    internal IEnumerable<(string Schema, string Table)> EnumerateOwnedTables()
+    {
+        if (TptHierarchy is not null)
+        {
+            if (Schema is not null && TableName is not null)
+            {
+                yield return (Schema, TableName);
+            }
+
+            foreach (var ownedDescendant in TptHierarchy.OwnedDescendantTables)
+            {
+                yield return (ownedDescendant.Schema, ownedDescendant.TableName);
+            }
+
+            yield break;
+        }
+
+        foreach (var physicalTable in PhysicalTables)
+        {
+            yield return (physicalTable.Schema, physicalTable.TableName);
+        }
+    }
+}

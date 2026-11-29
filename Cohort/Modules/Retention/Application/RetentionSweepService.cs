@@ -118,7 +118,7 @@ internal sealed class RetentionSweepService(
                                             entity,
                                             effectiveCutoffUtc,
                                             effectiveCutoffDate,
-                                            BlockingPaths: []
+                                            BlockingGraphs: []
                                         )
                                     )
                                 );

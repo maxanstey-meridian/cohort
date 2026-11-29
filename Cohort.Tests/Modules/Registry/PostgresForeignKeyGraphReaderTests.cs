@@ -160,17 +160,17 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         // Child entity runs before parent entity
         graph.ChildFirstEntityOrder.Should().Equal(_childEntityId, _parentEntityId);
 
-        // Parent has 3 blocking paths: cascade (retained child), no action (deferred), restrict
+        // Parent has 1 direct blocking graph: 1 cascade edge (retained child) and 2
+        // restrict/no-action terminals.
         var parentPlan = graph.EntityPlans[_parentEntityId];
-        parentPlan.BlockingPaths.Should().HaveCount(3);
-        parentPlan
-            .BlockingPaths.Select(p => p.TriggeringAction)
+        var parentGraph = parentPlan.BlockingGraphs.Should().ContainSingle().Subject;
+        parentGraph.HasCascadeIntermediates.Should().BeFalse();
+        parentGraph.CascadeEdges.Should().ContainSingle();
+        parentGraph.RetainedTerminals.Should().ContainSingle();
+        parentGraph
+            .RestrictTerminals.Select(r => r.TriggeringAction)
             .Should()
-            .BeEquivalentTo([
-                ForeignKeyDeleteAction.Cascade,
-                ForeignKeyDeleteAction.NoAction,
-                ForeignKeyDeleteAction.Restrict,
-            ]);
+            .BeEquivalentTo([ForeignKeyDeleteAction.NoAction, ForeignKeyDeleteAction.Restrict]);
     }
 
     [Fact]
@@ -272,22 +272,23 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
             .ChildFirstEntityOrder.Should()
             .Equal(_partitionedChildId, _partitionedLeafTargetId, _partitionedParentId);
 
-        // Both parent-side edges map onto the partitioned parent entity's blocking plan.
+        // Both parent-side edges map onto the partitioned parent entity's blocking graph.
         var parentPlan = graph.EntityPlans[_partitionedParentId];
-        parentPlan.BlockingPaths.Should().HaveCount(2);
-        parentPlan
-            .BlockingPaths.Select(p => p.Hops[0].ChildTable)
+        var parentGraph = parentPlan.BlockingGraphs.Should().ContainSingle().Subject;
+        parentGraph.HasCascadeIntermediates.Should().BeFalse();
+        parentGraph
+            .RestrictTerminals.Select(r => r.Hop.ChildTable)
             .Should()
             .Equal("leaf_ref_children", "part_children");
 
         // Child root resolution maps part_children_p1 CASCADE onto alpha_part_leaf_targets' plan.
         var leafTargetPlan = graph.EntityPlans[_partitionedLeafTargetId];
-        var leafTargetPath = leafTargetPlan.BlockingPaths.Should().ContainSingle().Subject;
-        leafTargetPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        leafTargetPath.LeafMatchesAllRows.Should().BeTrue();
-        leafTargetPath.Hops.Should().ContainSingle();
-        leafTargetPath.Hops[0].ChildTable.Should().Be("part_children_p1");
-        leafTargetPath.Hops[0].ParentTable.Should().Be("alpha_part_leaf_targets");
+        var leafTargetGraph = leafTargetPlan.BlockingGraphs.Should().ContainSingle().Subject;
+        leafTargetGraph.HasCascadeIntermediates.Should().BeFalse();
+        leafTargetGraph.RetainedTerminals.Should().ContainSingle(t => t.MatchesAllRows);
+        leafTargetGraph.CascadeEdges.Should().ContainSingle();
+        leafTargetGraph.CascadeEdges[0].Hop.ChildTable.Should().Be("part_children_p1");
+        leafTargetGraph.CascadeEdges[0].Hop.ParentTable.Should().Be("alpha_part_leaf_targets");
     }
 
     [Fact]
@@ -345,15 +346,29 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         // Both retained subtypes run before alpha_ext_parents without a false TPT cycle.
         graph.ChildFirstEntityOrder.Should().Equal(_tptSubAId, _tptSubBId, _tptAlphaParentId);
 
-        // Unmarked tpt_bases is not treated as a full-table owner: alpha_ext_parents gets two
-        // 2-hop CASCADE paths (tpt_bases -> tpt_sub_a and tpt_bases -> tpt_sub_b) and no 1-hop.
-        var parentPaths = graph.EntityPlans[_tptAlphaParentId].BlockingPaths;
-        parentPaths.Should().HaveCount(2);
-        parentPaths[0].Hops.Select(h => h.ChildTable).Should().Equal("tpt_bases", "tpt_sub_a");
-        parentPaths[1].Hops.Select(h => h.ChildTable).Should().Equal("tpt_bases", "tpt_sub_b");
+        // Unmarked tpt_bases is not treated as a full-table owner: alpha_ext_parents gets one
+        // multi-hop blocking graph through tpt_bases to retained terminals tpt_sub_a and tpt_sub_b.
+        var parentGraph = graph
+            .EntityPlans[_tptAlphaParentId]
+            .BlockingGraphs.Should()
+            .ContainSingle()
+            .Subject;
+        parentGraph.HasCascadeIntermediates.Should().BeTrue();
+        parentGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "alpha_ext_parents"),
+                ("public", "tpt_bases"),
+                ("public", "tpt_sub_a"),
+                ("public", "tpt_sub_b")
+            );
+        parentGraph
+            .RetainedTerminals.Select(t => parentGraph.Nodes[t.NodeId].Table)
+            .Should()
+            .Equal("tpt_sub_a", "tpt_sub_b");
 
-        graph.EntityPlans[_tptSubAId].BlockingPaths.Should().BeEmpty();
-        graph.EntityPlans[_tptSubBId].BlockingPaths.Should().BeEmpty();
+        graph.EntityPlans[_tptSubAId].BlockingGraphs.Should().BeEmpty();
+        graph.EntityPlans[_tptSubBId].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]

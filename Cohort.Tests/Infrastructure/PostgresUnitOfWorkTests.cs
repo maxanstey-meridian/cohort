@@ -1892,6 +1892,176 @@ public sealed class PostgresUnitOfWorkTests(
         invalidAct.Should().Throw<InvalidOperationException>();
     }
 
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    [InlineData("jsonb[]", "jsonb[]")]
+    [InlineData("uuid[]", "uuid[]")]
+    [InlineData("  jsonb[]  ", "jsonb[]")]
+    [InlineData("jsonb ARRAY", "jsonb ARRAY")]
+    [InlineData("text array", "text array")]
+    [InlineData("pg_catalog.uuid", "uuid")]
+    [InlineData("public.citext", "citext")]
+    [InlineData("\"public\".\"citext\"", "citext")]
+    [InlineData("\"my.schema\".\"citext\"", "citext")]
+    [InlineData("\"public\".\"bpchar\"(8)", "bpchar")]
+    [InlineData("extensions.citext", "citext")]
+    [InlineData("timestamp(6) with time zone", "timestamp with time zone")]
+    [InlineData("timestamp (6)   with   time zone", "timestamp with time zone")]
+    [InlineData("timestamp(3) without time zone", "timestamp without time zone")]
+    [InlineData("time(6) with time zone", "time with time zone")]
+    [InlineData("character varying(128)", "character varying")]
+    [InlineData("bpchar(8)", "bpchar")]
+    [InlineData("char(4)", "char")]
+    [InlineData("varchar(10", "varchar(10")]
+    [InlineData("array", "array")]
+    public void NormalizeScalarStoreType_NormalizesBuiltInsAndPreservesArrays(
+        string storeType,
+        string expected
+    )
+    {
+        PostgresParameterBinder.NormalizeScalarStoreType(storeType).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("my_uuid_status")]
+    [InlineData("public.json_format_kind")]
+    [InlineData("custom_citext_label")]
+    [InlineData("event_timestamp_tag")]
+    [InlineData("event_timestamptz_tag")]
+    [InlineData("varchar_custom")]
+    [InlineData("char_status")]
+    [InlineData("jsonb[]")]
+    [InlineData("uuid[]")]
+    [InlineData("jsonb array")]
+    public void ParameterBinder_DoesNotMisclassifyCustomOrArrayStoreTypesAsBuiltInScalars(
+        string storeType
+    )
+    {
+        var guidText = Guid.NewGuid().ToString("D");
+        var col = new ColumnMetadata("col", typeof(string), storeType, null);
+
+        var param = PostgresParameterBinder.CreateTypedParameter(col, "p", guidText);
+        param.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        param.Value.Should().Be(guidText);
+
+        PostgresParameterBinder.IsTimestampWithTimeZone(storeType).Should().BeFalse();
+        PostgresParameterBinder.IsTimestampWithoutTimeZone(storeType).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("time with time zone")]
+    [InlineData("time(6) with time zone")]
+    [InlineData("pg_catalog.timetz")]
+    [InlineData("event_timestamp_tag")]
+    [InlineData("event_timestamptz_tag")]
+    [InlineData("timestamp[]")]
+    [InlineData("timestamptz[]")]
+    public void ParameterBinder_DoesNotMatchNonTimestampTypesAsTimestamps(string storeType)
+    {
+        PostgresParameterBinder.IsTimestampWithTimeZone(storeType).Should().BeFalse();
+        PostgresParameterBinder.IsTimestampWithoutTimeZone(storeType).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("pg_catalog.citext", NpgsqlDbType.Citext)]
+    [InlineData("public.citext", NpgsqlDbType.Citext)]
+    [InlineData("\"public\".\"citext\"", NpgsqlDbType.Citext)]
+    [InlineData("extensions.citext", NpgsqlDbType.Citext)]
+    [InlineData("character varying(128)", NpgsqlDbType.Varchar)]
+    [InlineData("pg_catalog.varchar(64)", NpgsqlDbType.Varchar)]
+    [InlineData("bpchar(8)", NpgsqlDbType.Char)]
+    [InlineData("pg_catalog.bpchar(8)", NpgsqlDbType.Char)]
+    [InlineData("char(4)", NpgsqlDbType.Char)]
+    [InlineData("character(4)", NpgsqlDbType.Char)]
+    [InlineData("jsonb", NpgsqlDbType.Jsonb)]
+    [InlineData("pg_catalog.jsonb", NpgsqlDbType.Jsonb)]
+    [InlineData("json", NpgsqlDbType.Json)]
+    [InlineData("pg_catalog.json", NpgsqlDbType.Json)]
+    public void ParameterBinder_BindsExactNormalizedStringStoreTypes(
+        string storeType,
+        NpgsqlDbType expectedDbType
+    )
+    {
+        var col = new ColumnMetadata("col", typeof(string), storeType, null);
+        var param = PostgresParameterBinder.CreateTypedParameter(col, "p", "{}");
+
+        param.NpgsqlDbType.Should().Be(expectedDbType);
+        param.Value.Should().Be("{}");
+    }
+
+    [Fact]
+    public void ParameterBinder_BindsExactNormalizedUuidAndTimestampStoreTypes()
+    {
+        var guid = Guid.NewGuid();
+        var uuidCol = new ColumnMetadata("id", typeof(string), "pg_catalog.uuid", null);
+        var uuidParam = PostgresParameterBinder.CreateTypedParameter(
+            uuidCol,
+            "p",
+            guid.ToString("D")
+        );
+        uuidParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Uuid);
+        uuidParam.Value.Should().Be(guid);
+
+        var nonGuidUuidParam = PostgresParameterBinder.CreateTypedParameter(
+            uuidCol,
+            "p",
+            "not-a-guid"
+        );
+        nonGuidUuidParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Text);
+        nonGuidUuidParam.Value.Should().Be("not-a-guid");
+
+        PostgresParameterBinder
+            .IsTimestampWithTimeZone("timestamp(6) with time zone")
+            .Should()
+            .BeTrue();
+        PostgresParameterBinder
+            .IsTimestampWithoutTimeZone("timestamp(6) with time zone")
+            .Should()
+            .BeFalse();
+        PostgresParameterBinder.IsTimestampWithTimeZone("pg_catalog.timestamptz").Should().BeTrue();
+
+        PostgresParameterBinder
+            .IsTimestampWithoutTimeZone("timestamp(3) without time zone")
+            .Should()
+            .BeTrue();
+        PostgresParameterBinder
+            .IsTimestampWithTimeZone("timestamp(3) without time zone")
+            .Should()
+            .BeFalse();
+        PostgresParameterBinder
+            .IsTimestampWithoutTimeZone("pg_catalog.timestamp(3)")
+            .Should()
+            .BeTrue();
+
+        var tstzCol = new ColumnMetadata(
+            "ts",
+            typeof(DateTime),
+            "timestamp(6) with time zone",
+            null
+        );
+        var tstzParam = PostgresParameterBinder.CreateTypedParameter(
+            tstzCol,
+            "p",
+            new DateTime(2026, 3, 15, 12, 0, 0, DateTimeKind.Utc)
+        );
+        tstzParam.NpgsqlDbType.Should().Be(NpgsqlDbType.TimestampTz);
+
+        var tsCol = new ColumnMetadata(
+            "ts",
+            typeof(DateTime),
+            "timestamp(3) without time zone",
+            null
+        );
+        var tsParam = PostgresParameterBinder.CreateTypedParameter(
+            tsCol,
+            "p",
+            new DateTime(2026, 3, 15, 12, 0, 0, DateTimeKind.Utc)
+        );
+        tsParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Timestamp);
+        ((DateTime)tsParam.Value!).Kind.Should().Be(DateTimeKind.Unspecified);
+    }
+
     [Fact]
     public async Task CommitAsync_ThrowsObjectDisposedException_AndRollbackIsNoOpAfterDispose()
     {

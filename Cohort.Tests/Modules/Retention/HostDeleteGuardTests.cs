@@ -5,7 +5,6 @@ using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
-using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Infrastructure;
 using Cohort.Tests.Support;
@@ -3215,7 +3214,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             TargetNodeId: 0,
             Edges:
             [
-                new PlannedHostDeleteCascadeEdge(
+                new CascadeGraphEdge(
                     FromNodeId: 0,
                     ToNodeId: 1,
                     Hop: new CascadePathHop(

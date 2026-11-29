@@ -1577,7 +1577,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                     missingHierarchyEntity,
                     _asOf,
                     cutoffDate,
-                    BlockingPaths: []
+                    BlockingGraphs: []
                 )
             );
         await purgeAct.Should().ThrowAsync<InvalidOperationException>();
@@ -1778,7 +1778,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                 entity,
                 _asOf,
                 DateOnly.FromDateTime(_asOf.UtcDateTime),
-                BlockingPaths: []
+                BlockingGraphs: []
             )
         );
 

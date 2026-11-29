@@ -13,156 +13,70 @@ internal sealed record BlockingSqlClause(
 );
 
 /// <summary>
-/// Generates <c>EXISTS</c> blocking predicates and intermediate <c>FOR UPDATE</c> lock statements
-/// for <c>Purge</c> sweeps so parent rows referenced by surviving children across <c>CASCADE</c>,
-/// <c>RESTRICT</c>, and <c>NO ACTION</c> foreign keys are blocked rather than causing FK errors or
-/// wiping retained children.
+/// Generates <c>EXISTS</c> blocking predicates and intermediate-node sets for <c>Purge</c> sweeps
+/// so parent rows referenced by surviving children across <c>CASCADE</c>, <c>RESTRICT</c>, and
+/// <c>NO ACTION</c> foreign keys (including self-references and cyclic intermediate chains) are
+/// blocked rather than causing FK errors or wiping retained children.
 /// </summary>
 internal static class ForeignKeyBlockingSql
 {
     internal static BlockingSqlClause BuildPredicate(
-        IReadOnlyList<BlockingForeignKeyPath> paths,
+        IReadOnlyList<BlockingForeignKeyGraph> graphs,
         Func<string, string, string?> resolveParentAlias,
         Func<string, string, string?>? resolveGuardColumn = null
     )
     {
-        if (paths.Count == 0)
+        if (graphs.Count == 0)
         {
             return new BlockingSqlClause("FALSE", []);
         }
 
-        var predicates = new List<string>(paths.Count);
+        var predicates = new List<string>(graphs.Count);
         var parameters = new List<NpgsqlParameter>();
         var discParamIndex = 0;
 
-        for (var pathIdx = 0; pathIdx < paths.Count; pathIdx++)
+        for (var graphIdx = 0; graphIdx < graphs.Count; graphIdx++)
         {
-            var path = paths[pathIdx];
-            if (path.Hops.Count == 0)
-            {
-                continue;
-            }
-
-            List<TphFilterMetadata>? nonEmptyLeafFilters = null;
-            if (!path.LeafMatchesAllRows)
-            {
-                nonEmptyLeafFilters = new List<TphFilterMetadata>(
-                    path.LeafRetainedTphFilters.Count
-                );
-                for (var f = 0; f < path.LeafRetainedTphFilters.Count; f++)
-                {
-                    var filter = path.LeafRetainedTphFilters[f];
-                    if (filter.IncludedDiscriminatorValues.Count > 0)
-                    {
-                        nonEmptyLeafFilters.Add(filter);
-                    }
-                }
-
-                // Never emit invalid SQL IN () for an abstract TPH owner with zero discriminators.
-                if (nonEmptyLeafFilters.Count == 0)
-                {
-                    continue;
-                }
-            }
-
-            var parentAlias = resolveParentAlias(path.TargetSchema, path.TargetTable);
+            var graph = graphs[graphIdx];
+            var parentAlias = resolveParentAlias(graph.TargetSchema, graph.TargetTable);
             if (parentAlias is null)
             {
                 continue;
             }
 
-            var pathId = pathIdx.ToString(CultureInfo.InvariantCulture);
-            var hop0 = path.Hops[0];
-            var hop0Alias = $"fk_p{pathId}_h0";
+            var guardColExpr = resolveGuardColumn?.Invoke(graph.TargetSchema, graph.TargetTable);
+            var graphId = graphIdx.ToString(CultureInfo.InvariantCulture);
 
-            var fromBuilder = new StringBuilder();
-            fromBuilder.Append(
-                PostgresBatchSweepEngine.QualifyTable(hop0.ChildSchema, hop0.ChildTable)
-            );
-            fromBuilder.Append(' ');
-            fromBuilder.Append(hop0Alias);
-
-            for (var h = 1; h < path.Hops.Count; h++)
+            if (!graph.HasCascadeIntermediates)
             {
-                var hop = path.Hops[h];
-                var prevHop = path.Hops[h - 1];
-                var hopAlias = $"fk_p{pathId}_h{h.ToString(CultureInfo.InvariantCulture)}";
-                var prevAlias = $"fk_p{pathId}_h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-
-                AppendHopJoin(
-                    fromBuilder,
-                    hop,
-                    hopAlias,
-                    prevAlias,
-                    prevHop.ChildSchema,
-                    prevHop.ChildTable
+                AppendDirectPredicates(
+                    graph,
+                    graphId,
+                    parentAlias,
+                    guardColExpr,
+                    predicates,
+                    parameters,
+                    ref discParamIndex
                 );
+                continue;
             }
 
-            var whereBuilder = new StringBuilder();
-            AppendHopCondition(
-                whereBuilder,
-                hop0,
-                hop0Alias,
+            var recursiveExists = BuildRecursiveGraphPredicate(
+                graph,
+                graphId,
                 parentAlias,
-                path.TargetSchema,
-                path.TargetTable
+                parameters,
+                ref discParamIndex
             );
-
-            if (nonEmptyLeafFilters is not null)
+            if (recursiveExists is null)
             {
-                var leafAlias =
-                    $"fk_p{pathId}_h{(path.Hops.Count - 1).ToString(CultureInfo.InvariantCulture)}";
-                whereBuilder.Append(" AND (");
-                for (var f = 0; f < nonEmptyLeafFilters.Count; f++)
-                {
-                    if (f > 0)
-                    {
-                        whereBuilder.Append(" OR ");
-                    }
-
-                    var filter = nonEmptyLeafFilters[f];
-                    var quotedDisc = CohortHoldGuardSql.QuoteIdentifier(
-                        filter.DiscriminatorColumn.ColumnName
-                    );
-                    whereBuilder.Append(leafAlias);
-                    whereBuilder.Append('.');
-                    whereBuilder.Append(quotedDisc);
-                    whereBuilder.Append(" IN (");
-
-                    for (var v = 0; v < filter.IncludedDiscriminatorValues.Count; v++)
-                    {
-                        if (v > 0)
-                        {
-                            whereBuilder.Append(", ");
-                        }
-
-                        var paramName =
-                            $"fk_disc_{discParamIndex.ToString(CultureInfo.InvariantCulture)}";
-                        discParamIndex++;
-                        parameters.Add(
-                            PostgresParameterBinder.CreateTypedParameter(
-                                filter.DiscriminatorColumn,
-                                paramName,
-                                filter.IncludedDiscriminatorValues[v]
-                            )
-                        );
-                        whereBuilder.Append('@');
-                        whereBuilder.Append(paramName);
-                    }
-
-                    whereBuilder.Append(')');
-                }
-
-                whereBuilder.Append(')');
+                continue;
             }
 
-            var existsSql = $"EXISTS (SELECT 1 FROM {fromBuilder} WHERE {whereBuilder})";
-            var guardColExpr = resolveGuardColumn?.Invoke(path.TargetSchema, path.TargetTable);
             predicates.Add(
                 guardColExpr is not null
-                    ? $"({guardColExpr} IS NOT NULL AND {existsSql})"
-                    : existsSql
+                    ? $"({guardColExpr} IS NOT NULL AND {recursiveExists})"
+                    : recursiveExists
             );
         }
 
@@ -171,125 +85,295 @@ internal static class ForeignKeyBlockingSql
             : new BlockingSqlClause(string.Join(" OR ", predicates), parameters);
     }
 
-    internal static IReadOnlyList<string> BuildIntermediateLockStatements(
-        IReadOnlyList<BlockingForeignKeyPath> paths,
-        string qualifiedParentTable,
-        string lockedTableOidsParam,
-        string lockedCtidsParam
-    ) =>
-        BuildIntermediateLockStatements(
-            paths,
-            qualifiedParentTable,
-            lockedTableOidsParam,
-            lockedCtidsParam,
-            static (_, _) => ("p", string.Empty)
-        );
-
-    internal static IReadOnlyList<string> BuildIntermediateLockStatements(
-        IReadOnlyList<BlockingForeignKeyPath> paths,
-        string qualifiedOwningTable,
-        string lockedTableOidsParam,
-        string lockedCtidsParam,
-        Func<string, string, (string TargetAlias, string TargetJoinClause)?> resolveTargetJoin
-    )
+    internal static HashSet<int> CollectIntermediateNodeIds(BlockingForeignKeyGraph graph)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(qualifiedOwningTable);
-        ArgumentException.ThrowIfNullOrWhiteSpace(lockedTableOidsParam);
-        ArgumentException.ThrowIfNullOrWhiteSpace(lockedCtidsParam);
+        ArgumentNullException.ThrowIfNull(graph);
 
-        var statements = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        for (var pathIdx = 0; pathIdx < paths.Count; pathIdx++)
+        var intermediateNodeIds = new HashSet<int>();
+        for (var i = 0; i < graph.CascadeEdges.Count; i++)
         {
-            var path = paths[pathIdx];
-            if (path.Hops.Count <= 1 || !HasActiveLeaf(path))
+            var fromNodeId = graph.CascadeEdges[i].FromNodeId;
+            if (fromNodeId != graph.TargetNodeId)
             {
-                continue;
-            }
-
-            var targetBinding = resolveTargetJoin(path.TargetSchema, path.TargetTable);
-            if (targetBinding is not { } binding)
-            {
-                continue;
-            }
-
-            for (var depth = 0; depth < path.Hops.Count - 1; depth++)
-            {
-                var sql = new StringBuilder();
-                sql.Append("SELECT 1 FROM unnest(@");
-                sql.Append(lockedTableOidsParam);
-                sql.Append(", @");
-                sql.Append(lockedCtidsParam);
-                sql.Append(") AS u(row_tableoid, row_ctid) JOIN ");
-                sql.Append(qualifiedOwningTable);
-                sql.Append(" p ON p.tableoid = u.row_tableoid::oid AND p.ctid = u.row_ctid::tid");
-
-                if (!string.IsNullOrEmpty(binding.TargetJoinClause))
-                {
-                    sql.Append(' ');
-                    sql.Append(binding.TargetJoinClause);
-                }
-
-                for (var h = 0; h <= depth; h++)
-                {
-                    var hop = path.Hops[h];
-                    var hopAlias = $"h{h.ToString(CultureInfo.InvariantCulture)}";
-                    var prevAlias =
-                        h == 0
-                            ? binding.TargetAlias
-                            : $"h{(h - 1).ToString(CultureInfo.InvariantCulture)}";
-                    var expectedParentSchema =
-                        h == 0 ? path.TargetSchema : path.Hops[h - 1].ChildSchema;
-                    var expectedParentTable =
-                        h == 0 ? path.TargetTable : path.Hops[h - 1].ChildTable;
-
-                    AppendHopJoin(
-                        sql,
-                        hop,
-                        hopAlias,
-                        prevAlias,
-                        expectedParentSchema,
-                        expectedParentTable
-                    );
-                }
-
-                var depthText = depth.ToString(CultureInfo.InvariantCulture);
-                sql.Append(" ORDER BY h");
-                sql.Append(depthText);
-                sql.Append(".tableoid, h");
-                sql.Append(depthText);
-                sql.Append(".ctid FOR UPDATE OF h");
-                sql.Append(depthText);
-                sql.Append(';');
-
-                var statement = sql.ToString();
-                if (seen.Add(statement))
-                {
-                    statements.Add(statement);
-                }
+                intermediateNodeIds.Add(fromNodeId);
             }
         }
 
-        return statements;
+        for (var i = 0; i < graph.RestrictTerminals.Count; i++)
+        {
+            var fromNodeId = graph.RestrictTerminals[i].FromNodeId;
+            if (fromNodeId != graph.TargetNodeId)
+            {
+                intermediateNodeIds.Add(fromNodeId);
+            }
+        }
+
+        return intermediateNodeIds;
     }
 
-    private static bool HasActiveLeaf(BlockingForeignKeyPath path)
+    private static void AppendDirectPredicates(
+        BlockingForeignKeyGraph graph,
+        string graphId,
+        string parentAlias,
+        string? guardColExpr,
+        List<string> predicates,
+        List<NpgsqlParameter> parameters,
+        ref int discParamIndex
+    )
     {
-        if (path.LeafMatchesAllRows)
+        for (var rIdx = 0; rIdx < graph.RestrictTerminals.Count; rIdx++)
         {
-            return true;
+            var restrict = graph.RestrictTerminals[rIdx];
+            var hop = restrict.Hop;
+            var childAlias = $"fk_g{graphId}_r{rIdx.ToString(CultureInfo.InvariantCulture)}";
+
+            var whereBuilder = new StringBuilder();
+            AppendHopCondition(
+                whereBuilder,
+                hop,
+                childAlias,
+                parentAlias,
+                graph.TargetSchema,
+                graph.TargetTable
+            );
+
+            var existsSql =
+                $"EXISTS (SELECT 1 FROM {PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)} {childAlias} WHERE {whereBuilder})";
+            predicates.Add(
+                guardColExpr is not null
+                    ? $"({guardColExpr} IS NOT NULL AND {existsSql})"
+                    : existsSql
+            );
         }
 
-        for (var i = 0; i < path.LeafRetainedTphFilters.Count; i++)
+        if (graph.CascadeEdges.Count == 0 || graph.RetainedTerminals.Count == 0)
         {
-            if (path.LeafRetainedTphFilters[i].IncludedDiscriminatorValues.Count > 0)
+            return;
+        }
+
+        var retainedByNodeId = new Dictionary<int, BlockingRetainedNode>(
+            graph.RetainedTerminals.Count
+        );
+        for (var t = 0; t < graph.RetainedTerminals.Count; t++)
+        {
+            var terminal = graph.RetainedTerminals[t];
+            retainedByNodeId[terminal.NodeId] = terminal;
+        }
+
+        for (var cIdx = 0; cIdx < graph.CascadeEdges.Count; cIdx++)
+        {
+            var edge = graph.CascadeEdges[cIdx];
+            if (!retainedByNodeId.TryGetValue(edge.ToNodeId, out var terminal))
             {
-                return true;
+                continue;
+            }
+
+            List<TphFilterMetadata>? nonEmptyLeafFilters = null;
+            if (!terminal.MatchesAllRows)
+            {
+                nonEmptyLeafFilters = CollectNonEmptyTphFilters(terminal.RetainedTphFilters);
+                if (nonEmptyLeafFilters.Count == 0)
+                {
+                    continue;
+                }
+            }
+
+            var hop = edge.Hop;
+            var childAlias = $"fk_g{graphId}_c{cIdx.ToString(CultureInfo.InvariantCulture)}";
+
+            var whereBuilder = new StringBuilder();
+            AppendHopCondition(
+                whereBuilder,
+                hop,
+                childAlias,
+                parentAlias,
+                graph.TargetSchema,
+                graph.TargetTable
+            );
+
+            if (nonEmptyLeafFilters is not null)
+            {
+                whereBuilder.Append(" AND (");
+                AppendTphFiltersPredicate(
+                    whereBuilder,
+                    childAlias,
+                    nonEmptyLeafFilters,
+                    parameters,
+                    ref discParamIndex
+                );
+                whereBuilder.Append(')');
+            }
+
+            var existsSql =
+                $"EXISTS (SELECT 1 FROM {PostgresBatchSweepEngine.QualifyTable(hop.ChildSchema, hop.ChildTable)} {childAlias} WHERE {whereBuilder})";
+            predicates.Add(
+                guardColExpr is not null
+                    ? $"({guardColExpr} IS NOT NULL AND {existsSql})"
+                    : existsSql
+            );
+        }
+    }
+
+    private static string? BuildRecursiveGraphPredicate(
+        BlockingForeignKeyGraph graph,
+        string graphId,
+        string parentAlias,
+        List<NpgsqlParameter> parameters,
+        ref int discParamIndex
+    )
+    {
+        if (graph.CascadeEdges.Count == 0)
+        {
+            return null;
+        }
+
+        var terminalChecks = new List<string>(
+            graph.RetainedTerminals.Count + graph.RestrictTerminals.Count
+        );
+
+        for (var tIdx = 0; tIdx < graph.RetainedTerminals.Count; tIdx++)
+        {
+            var terminal = graph.RetainedTerminals[tIdx];
+            var nodeIdText = terminal.NodeId.ToString(CultureInfo.InvariantCulture);
+            var selfExclude =
+                terminal.NodeId == graph.TargetNodeId
+                    ? $" AND (cw.row_tableoid, cw.row_ctid) <> ({parentAlias}.tableoid, {parentAlias}.ctid)"
+                    : string.Empty;
+
+            if (terminal.MatchesAllRows)
+            {
+                terminalChecks.Add($"(NOT cw.is_seed AND cw.node_id = {nodeIdText}{selfExclude})");
+                continue;
+            }
+
+            var nonEmptyFilters = CollectNonEmptyTphFilters(terminal.RetainedTphFilters);
+            if (nonEmptyFilters.Count == 0)
+            {
+                continue;
+            }
+
+            var (nodeSchema, nodeTable) = graph.Nodes[terminal.NodeId];
+            var leafAlias = $"fk_g{graphId}_t{tIdx.ToString(CultureInfo.InvariantCulture)}";
+            var filterSql = new StringBuilder();
+            AppendTphFiltersPredicate(
+                filterSql,
+                leafAlias,
+                nonEmptyFilters,
+                parameters,
+                ref discParamIndex
+            );
+
+            terminalChecks.Add(
+                $"(NOT cw.is_seed AND cw.node_id = {nodeIdText}{selfExclude} AND EXISTS (SELECT 1 FROM {PostgresBatchSweepEngine.QualifyTable(nodeSchema, nodeTable)} {leafAlias} WHERE {leafAlias}.tableoid = cw.row_tableoid AND {leafAlias}.ctid = cw.row_ctid AND ({filterSql})))"
+            );
+        }
+
+        for (var rIdx = 0; rIdx < graph.RestrictTerminals.Count; rIdx++)
+        {
+            var restrict = graph.RestrictTerminals[rIdx];
+            var nodeIdText = restrict.FromNodeId.ToString(CultureInfo.InvariantCulture);
+            var (fromSchema, fromTable) = graph.Nodes[restrict.FromNodeId];
+            var rIdText = rIdx.ToString(CultureInfo.InvariantCulture);
+            var fromAlias = $"fk_g{graphId}_rf{rIdText}";
+            var childAlias = $"fk_g{graphId}_rc{rIdText}";
+
+            var fromBuilder = new StringBuilder();
+            fromBuilder.Append(PostgresBatchSweepEngine.QualifyTable(fromSchema, fromTable));
+            fromBuilder.Append(' ');
+            fromBuilder.Append(fromAlias);
+            AppendHopJoin(
+                fromBuilder,
+                restrict.Hop,
+                childAlias,
+                fromAlias,
+                fromSchema,
+                fromTable,
+                excludeSelfTuple: true
+            );
+
+            terminalChecks.Add(
+                $"(cw.node_id = {nodeIdText} AND EXISTS (SELECT 1 FROM {fromBuilder} WHERE {fromAlias}.tableoid = cw.row_tableoid AND {fromAlias}.ctid = cw.row_ctid))"
+            );
+        }
+
+        if (terminalChecks.Count == 0)
+        {
+            return null;
+        }
+
+        var seedSql =
+            $"SELECT {graph.TargetNodeId.ToString(CultureInfo.InvariantCulture)}, {parentAlias}.tableoid, {parentAlias}.ctid, TRUE";
+        var cteSql = PostgresCascadeWalkSql.BuildCascadeWalkCte(
+            seedSql,
+            graph.Nodes,
+            graph.CascadeEdges
+        );
+        return $"EXISTS ({cteSql} SELECT 1 FROM cascade_walk cw WHERE {string.Join(" OR ", terminalChecks)})";
+    }
+
+    private static List<TphFilterMetadata> CollectNonEmptyTphFilters(
+        IReadOnlyList<TphFilterMetadata> filters
+    )
+    {
+        var nonEmpty = new List<TphFilterMetadata>(filters.Count);
+        for (var i = 0; i < filters.Count; i++)
+        {
+            var filter = filters[i];
+            if (filter.IncludedDiscriminatorValues.Count > 0)
+            {
+                nonEmpty.Add(filter);
             }
         }
 
-        return false;
+        return nonEmpty;
+    }
+
+    private static void AppendTphFiltersPredicate(
+        StringBuilder builder,
+        string tableAlias,
+        List<TphFilterMetadata> nonEmptyFilters,
+        List<NpgsqlParameter> parameters,
+        ref int discParamIndex
+    )
+    {
+        for (var f = 0; f < nonEmptyFilters.Count; f++)
+        {
+            if (f > 0)
+            {
+                builder.Append(" OR ");
+            }
+
+            var filter = nonEmptyFilters[f];
+            var quotedDisc = CohortHoldGuardSql.QuoteIdentifier(
+                filter.DiscriminatorColumn.ColumnName
+            );
+            builder.Append(tableAlias);
+            builder.Append('.');
+            builder.Append(quotedDisc);
+            builder.Append(" IN (");
+
+            for (var v = 0; v < filter.IncludedDiscriminatorValues.Count; v++)
+            {
+                if (v > 0)
+                {
+                    builder.Append(", ");
+                }
+
+                var paramName = $"fk_disc_{discParamIndex.ToString(CultureInfo.InvariantCulture)}";
+                discParamIndex++;
+                parameters.Add(
+                    PostgresParameterBinder.CreateTypedParameter(
+                        filter.DiscriminatorColumn,
+                        paramName,
+                        filter.IncludedDiscriminatorValues[v]
+                    )
+                );
+                builder.Append('@');
+                builder.Append(paramName);
+            }
+
+            builder.Append(')');
+        }
     }
 
     internal static void AppendHopJoin(

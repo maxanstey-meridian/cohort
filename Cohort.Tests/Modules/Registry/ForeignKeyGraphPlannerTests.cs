@@ -59,27 +59,20 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
 
-        graph
-            .EntityPlans[_idA]
-            .BlockingPaths.Should()
-            .ContainSingle(p =>
-                p.TargetSchema == "public"
-                && p.TargetTable == "parents"
-                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
-                && p.Hops.Count == 1
-                && p.Hops[0].ChildTable == "children"
-                && p.LeafMatchesAllRows
-            );
-        graph
-            .EntityPlans[_idB]
-            .BlockingPaths.Should()
-            .ContainSingle(p =>
-                p.TargetTable == "children"
-                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
-                && p.Hops.Count == 1
-                && p.Hops[0].ChildTable == "grandchildren"
-            );
-        graph.EntityPlans[_idC].BlockingPaths.Should().BeEmpty();
+        var parentGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        parentGraph.TargetSchema.Should().Be("public");
+        parentGraph.TargetTable.Should().Be("parents");
+        parentGraph.HasCascadeIntermediates.Should().BeFalse();
+        parentGraph.CascadeEdges.Should().ContainSingle(e => e.Hop.ChildTable == "children");
+        parentGraph.RetainedTerminals.Should().ContainSingle(t => t.MatchesAllRows);
+
+        var childGraph = graph.EntityPlans[_idB].BlockingGraphs.Should().ContainSingle().Subject;
+        childGraph.TargetTable.Should().Be("children");
+        childGraph.HasCascadeIntermediates.Should().BeFalse();
+        childGraph.CascadeEdges.Should().ContainSingle(e => e.Hop.ChildTable == "grandchildren");
+        childGraph.RetainedTerminals.Should().ContainSingle(t => t.MatchesAllRows);
+
+        graph.EntityPlans[_idC].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]
@@ -181,17 +174,35 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idB, _idA);
 
-        var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
-        path.TargetSchema.Should().Be("public");
-        path.TargetTable.Should().Be("parents");
-        path.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        path.LeafMatchesAllRows.Should().BeTrue();
-        path.LeafRetainedTphFilters.Should().BeEmpty();
-        path.Hops.Should().HaveCount(2);
-        path.Hops[0].ChildTable.Should().Be("unmarked_mid");
-        path.Hops[0].ParentTable.Should().Be("parents");
-        path.Hops[1].ChildTable.Should().Be("retained_leaves");
-        path.Hops[1].ParentTable.Should().Be("unmarked_mid");
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.TargetSchema.Should().Be("public");
+        blockingGraph.TargetTable.Should().Be("parents");
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "parents"),
+                ("public", "retained_leaves"),
+                ("public", "unmarked_mid")
+            );
+        blockingGraph.TargetNodeId.Should().Be(0);
+        blockingGraph.CascadeEdges.Should().HaveCount(2);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e =>
+                e.FromNodeId == 0 && e.ToNodeId == 2 && e.Hop.ChildTable == "unmarked_mid"
+            );
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e =>
+                e.FromNodeId == 2 && e.ToNodeId == 1 && e.Hop.ChildTable == "retained_leaves"
+            );
+        blockingGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t =>
+                t.NodeId == 1 && t.MatchesAllRows && t.RetainedTphFilters.Count == 0
+            );
+        blockingGraph.RestrictTerminals.Should().BeEmpty();
     }
 
     [Fact]
@@ -215,7 +226,7 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var graph = ForeignKeyGraphPlanner.Build([parent], edges);
 
-        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+        graph.EntityPlans[_idA].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]
@@ -262,19 +273,22 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var graph = ForeignKeyGraphPlanner.Build([parent], edges);
 
-        graph.EntityPlans[_idA].BlockingPaths.Should().HaveCount(2);
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph.Nodes.Should().Equal(("public", "parents"), ("public", "unmarked_mid"));
+        blockingGraph.CascadeEdges.Should().ContainSingle(e => e.Hop.ChildTable == "unmarked_mid");
+        blockingGraph.RetainedTerminals.Should().BeEmpty();
+        blockingGraph.RestrictTerminals.Should().HaveCount(2);
 
-        var noActionPath = graph.EntityPlans[_idA].BlockingPaths[0];
-        noActionPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.NoAction);
-        noActionPath.LeafMatchesAllRows.Should().BeTrue();
-        noActionPath.Hops.Should().HaveCount(2);
-        noActionPath.Hops[1].ChildTable.Should().Be("no_action_child");
+        var noActionEdge = blockingGraph.RestrictTerminals[0];
+        noActionEdge.FromNodeId.Should().Be(1);
+        noActionEdge.TriggeringAction.Should().Be(ForeignKeyDeleteAction.NoAction);
+        noActionEdge.Hop.ChildTable.Should().Be("no_action_child");
 
-        var restrictPath = graph.EntityPlans[_idA].BlockingPaths[1];
-        restrictPath.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
-        restrictPath.LeafMatchesAllRows.Should().BeTrue();
-        restrictPath.Hops.Should().HaveCount(2);
-        restrictPath.Hops[1].ChildTable.Should().Be("restrict_child");
+        var restrictEdge = blockingGraph.RestrictTerminals[1];
+        restrictEdge.FromNodeId.Should().Be(1);
+        restrictEdge.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
+        restrictEdge.Hop.ChildTable.Should().Be("restrict_child");
     }
 
     [Fact]
@@ -325,30 +339,39 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
 
-        var paths = graph.EntityPlans[_idA].BlockingPaths;
-        paths.Should().HaveCount(3);
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "parents"),
+                ("public", "retained_grandchildren"),
+                ("public", "tph_items")
+            );
+        blockingGraph.CascadeEdges.Should().HaveCount(2);
+        blockingGraph.RetainedTerminals.Should().HaveCount(2);
 
-        // 1-hop partial TPH blocking path
-        paths[0].Hops.Should().HaveCount(1);
-        paths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        paths[0].LeafMatchesAllRows.Should().BeFalse();
-        paths[0]
-            .LeafRetainedTphFilters.Should()
+        // Full-table retained_grandchildren terminal (node 1)
+        var gcTerminal = blockingGraph.RetainedTerminals[0];
+        gcTerminal.NodeId.Should().Be(1);
+        gcTerminal.MatchesAllRows.Should().BeTrue();
+        gcTerminal.RetainedTphFilters.Should().BeEmpty();
+
+        // Partial TPH tph_items terminal (node 2)
+        var tphTerminal = blockingGraph.RetainedTerminals[1];
+        tphTerminal.NodeId.Should().Be(2);
+        tphTerminal.MatchesAllRows.Should().BeFalse();
+        tphTerminal
+            .RetainedTphFilters.Should()
             .ContainSingle()
             .Which.Should()
             .Be(tphSubtype.TphFilter);
 
-        // 2-hop continuation through unmarked siblings in tph_items -> retained_grandchildren
-        paths[1].Hops.Should().HaveCount(2);
-        paths[1].Hops[1].ChildTable.Should().Be("retained_grandchildren");
-        paths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        paths[1].LeafMatchesAllRows.Should().BeTrue();
-
-        // 2-hop continuation through unmarked siblings in tph_items -> unmarked_blocker (RESTRICT)
-        paths[2].Hops.Should().HaveCount(2);
-        paths[2].Hops[1].ChildTable.Should().Be("unmarked_blocker");
-        paths[2].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
-        paths[2].LeafMatchesAllRows.Should().BeTrue();
+        // Continuation through unmarked siblings in tph_items -> unmarked_blocker (RESTRICT)
+        var restrictTerminal = blockingGraph.RestrictTerminals.Should().ContainSingle().Subject;
+        restrictTerminal.FromNodeId.Should().Be(2);
+        restrictTerminal.Hop.ChildTable.Should().Be("unmarked_blocker");
+        restrictTerminal.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
     }
 
     [Fact]
@@ -387,10 +410,12 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var graph = ForeignKeyGraphPlanner.Build([parent, tphBase, tphSub, grandChild], edges);
 
-        var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
-        path.Hops.Should().HaveCount(1);
-        path.LeafMatchesAllRows.Should().BeTrue();
-        path.LeafRetainedTphFilters.Should().BeEmpty();
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeFalse();
+        blockingGraph.CascadeEdges.Should().ContainSingle();
+        blockingGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => t.MatchesAllRows && t.RetainedTphFilters.Count == 0);
     }
 
     [Fact]
@@ -473,26 +498,43 @@ public sealed class ForeignKeyGraphPlannerTests
         graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
 
         // tptEntity excludes fk_tpt_sub_base, keeps fk_ext_base and fk_ext_sub
-        var tptPaths = graph.EntityPlans[_idA].BlockingPaths;
-        tptPaths.Should().HaveCount(2);
-        tptPaths[0].TargetTable.Should().Be("tpt_base");
-        tptPaths[0].Hops[0].ChildTable.Should().Be("ext_ref_base");
-        tptPaths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
-        tptPaths[1].TargetTable.Should().Be("tpt_sub");
-        tptPaths[1].Hops[0].ChildTable.Should().Be("ext_ref_sub");
-        tptPaths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.NoAction);
+        var tptGraphs = graph.EntityPlans[_idA].BlockingGraphs;
+        tptGraphs.Should().HaveCount(2);
+        tptGraphs[0].TargetTable.Should().Be("tpt_base");
+        tptGraphs[0].HasCascadeIntermediates.Should().BeFalse();
+        tptGraphs[0].RestrictTerminals.Should().ContainSingle();
+        tptGraphs[0].RestrictTerminals[0].Hop.ChildTable.Should().Be("ext_ref_base");
+        tptGraphs[0]
+            .RestrictTerminals[0]
+            .TriggeringAction.Should()
+            .Be(ForeignKeyDeleteAction.Restrict);
+        tptGraphs[1].TargetTable.Should().Be("tpt_sub");
+        tptGraphs[1].HasCascadeIntermediates.Should().BeFalse();
+        tptGraphs[1].RestrictTerminals.Should().ContainSingle();
+        tptGraphs[1].RestrictTerminals[0].Hop.ChildTable.Should().Be("ext_ref_sub");
+        tptGraphs[1]
+            .RestrictTerminals[0]
+            .TriggeringAction.Should()
+            .Be(ForeignKeyDeleteAction.NoAction);
 
         // externalParent is blocked by transitive cascade into retained tpt_sub via tpt_base
-        var extParentPaths = graph.EntityPlans[_idB].BlockingPaths;
-        extParentPaths
+        var extParentGraph = graph
+            .EntityPlans[_idB]
+            .BlockingGraphs.Should()
+            .ContainSingle()
+            .Subject;
+        extParentGraph.TargetTable.Should().Be("external_parents");
+        extParentGraph.HasCascadeIntermediates.Should().BeTrue();
+        extParentGraph
+            .Nodes.Should()
+            .Equal(("public", "external_parents"), ("public", "tpt_base"), ("public", "tpt_sub"));
+        extParentGraph
+            .CascadeEdges.Select(e => e.Hop.ChildTable)
             .Should()
-            .ContainSingle(p =>
-                p.TargetTable == "external_parents"
-                && p.TriggeringAction == ForeignKeyDeleteAction.Cascade
-                && p.Hops.Count == 2
-                && p.Hops[0].ChildTable == "tpt_base"
-                && p.Hops[1].ChildTable == "tpt_sub"
-            );
+            .Equal("tpt_base", "tpt_sub");
+        extParentGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => extParentGraph.Nodes[t.NodeId].Table == "tpt_sub");
     }
 
     [Fact]
@@ -578,19 +620,23 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
 
-        var paths = graph.EntityPlans[_idB].BlockingPaths;
-        paths.Should().HaveCount(2);
-
-        paths[0].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        paths[0].Hops.Should().HaveCount(2);
-        paths[0].Hops[0].ChildTable.Should().Be("tpt_base");
-        paths[0].Hops[1].ChildTable.Should().Be("tpt_sub");
-
-        paths[1].TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
-        paths[1].Hops.Should().HaveCount(3);
-        paths[1].Hops[0].ChildTable.Should().Be("tpt_base");
-        paths[1].Hops[1].ChildTable.Should().Be("tpt_other_sub");
-        paths[1].Hops[2].ChildTable.Should().Be("ext_blocker");
+        var blockingGraph = graph.EntityPlans[_idB].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "external_parents"),
+                ("public", "tpt_base"),
+                ("public", "tpt_other_sub"),
+                ("public", "tpt_sub")
+            );
+        blockingGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => blockingGraph.Nodes[t.NodeId].Table == "tpt_sub");
+        var restrictTerminal = blockingGraph.RestrictTerminals.Should().ContainSingle().Subject;
+        blockingGraph.Nodes[restrictTerminal.FromNodeId].Table.Should().Be("tpt_other_sub");
+        restrictTerminal.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Restrict);
+        restrictTerminal.Hop.ChildTable.Should().Be("ext_blocker");
     }
 
     [Fact]
@@ -673,12 +719,22 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idB, _idC, _idA);
 
-        var parentPaths = graph.EntityPlans[_idA].BlockingPaths;
-        parentPaths.Should().HaveCount(2);
-        parentPaths[0].Hops.Select(h => h.ChildTable).Should().Equal("tpt_base", "tpt_sub_a");
-        parentPaths[1].Hops.Select(h => h.ChildTable).Should().Equal("tpt_base", "tpt_sub_b");
-        graph.EntityPlans[_idB].BlockingPaths.Should().BeEmpty();
-        graph.EntityPlans[_idC].BlockingPaths.Should().BeEmpty();
+        var parentGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        parentGraph.HasCascadeIntermediates.Should().BeTrue();
+        parentGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "alpha_parents"),
+                ("public", "tpt_base"),
+                ("public", "tpt_sub_a"),
+                ("public", "tpt_sub_b")
+            );
+        parentGraph
+            .RetainedTerminals.Select(t => parentGraph.Nodes[t.NodeId].Table)
+            .Should()
+            .Equal("tpt_sub_a", "tpt_sub_b");
+        graph.EntityPlans[_idB].BlockingGraphs.Should().BeEmpty();
+        graph.EntityPlans[_idC].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]
@@ -817,13 +873,15 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idA, _idB);
 
-        var nodePaths = graph.EntityPlans[_idA].BlockingPaths;
-        nodePaths.Should().HaveCount(2);
-        nodePaths.Should().OnlyContain(p => p.Hops.Count == 1 && p.Hops[0].IsSelfReference);
-        nodePaths
-            .Select(p => p.TriggeringAction)
-            .Should()
-            .Contain([ForeignKeyDeleteAction.Cascade, ForeignKeyDeleteAction.Restrict]);
+        var nodeGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        nodeGraph.HasCascadeIntermediates.Should().BeFalse();
+        nodeGraph.CascadeEdges.Should().ContainSingle(e => e.Hop.IsSelfReference);
+        nodeGraph.RetainedTerminals.Should().ContainSingle(t => t.NodeId == nodeGraph.TargetNodeId);
+        nodeGraph
+            .RestrictTerminals.Should()
+            .ContainSingle(r =>
+                r.Hop.IsSelfReference && r.TriggeringAction == ForeignKeyDeleteAction.Restrict
+            );
     }
 
     [Fact]
@@ -869,7 +927,7 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var graph = ForeignKeyGraphPlanner.Build([parent], edges);
 
-        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+        graph.EntityPlans[_idA].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]
@@ -1030,14 +1088,14 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graph.ChildFirstEntityOrder.Should().Equal(_idB, _idA);
 
-        var path = graph.EntityPlans[_idA].BlockingPaths.Should().ContainSingle().Subject;
-        path.TargetSchema.Should().Be("public");
-        path.TargetTable.Should().Be("alpha_part_parents");
-        path.TriggeringAction.Should().Be(ForeignKeyDeleteAction.Cascade);
-        path.LeafMatchesAllRows.Should().BeTrue();
-        path.Hops.Should().ContainSingle();
-        path.Hops[0].ChildTable.Should().Be("zeta_part_children_p1");
-        path.Hops[0].ParentTable.Should().Be("alpha_part_parents_p1");
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.TargetSchema.Should().Be("public");
+        blockingGraph.TargetTable.Should().Be("alpha_part_parents");
+        blockingGraph.HasCascadeIntermediates.Should().BeFalse();
+        blockingGraph.RetainedTerminals.Should().ContainSingle(t => t.MatchesAllRows);
+        blockingGraph.CascadeEdges.Should().ContainSingle();
+        blockingGraph.CascadeEdges[0].Hop.ChildTable.Should().Be("zeta_part_children_p1");
+        blockingGraph.CascadeEdges[0].Hop.ParentTable.Should().Be("alpha_part_parents_p1");
     }
 
     [Fact]
@@ -1074,10 +1132,11 @@ public sealed class ForeignKeyGraphPlannerTests
 
         var graph = ForeignKeyGraphPlanner.Build([parent, child], edges);
 
-        var paths = graph.EntityPlans[_idA].BlockingPaths;
-        paths.Should().HaveCount(2);
-        paths[0].Hops[0].ChildColumns.Should().Equal("created_by_id");
-        paths[1].Hops[0].ChildColumns.Should().Equal("updated_by_id");
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeFalse();
+        blockingGraph.CascadeEdges.Should().HaveCount(2);
+        blockingGraph.CascadeEdges[0].Hop.ChildColumns.Should().Equal("created_by_id");
+        blockingGraph.CascadeEdges[1].Hop.ChildColumns.Should().Equal("updated_by_id");
     }
 
     [Fact]
@@ -1116,7 +1175,7 @@ public sealed class ForeignKeyGraphPlannerTests
         var graph = ForeignKeyGraphPlanner.Build([parent, setNullChild, setDefaultChild], edges);
 
         graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
-        graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
+        graph.EntityPlans[_idA].BlockingGraphs.Should().BeEmpty();
     }
 
     [Fact]
@@ -1168,6 +1227,300 @@ public sealed class ForeignKeyGraphPlannerTests
 
         graphForward.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC, _idD);
         graphReversed.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC, _idD);
+    }
+
+    [Fact]
+    public void Self_referencing_unretained_intermediate_emits_cyclic_blocking_graph_with_self_edge()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var child = Entity(_idB, "public", "retained_children");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_folder_parent",
+                "public",
+                "folders",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_folder_self",
+                "public",
+                "folders",
+                ["parent_folder_id"],
+                "public",
+                "folders",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_child_folder",
+                "public",
+                "retained_children",
+                ["folder_id"],
+                "public",
+                "folders",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, child], edges);
+
+        graph.ChildFirstEntityOrder.Should().Equal(_idB, _idA);
+
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph
+            .Nodes.Should()
+            .Equal(("public", "folders"), ("public", "parents"), ("public", "retained_children"));
+        blockingGraph.TargetNodeId.Should().Be(1);
+        blockingGraph.CascadeEdges.Should().HaveCount(3);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 1 && e.ToNodeId == 0 && !e.Hop.IsSelfReference);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 0 && e.ToNodeId == 0 && e.Hop.IsSelfReference);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 0 && e.ToNodeId == 2 && !e.Hop.IsSelfReference);
+        blockingGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => t.NodeId == 2 && t.MatchesAllRows);
+        blockingGraph.RestrictTerminals.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Two_table_unretained_cycle_emits_cyclic_blocking_graph_with_both_cycle_edges()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var child = Entity(_idB, "public", "retained_children");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_u1_parent",
+                "public",
+                "u1",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_u2_u1",
+                "public",
+                "u2",
+                ["u1_id"],
+                "public",
+                "u1",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_u1_u2",
+                "public",
+                "u1",
+                ["u2_id"],
+                "public",
+                "u2",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                4,
+                "fk_child_u1",
+                "public",
+                "retained_children",
+                ["u1_id"],
+                "public",
+                "u1",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, child], edges);
+
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph
+            .Nodes.Should()
+            .Equal(
+                ("public", "parents"),
+                ("public", "retained_children"),
+                ("public", "u1"),
+                ("public", "u2")
+            );
+        blockingGraph.TargetNodeId.Should().Be(0);
+        blockingGraph.CascadeEdges.Should().HaveCount(4);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 0 && e.ToNodeId == 2);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 2 && e.ToNodeId == 3);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 3 && e.ToNodeId == 2);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 2 && e.ToNodeId == 1);
+        blockingGraph
+            .RetainedTerminals.Should()
+            .ContainSingle(t => t.NodeId == 1 && t.MatchesAllRows);
+    }
+
+    [Fact]
+    public void Cyclic_unretained_intermediate_leading_to_restrict_and_no_action_emits_cyclic_blocking_graph()
+    {
+        var parent = Entity(_idA, "public", "parents");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_u_parent",
+                "public",
+                "u_nodes",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_u_self",
+                "public",
+                "u_nodes",
+                ["parent_node_id"],
+                "public",
+                "u_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                3,
+                "fk_r_u",
+                "public",
+                "r_blockers",
+                ["u_id"],
+                "public",
+                "u_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                4,
+                "fk_na_u",
+                "public",
+                "na_blockers",
+                ["u_id"],
+                "public",
+                "u_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.NoAction
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent], edges);
+
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph.Nodes.Should().Equal(("public", "parents"), ("public", "u_nodes"));
+        blockingGraph.TargetNodeId.Should().Be(0);
+        blockingGraph.CascadeEdges.Should().HaveCount(2);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 0 && e.ToNodeId == 1);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 1 && e.ToNodeId == 1 && e.Hop.IsSelfReference);
+        blockingGraph.RetainedTerminals.Should().BeEmpty();
+        blockingGraph.RestrictTerminals.Should().HaveCount(2);
+        blockingGraph
+            .RestrictTerminals.Should()
+            .ContainSingle(r =>
+                r.FromNodeId == 1
+                && r.TriggeringAction == ForeignKeyDeleteAction.NoAction
+                && r.Hop.ChildTable == "na_blockers"
+            );
+        blockingGraph
+            .RestrictTerminals.Should()
+            .ContainSingle(r =>
+                r.FromNodeId == 1
+                && r.TriggeringAction == ForeignKeyDeleteAction.Restrict
+                && r.Hop.ChildTable == "r_blockers"
+            );
+    }
+
+    [Fact]
+    public void Self_referencing_partial_tph_intermediate_emits_cyclic_blocking_graph_with_tph_terminal()
+    {
+        var parent = Entity(_idA, "public", "parents");
+        var tphSubtype = Entity(_idB, "public", "tph_nodes", matchesAllRows: false);
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_tph_parent",
+                "public",
+                "tph_nodes",
+                ["parent_id"],
+                "public",
+                "parents",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+            Edge(
+                2,
+                "fk_tph_self",
+                "public",
+                "tph_nodes",
+                ["parent_node_id"],
+                "public",
+                "tph_nodes",
+                ["id"],
+                ForeignKeyDeleteAction.Cascade
+            ),
+        };
+
+        var graph = ForeignKeyGraphPlanner.Build([parent, tphSubtype], edges);
+
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeTrue();
+        blockingGraph.Nodes.Should().Equal(("public", "parents"), ("public", "tph_nodes"));
+        blockingGraph.TargetNodeId.Should().Be(0);
+        blockingGraph.CascadeEdges.Should().HaveCount(2);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 0 && e.ToNodeId == 1);
+        blockingGraph
+            .CascadeEdges.Should()
+            .ContainSingle(e => e.FromNodeId == 1 && e.ToNodeId == 1 && e.Hop.IsSelfReference);
+        var terminal = blockingGraph.RetainedTerminals.Should().ContainSingle().Subject;
+        terminal.NodeId.Should().Be(1);
+        terminal.MatchesAllRows.Should().BeFalse();
+        terminal
+            .RetainedTphFilters.Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(tphSubtype.TphFilter);
+        blockingGraph.RestrictTerminals.Should().BeEmpty();
     }
 
     private static ColumnMetadata PkCol() => new("id", typeof(Guid), "uuid", null);

@@ -18,7 +18,7 @@ internal sealed record HostDeleteCascadeGraphTarget(
     string TargetTable,
     IReadOnlyList<(string Schema, string Table)> Nodes,
     int TargetNodeId,
-    IReadOnlyList<PlannedHostDeleteCascadeEdge> Edges,
+    IReadOnlyList<CascadeGraphEdge> Edges,
     IReadOnlyList<HostDeleteCascadeDescendant> Descendants
 );
 

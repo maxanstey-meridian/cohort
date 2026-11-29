@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text;
 using Cohort.Modules.Registry.Contracts;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql;
@@ -496,6 +497,162 @@ internal static class PostgresParameterBinder
         return string.Concat(prefix, suffix);
     }
 
+    internal static string NormalizeScalarStoreType(string storeType)
+    {
+        if (string.IsNullOrWhiteSpace(storeType))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = storeType.Trim();
+        if (IsArrayStoreType(trimmed))
+        {
+            return trimmed;
+        }
+
+        var withoutSchema = StripLeadingSchemaQualifier(trimmed);
+        var withoutModifiers = StripParenthesizedModifiers(withoutSchema).Trim();
+        var unquoted = StripSurroundingQuotes(withoutModifiers);
+        return CollapseWhitespace(unquoted);
+    }
+
+    private static bool IsArrayStoreType(string trimmed) =>
+        trimmed.EndsWith("[]", StringComparison.Ordinal)
+        || (
+            trimmed.Length > 5
+            && trimmed.EndsWith("array", StringComparison.OrdinalIgnoreCase)
+            && char.IsWhiteSpace(trimmed[^6])
+        );
+
+    private static string StripLeadingSchemaQualifier(string value)
+    {
+        if (value.Length == 0)
+        {
+            return value;
+        }
+
+        if (value[0] == '"')
+        {
+            var i = 1;
+            while (i < value.Length)
+            {
+                if (value[i] == '"')
+                {
+                    if (i + 1 < value.Length && value[i + 1] == '"')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    var afterQuote = i + 1;
+                    while (afterQuote < value.Length && char.IsWhiteSpace(value[afterQuote]))
+                    {
+                        afterQuote++;
+                    }
+
+                    if (afterQuote < value.Length && value[afterQuote] == '.')
+                    {
+                        return value[(afterQuote + 1)..].TrimStart();
+                    }
+
+                    return value;
+                }
+
+                i++;
+            }
+
+            return value;
+        }
+
+        var dotIndex = value.IndexOf('.');
+        if (dotIndex <= 0)
+        {
+            return value;
+        }
+
+        for (var i = 0; i < dotIndex; i++)
+        {
+            if (char.IsWhiteSpace(value[i]) || value[i] == '(')
+            {
+                return value;
+            }
+        }
+
+        return value[(dotIndex + 1)..].TrimStart();
+    }
+
+    private static string StripParenthesizedModifiers(string value)
+    {
+        var openParen = value.IndexOf('(');
+        if (openParen < 0)
+        {
+            return value;
+        }
+
+        var sb = new StringBuilder(value.Length);
+        var index = 0;
+        while (index < value.Length)
+        {
+            if (value[index] == '(')
+            {
+                var closeParen = value.IndexOf(')', index + 1);
+                if (closeParen < 0)
+                {
+                    sb.Append(value, index, value.Length - index);
+                    break;
+                }
+
+                index = closeParen + 1;
+                continue;
+            }
+
+            sb.Append(value[index]);
+            index++;
+        }
+
+        return sb.ToString();
+    }
+
+    private static string StripSurroundingQuotes(string value)
+    {
+        if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+        {
+            return value[1..^1].Replace("\"\"", "\"", StringComparison.Ordinal);
+        }
+
+        return value;
+    }
+
+    private static string CollapseWhitespace(string value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(trimmed.Length);
+        var inWhitespace = false;
+        foreach (var ch in trimmed)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!inWhitespace)
+                {
+                    sb.Append(' ');
+                    inWhitespace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                inWhitespace = false;
+            }
+        }
+
+        return sb.ToString();
+    }
+
     private static object AdjustTemporalKind(object coercedValue, string storeType)
     {
         if (coercedValue is not DateTime coercedDateTime)
@@ -653,12 +810,16 @@ internal static class PostgresParameterBinder
         };
     }
 
-    internal static bool IsTimestampWithTimeZone(string storeType) =>
-        !string.IsNullOrWhiteSpace(storeType)
-        && (
-            storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase)
-            || storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
-        );
+    internal static bool IsTimestampWithTimeZone(string storeType)
+    {
+        var normalized = NormalizeScalarStoreType(storeType);
+        return string.Equals(normalized, "timestamptz", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                normalized,
+                "timestamp with time zone",
+                StringComparison.OrdinalIgnoreCase
+            );
+    }
 
     internal static NpgsqlParameter CreateCutoffParameter(
         ColumnMetadata anchorColumn,
@@ -707,20 +868,13 @@ internal static class PostgresParameterBinder
 
     internal static bool IsTimestampWithoutTimeZone(string storeType)
     {
-        if (string.IsNullOrWhiteSpace(storeType))
-        {
-            return false;
-        }
-
-        if (
-            storeType.Contains("timestamptz", StringComparison.OrdinalIgnoreCase)
-            || storeType.Contains("with time zone", StringComparison.OrdinalIgnoreCase)
-        )
-        {
-            return false;
-        }
-
-        return storeType.Contains("timestamp", StringComparison.OrdinalIgnoreCase);
+        var normalized = NormalizeScalarStoreType(storeType);
+        return string.Equals(normalized, "timestamp", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                normalized,
+                "timestamp without time zone",
+                StringComparison.OrdinalIgnoreCase
+            );
     }
 
     private static NpgsqlParameter CreateStringParameter(
@@ -729,46 +883,45 @@ internal static class PostgresParameterBinder
         string storeType
     )
     {
-        if (!string.IsNullOrWhiteSpace(storeType))
+        var normalized = NormalizeScalarStoreType(storeType);
+        if (string.Equals(normalized, "jsonb", StringComparison.OrdinalIgnoreCase))
         {
-            if (storeType.Contains("jsonb", StringComparison.OrdinalIgnoreCase))
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Jsonb) { Value = value };
-            }
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Jsonb) { Value = value };
+        }
 
-            if (storeType.Contains("json", StringComparison.OrdinalIgnoreCase))
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Json) { Value = value };
-            }
+        if (string.Equals(normalized, "json", StringComparison.OrdinalIgnoreCase))
+        {
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Json) { Value = value };
+        }
 
-            if (
-                storeType.Contains("uuid", StringComparison.OrdinalIgnoreCase)
-                && Guid.TryParse(value, out var parsedGuid)
-            )
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Uuid) { Value = parsedGuid };
-            }
+        if (
+            string.Equals(normalized, "uuid", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(value, out var parsedGuid)
+        )
+        {
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Uuid) { Value = parsedGuid };
+        }
 
-            if (storeType.Contains("citext", StringComparison.OrdinalIgnoreCase))
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Citext) { Value = value };
-            }
+        if (string.Equals(normalized, "citext", StringComparison.OrdinalIgnoreCase))
+        {
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Citext) { Value = value };
+        }
 
-            if (
-                storeType.StartsWith("varchar", StringComparison.OrdinalIgnoreCase)
-                || storeType.StartsWith("character varying", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Varchar) { Value = value };
-            }
+        if (
+            string.Equals(normalized, "varchar", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "character varying", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Varchar) { Value = value };
+        }
 
-            if (
-                storeType.StartsWith("char", StringComparison.OrdinalIgnoreCase)
-                || storeType.StartsWith("character", StringComparison.OrdinalIgnoreCase)
-            )
-            {
-                return new NpgsqlParameter(parameterName, NpgsqlDbType.Char) { Value = value };
-            }
+        if (
+            string.Equals(normalized, "char", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "character", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "bpchar", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return new NpgsqlParameter(parameterName, NpgsqlDbType.Char) { Value = value };
         }
 
         return new NpgsqlParameter(parameterName, NpgsqlDbType.Text) { Value = value };

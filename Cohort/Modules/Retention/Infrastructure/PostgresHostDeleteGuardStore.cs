@@ -597,101 +597,27 @@ internal sealed class PostgresHostDeleteGuardStore(
         CancellationToken cancellationToken
     )
     {
-        var cteSql = BuildCascadeGraphCte(qualifiedOwning, targetBinding, graph);
-        var findSql =
-            $"{cteSql}\nSELECT DISTINCT node_id, row_tableoid::text, row_ctid::text FROM cascade_walk WHERE NOT is_seed;";
+        var seedSql = BuildTargetSeedSql(qualifiedOwning, targetBinding, graph.TargetNodeId);
+        var cteSql = PostgresCascadeWalkSql.BuildCascadeWalkCte(seedSql, graph.Nodes, graph.Edges);
 
-        // Loop find + lock until a fresh READ COMMITTED snapshot after locking discovers zero new
-        // unlocked tuples. This closes both READ COMMITTED races on recursive cascades:
-        // 1) a concurrent UPDATE moving a discovered tuple's ctid causes EvalPlanQual to skip it
-        //    on the first pass (it is not added to lockedTuples, so the next pass locks its new
-        //    ctid);
-        // 2) a concurrent INSERT attaching a child under a not-yet-locked descendant is discovered
-        //    and locked on the following pass once its parent is pinned FOR UPDATE.
-        var lockedTuples = new HashSet<(int NodeId, string TableOid, string Ctid)>();
-        var pendingByNode = new SortedDictionary<int, (List<string> Oids, List<string> Ctids)>();
-
-        while (true)
-        {
-            pendingByNode.Clear();
-
-            await using (
-                var findCmd = new NpgsqlCommand(
-                    findSql,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                )
+        var lockedTuples = await PostgresCascadeWalkSql
+            .LockReachableRowsToFixpointAsync(
+                unitOfWork,
+                cteSql,
+                graph.Nodes,
+                cmd =>
+                {
+                    cmd.Parameters.Add(
+                        new NpgsqlParameter("tableOid", NpgsqlDbType.Text) { Value = tableOid }
+                    );
+                    cmd.Parameters.Add(
+                        new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid }
+                    );
+                },
+                nodeIdsToLock: null,
+                cancellationToken
             )
-            {
-                findCmd.Parameters.Add(
-                    new NpgsqlParameter("tableOid", NpgsqlDbType.Text) { Value = tableOid }
-                );
-                findCmd.Parameters.Add(
-                    new NpgsqlParameter("ctid", NpgsqlDbType.Text) { Value = ctid }
-                );
-
-                await using var reader = await findCmd
-                    .ExecuteReaderAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    var nodeId = reader.GetInt32(0);
-                    var rowOid = reader.GetString(1);
-                    var rowCtid = reader.GetString(2);
-                    if (lockedTuples.Contains((nodeId, rowOid, rowCtid)))
-                    {
-                        continue;
-                    }
-
-                    if (!pendingByNode.TryGetValue(nodeId, out var lists))
-                    {
-                        lists = ([], []);
-                        pendingByNode[nodeId] = lists;
-                    }
-
-                    lists.Oids.Add(rowOid);
-                    lists.Ctids.Add(rowCtid);
-                }
-            }
-
-            if (pendingByNode.Count == 0)
-            {
-                break;
-            }
-
-            foreach (var (nodeId, (oids, ctids)) in pendingByNode)
-            {
-                var (nodeSchema, nodeTable) = graph.Nodes[nodeId];
-                var qualifiedNode = PostgresRowLocatorSql.QualifyTable(nodeSchema, nodeTable);
-                var lockNodeSql = BuildLockTuplesSql(qualifiedNode);
-
-                await using var lockCmd = new NpgsqlCommand(
-                    lockNodeSql,
-                    unitOfWork.Connection,
-                    unitOfWork.Transaction
-                );
-                lockCmd.Parameters.Add(
-                    new NpgsqlParameter("rowOids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    {
-                        Value = oids.ToArray(),
-                    }
-                );
-                lockCmd.Parameters.Add(
-                    new NpgsqlParameter("rowCtids", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    {
-                        Value = ctids.ToArray(),
-                    }
-                );
-
-                await using var lockReader = await lockCmd
-                    .ExecuteReaderAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                while (await lockReader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    lockedTuples.Add((nodeId, lockReader.GetString(0), lockReader.GetString(1)));
-                }
-            }
-        }
+            .ConfigureAwait(false);
 
         if (lockedTuples.Count == 0)
         {
@@ -737,16 +663,6 @@ internal sealed class PostgresHostDeleteGuardStore(
                 .ConfigureAwait(false);
         }
     }
-
-    private static string BuildLockTuplesSql(string qualifiedTable) => $"""
-        SELECT lock_t.tableoid::text, lock_t.ctid::text
-        FROM unnest(@rowOids, @rowCtids) AS u(row_tableoid, row_ctid)
-        JOIN {qualifiedTable} lock_t
-          ON lock_t.tableoid = u.row_tableoid::oid
-         AND lock_t.ctid = u.row_ctid::tid
-        ORDER BY lock_t.tableoid, lock_t.ctid
-        FOR UPDATE OF lock_t;
-        """;
 
     private static async Task LockTptDescendantAncestorsAsync(
         PostgresUnitOfWork unitOfWork,
@@ -1032,7 +948,12 @@ internal sealed class PostgresHostDeleteGuardStore(
                 continue;
             }
 
-            var cteSql = BuildCascadeGraphCte(qualifiedOwning, targetBinding, graph);
+            var seedSql = BuildTargetSeedSql(qualifiedOwning, targetBinding, graph.TargetNodeId);
+            var cteSql = PostgresCascadeWalkSql.BuildCascadeWalkCte(
+                seedSql,
+                graph.Nodes,
+                graph.Edges
+            );
 
             for (var d = 0; d < graph.Descendants.Count; d++)
             {
@@ -1470,17 +1391,15 @@ internal sealed class PostgresHostDeleteGuardStore(
         );
     }
 
-    private static string BuildCascadeGraphCte(
+    private static string BuildTargetSeedSql(
         string qualifiedOwning,
         (string Alias, string JoinClause) targetBinding,
-        HostDeleteCascadeGraphTarget graph
+        int targetNodeId
     )
     {
         var sb = new StringBuilder();
-        sb.Append(
-            "WITH RECURSIVE cascade_walk(node_id, row_tableoid, row_ctid, is_seed) AS (SELECT "
-        );
-        sb.Append(graph.TargetNodeId.ToString(CultureInfo.InvariantCulture));
+        sb.Append("SELECT ");
+        sb.Append(targetNodeId.ToString(CultureInfo.InvariantCulture));
         sb.Append(", ");
         sb.Append(targetBinding.Alias);
         sb.Append(".tableoid, ");
@@ -1494,44 +1413,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             sb.Append(targetBinding.JoinClause);
         }
 
-        sb.Append(" WHERE p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid UNION ");
-        sb.Append(
-            "SELECT next_row.node_id, next_row.row_tableoid, next_row.row_ctid, FALSE FROM cascade_walk prev_ref CROSS JOIN LATERAL ("
-        );
-
-        for (var i = 0; i < graph.Edges.Count; i++)
-        {
-            if (i > 0)
-            {
-                sb.Append(" UNION ALL ");
-            }
-
-            var edge = graph.Edges[i];
-            var (fromSchema, fromTable) = graph.Nodes[edge.FromNodeId];
-            var qualifiedFrom = PostgresRowLocatorSql.QualifyTable(fromSchema, fromTable);
-
-            sb.Append("SELECT ");
-            sb.Append(edge.ToNodeId.ToString(CultureInfo.InvariantCulture));
-            sb.Append(" AS node_id, c.tableoid AS row_tableoid, c.ctid AS row_ctid FROM ");
-            sb.Append(qualifiedFrom);
-            sb.Append(" prev_t");
-            ForeignKeyBlockingSql.AppendHopJoin(
-                sb,
-                edge.Hop,
-                "c",
-                "prev_t",
-                fromSchema,
-                fromTable,
-                excludeSelfTuple: true
-            );
-            sb.Append(" WHERE prev_ref.node_id = ");
-            sb.Append(edge.FromNodeId.ToString(CultureInfo.InvariantCulture));
-            sb.Append(
-                " AND prev_t.tableoid = prev_ref.row_tableoid AND prev_t.ctid = prev_ref.row_ctid"
-            );
-        }
-
-        sb.Append(") AS next_row)");
+        sb.Append(" WHERE p.tableoid = @tableOid::oid AND p.ctid = @ctid::tid");
         return sb.ToString();
     }
 

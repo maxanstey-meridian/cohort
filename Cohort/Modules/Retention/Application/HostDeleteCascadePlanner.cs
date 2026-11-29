@@ -2,12 +2,6 @@ using Cohort.Modules.Registry.Contracts;
 
 namespace Cohort.Modules.Retention.Application;
 
-internal sealed record PlannedHostDeleteCascadeEdge(
-    int FromNodeId,
-    int ToNodeId,
-    CascadePathHop Hop
-);
-
 internal sealed record PlannedHostDeleteCascadeDescendant(
     int NodeId,
     RetainedEntityMetadata DescendantEntity
@@ -18,7 +12,7 @@ internal sealed record PlannedHostDeleteCascadeGraph(
     string TargetTable,
     IReadOnlyList<(string Schema, string Table)> Nodes,
     int TargetNodeId,
-    IReadOnlyList<PlannedHostDeleteCascadeEdge> Edges,
+    IReadOnlyList<CascadeGraphEdge> Edges,
     IReadOnlyList<PlannedHostDeleteCascadeDescendant> Descendants
 );
 
@@ -64,7 +58,7 @@ internal static class HostDeleteCascadePlanner
         foreach (var entity in entities)
         {
             var seenForEntity = new HashSet<(string Schema, string Table)>();
-            foreach (var ownedTable in EnumerateOwnedTables(entity))
+            foreach (var ownedTable in entity.EnumerateOwnedTables())
             {
                 if (!seenForEntity.Add(ownedTable))
                 {
@@ -95,31 +89,6 @@ internal static class HostDeleteCascadePlanner
         return map;
     }
 
-    private static IEnumerable<(string Schema, string Table)> EnumerateOwnedTables(
-        RetainedEntityMetadata entity
-    )
-    {
-        if (entity.TptHierarchy is not null)
-        {
-            if (entity.Schema is not null && entity.TableName is not null)
-            {
-                yield return (entity.Schema, entity.TableName);
-            }
-
-            foreach (var ownedDescendant in entity.TptHierarchy.OwnedDescendantTables)
-            {
-                yield return (ownedDescendant.Schema, ownedDescendant.TableName);
-            }
-
-            yield break;
-        }
-
-        foreach (var physicalTable in entity.PhysicalTables)
-        {
-            yield return (physicalTable.Schema, physicalTable.TableName);
-        }
-    }
-
     private static Dictionary<
         (string Schema, string Table),
         List<ForeignKeyEdge>
@@ -145,7 +114,7 @@ internal static class HostDeleteCascadePlanner
 
         foreach (var list in index.Values)
         {
-            list.Sort(CompareEdges);
+            list.Sort(ForeignKeyEdge.Compare);
         }
 
         return index;
@@ -161,7 +130,7 @@ internal static class HostDeleteCascadePlanner
         var seenStartTables = new HashSet<(string Schema, string Table)>();
         var tptLinks = targetEntity.TptHierarchy?.InheritanceLinks ?? [];
         var selfOwnedTptTables = targetEntity.TptHierarchy is not null
-            ? new HashSet<(string Schema, string Table)>(EnumerateOwnedTables(targetEntity))
+            ? new HashSet<(string Schema, string Table)>(targetEntity.EnumerateOwnedTables())
             : null;
 
         foreach (var physicalTable in targetEntity.PhysicalTables)
@@ -307,10 +276,8 @@ internal static class HostDeleteCascadePlanner
             nodeIdByTable[nodes[i]] = i;
         }
 
-        var seenEdges = new HashSet<PlannedHostDeleteCascadeEdge>(
-            PlannedCascadeEdgeComparer.Instance
-        );
-        var plannedEdges = new List<PlannedHostDeleteCascadeEdge>();
+        var seenEdges = new HashSet<CascadeGraphEdge>();
+        var plannedEdges = new List<CascadeGraphEdge>();
         foreach (var (from, to, edge) in forwardEdges)
         {
             if (!canReachDescendant.Contains(from) || !canReachDescendant.Contains(to))
@@ -318,11 +285,10 @@ internal static class HostDeleteCascadePlanner
                 continue;
             }
 
-            var hop = CreateHop(edge, isSelfRef: from == to);
-            var plannedEdge = new PlannedHostDeleteCascadeEdge(
+            var plannedEdge = new CascadeGraphEdge(
                 nodeIdByTable[from],
                 nodeIdByTable[to],
-                hop
+                edge.ToCascadePathHop()
             );
             if (seenEdges.Add(plannedEdge))
             {
@@ -330,7 +296,7 @@ internal static class HostDeleteCascadePlanner
             }
         }
 
-        plannedEdges.Sort(ComparePlannedEdges);
+        plannedEdges.Sort(CascadeGraphEdge.Compare);
 
         var descendants = new List<PlannedHostDeleteCascadeDescendant>();
         foreach (var node in descendantNodes)
@@ -365,17 +331,6 @@ internal static class HostDeleteCascadePlanner
         );
     }
 
-    private static CascadePathHop CreateHop(ForeignKeyEdge edge, bool isSelfRef) =>
-        new(
-            edge.ChildSchema,
-            edge.ChildTable,
-            edge.ChildColumns,
-            edge.ParentSchema,
-            edge.ParentTable,
-            edge.ParentColumns,
-            isSelfRef
-        );
-
     private static bool IsSelfOwnedTptInheritanceLink(
         IReadOnlyList<TptInheritanceLink> links,
         HashSet<(string Schema, string Table)>? selfOwnedTptTables,
@@ -407,156 +362,5 @@ internal static class HostDeleteCascadePlanner
         }
 
         return false;
-    }
-
-    private static int CompareEdges(ForeignKeyEdge left, ForeignKeyEdge right)
-    {
-        var cmp = StringComparer.Ordinal.Compare(left.ChildSchema, right.ChildSchema);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.ChildTable, right.ChildTable);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = CompareStringLists(left.ChildColumns, right.ChildColumns);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.ConstraintName, right.ConstraintName);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        return left.ConstraintOid.CompareTo(right.ConstraintOid);
-    }
-
-    private static int ComparePlannedEdges(
-        PlannedHostDeleteCascadeEdge left,
-        PlannedHostDeleteCascadeEdge right
-    )
-    {
-        var cmp = left.FromNodeId.CompareTo(right.FromNodeId);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = left.ToNodeId.CompareTo(right.ToNodeId);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.Hop.ChildSchema, right.Hop.ChildSchema);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.Hop.ChildTable, right.Hop.ChildTable);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = CompareStringLists(left.Hop.ChildColumns, right.Hop.ChildColumns);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.Hop.ParentSchema, right.Hop.ParentSchema);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = StringComparer.Ordinal.Compare(left.Hop.ParentTable, right.Hop.ParentTable);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        cmp = CompareStringLists(left.Hop.ParentColumns, right.Hop.ParentColumns);
-        if (cmp != 0)
-        {
-            return cmp;
-        }
-
-        return left.Hop.IsSelfReference.CompareTo(right.Hop.IsSelfReference);
-    }
-
-    private static int CompareStringLists(IReadOnlyList<string> left, IReadOnlyList<string> right)
-    {
-        var minCount = Math.Min(left.Count, right.Count);
-        for (var i = 0; i < minCount; i++)
-        {
-            var cmp = StringComparer.Ordinal.Compare(left[i], right[i]);
-            if (cmp != 0)
-            {
-                return cmp;
-            }
-        }
-
-        return left.Count.CompareTo(right.Count);
-    }
-
-    private sealed class PlannedCascadeEdgeComparer
-        : IEqualityComparer<PlannedHostDeleteCascadeEdge>
-    {
-        public static readonly PlannedCascadeEdgeComparer Instance = new();
-
-        public bool Equals(PlannedHostDeleteCascadeEdge? x, PlannedHostDeleteCascadeEdge? y)
-        {
-            if (ReferenceEquals(x, y))
-            {
-                return true;
-            }
-
-            if (x is null || y is null)
-            {
-                return false;
-            }
-
-            return x.FromNodeId == y.FromNodeId
-                && x.ToNodeId == y.ToNodeId
-                && x.Hop.IsSelfReference == y.Hop.IsSelfReference
-                && (x.Hop.ChildSchema, x.Hop.ChildTable) == (y.Hop.ChildSchema, y.Hop.ChildTable)
-                && (x.Hop.ParentSchema, x.Hop.ParentTable)
-                    == (y.Hop.ParentSchema, y.Hop.ParentTable)
-                && x.Hop.ChildColumns.SequenceEqual(y.Hop.ChildColumns, StringComparer.Ordinal)
-                && x.Hop.ParentColumns.SequenceEqual(y.Hop.ParentColumns, StringComparer.Ordinal);
-        }
-
-        public int GetHashCode(PlannedHostDeleteCascadeEdge obj)
-        {
-            var hash = new HashCode();
-            hash.Add(obj.FromNodeId);
-            hash.Add(obj.ToNodeId);
-            hash.Add(obj.Hop.IsSelfReference);
-            hash.Add(obj.Hop.ChildSchema, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ChildTable, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ParentSchema, StringComparer.Ordinal);
-            hash.Add(obj.Hop.ParentTable, StringComparer.Ordinal);
-            foreach (var col in obj.Hop.ChildColumns)
-            {
-                hash.Add(col, StringComparer.Ordinal);
-            }
-
-            foreach (var col in obj.Hop.ParentColumns)
-            {
-                hash.Add(col, StringComparer.Ordinal);
-            }
-
-            return hash.ToHashCode();
-        }
     }
 }

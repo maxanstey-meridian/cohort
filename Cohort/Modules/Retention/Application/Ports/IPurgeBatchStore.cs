@@ -13,7 +13,7 @@ internal sealed record PurgeEntityWorkItem(
     RetainedEntityMetadata Entity,
     DateTimeOffset EffectiveCutoffUtc,
     DateOnly EffectiveCutoffDate,
-    IReadOnlyList<BlockingForeignKeyPath> BlockingPaths,
+    IReadOnlyList<BlockingForeignKeyGraph> BlockingGraphs,
     ErasureFilter? ErasureFilter = null,
     bool RecordRowKeys = true,
     TimeZoneInfo? TimeZone = null

@@ -194,7 +194,7 @@ internal sealed class RetentionErasureService(
                                         entity,
                                         legalMinCutoffUtc,
                                         legalMinCutoffDate,
-                                        BlockingPaths: [],
+                                        BlockingGraphs: [],
                                         ErasureFilter: erasureFilter,
                                         RecordRowKeys: false,
                                         TimeZone: timeZone

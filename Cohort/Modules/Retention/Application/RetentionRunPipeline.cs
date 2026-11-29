@@ -129,15 +129,20 @@ internal sealed partial class RetentionRunPipeline(
             var workItemsByEntityId = new Dictionary<Guid, RetentionWorkItem>(workItems.Count);
             foreach (var workItem in workItems)
             {
-                var blockingPaths = fkGraph.EntityPlans.TryGetValue(
+                var blockingGraphs = fkGraph.EntityPlans.TryGetValue(
                     workItem.Entity.EntityId,
                     out var entityPlan
                 )
-                    ? entityPlan.BlockingPaths
+                    ? entityPlan.BlockingGraphs
                     : [];
 
                 workItemsByEntityId[workItem.Entity.EntityId] = workItem is PurgeRetentionWorkItem p
-                    ? new PurgeRetentionWorkItem(p.WorkItem with { BlockingPaths = blockingPaths })
+                    ? new PurgeRetentionWorkItem(
+                        p.WorkItem with
+                        {
+                            BlockingGraphs = blockingGraphs,
+                        }
+                    )
                     : workItem;
             }
 

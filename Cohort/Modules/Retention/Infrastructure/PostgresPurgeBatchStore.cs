@@ -87,9 +87,9 @@ internal sealed class PostgresPurgeBatchStore(
         var asOfUtc = asOf.ToUniversalTime();
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
 
-        var targetBlockingPaths = FilterBlockingPathsForTarget(item.BlockingPaths, target);
+        var targetBlockingGraphs = FilterBlockingGraphsForTarget(item.BlockingGraphs, target);
         var blockingClause = ForeignKeyBlockingSql.BuildPredicate(
-            targetBlockingPaths,
+            targetBlockingGraphs,
             (schema, table) =>
                 string.Equals(schema, target.Schema, StringComparison.Ordinal)
                 && string.Equals(table, target.TableName, StringComparison.Ordinal)
@@ -101,12 +101,9 @@ internal sealed class PostgresPurgeBatchStore(
             "FALSE",
             StringComparison.Ordinal
         );
-        var intermediateLockSqls = hasBlockingCheck
-            ? ForeignKeyBlockingSql.BuildIntermediateLockStatements(
-                targetBlockingPaths,
-                qualifiedTable,
-                "lockedTableOids",
-                "lockedCtids"
+        var intermediateLockPlans = hasBlockingCheck
+            ? BuildIntermediateLockPlans(targetBlockingGraphs, qualifiedTable, static (_, _) =>
+                ("p", string.Empty)
             )
             : [];
 
@@ -131,12 +128,11 @@ internal sealed class PostgresPurgeBatchStore(
             eligibility: null,
             executeStatement2Async: async (unitOfWork, s1, ct) =>
             {
-                if (intermediateLockSqls.Count > 0)
+                if (intermediateLockPlans.Count > 0)
                 {
-                    await ExecuteLockStatementsAsync(
-                            unitOfWork.Connection,
-                            unitOfWork.Transaction,
-                            intermediateLockSqls,
+                    await LockIntermediateCascadeNodesAsync(
+                            unitOfWork,
+                            intermediateLockPlans,
                             s1.LockedTableOids,
                             s1.LockedCtids,
                             ct
@@ -257,7 +253,7 @@ internal sealed class PostgresPurgeBatchStore(
         var referencedAncestors = new SortedSet<int>();
         var referencedDescendants = new SortedSet<int>();
         var blockingClause = ForeignKeyBlockingSql.BuildPredicate(
-            item.BlockingPaths,
+            item.BlockingGraphs,
             (schema, table) =>
             {
                 if (
@@ -317,7 +313,8 @@ internal sealed class PostgresPurgeBatchStore(
             StringComparison.Ordinal
         );
 
-        var preClassifyLockSqls = new List<string>();
+        var ownedDescendantLockSqls = new List<string>();
+        List<IntermediateLockPlan> intermediateLockPlans = [];
         if (hasBlockingCheck)
         {
             if (referencedDescendants.Count > 0)
@@ -338,7 +335,7 @@ internal sealed class PostgresPurgeBatchStore(
                         desc.PrimaryKeyColumns,
                         plan.QuotedPkOnT
                     );
-                    preClassifyLockSqls.Add(
+                    ownedDescendantLockSqls.Add(
                         $"""
                         SELECT 1
                         FROM unnest(@lockedTableOids, @lockedCtids) AS u(row_tableoid, row_ctid)
@@ -353,11 +350,9 @@ internal sealed class PostgresPurgeBatchStore(
                 }
             }
 
-            var intermediateLockSqls = ForeignKeyBlockingSql.BuildIntermediateLockStatements(
-                item.BlockingPaths,
+            intermediateLockPlans = BuildIntermediateLockPlans(
+                item.BlockingGraphs,
                 plan.QualifiedOwningTable,
-                "lockedTableOids",
-                "lockedCtids",
                 (schema, table) =>
                     TptSqlPlanBuilder.ResolveTptTargetBinding(
                         entity,
@@ -367,7 +362,6 @@ internal sealed class PostgresPurgeBatchStore(
                         table
                     )
             );
-            preClassifyLockSqls.AddRange(intermediateLockSqls);
         }
 
         var extraLeftJoins = new List<string>(
@@ -430,12 +424,24 @@ internal sealed class PostgresPurgeBatchStore(
             eligibility: null,
             executeStatement2Async: async (unitOfWork, s1, ct) =>
             {
-                if (preClassifyLockSqls.Count > 0)
+                if (ownedDescendantLockSqls.Count > 0)
                 {
                     await ExecuteLockStatementsAsync(
                             unitOfWork.Connection,
                             unitOfWork.Transaction,
-                            preClassifyLockSqls,
+                            ownedDescendantLockSqls,
+                            s1.LockedTableOids,
+                            s1.LockedCtids,
+                            ct
+                        )
+                        .ConfigureAwait(false);
+                }
+
+                if (intermediateLockPlans.Count > 0)
+                {
+                    await LockIntermediateCascadeNodesAsync(
+                            unitOfWork,
+                            intermediateLockPlans,
                             s1.LockedTableOids,
                             s1.LockedCtids,
                             ct
@@ -609,31 +615,120 @@ internal sealed class PostgresPurgeBatchStore(
         );
     }
 
-    private static List<BlockingForeignKeyPath> FilterBlockingPathsForTarget(
-        IReadOnlyList<BlockingForeignKeyPath> paths,
+    private static List<BlockingForeignKeyGraph> FilterBlockingGraphsForTarget(
+        IReadOnlyList<BlockingForeignKeyGraph> graphs,
         PhysicalTableTarget target
     )
     {
-        var filtered = new List<BlockingForeignKeyPath>(paths.Count);
-        for (var i = 0; i < paths.Count; i++)
+        var filtered = new List<BlockingForeignKeyGraph>(graphs.Count);
+        for (var i = 0; i < graphs.Count; i++)
         {
-            var path = paths[i];
+            var graph = graphs[i];
             if (
-                string.Equals(path.TargetSchema, target.Schema, StringComparison.Ordinal)
-                && string.Equals(path.TargetTable, target.TableName, StringComparison.Ordinal)
+                string.Equals(graph.TargetSchema, target.Schema, StringComparison.Ordinal)
+                && string.Equals(graph.TargetTable, target.TableName, StringComparison.Ordinal)
             )
             {
-                filtered.Add(path);
+                filtered.Add(graph);
             }
         }
 
         return filtered;
     }
 
+    private static List<IntermediateLockPlan> BuildIntermediateLockPlans(
+        IReadOnlyList<BlockingForeignKeyGraph> graphs,
+        string qualifiedOwningTable,
+        Func<string, string, (string Alias, string JoinClause)?> resolveTargetBinding
+    )
+    {
+        var plans = new List<IntermediateLockPlan>();
+        for (var i = 0; i < graphs.Count; i++)
+        {
+            var graph = graphs[i];
+            if (!graph.HasCascadeIntermediates || graph.CascadeEdges.Count == 0)
+            {
+                continue;
+            }
+
+            var intermediateNodeIds = ForeignKeyBlockingSql.CollectIntermediateNodeIds(graph);
+            if (intermediateNodeIds.Count == 0)
+            {
+                continue;
+            }
+
+            var targetBinding = resolveTargetBinding(graph.TargetSchema, graph.TargetTable);
+            if (targetBinding is not { } binding)
+            {
+                continue;
+            }
+
+            var joinSuffix = string.IsNullOrEmpty(binding.JoinClause)
+                ? string.Empty
+                : $" {binding.JoinClause}";
+            var seedSql =
+                $"SELECT {graph.TargetNodeId.ToString(CultureInfo.InvariantCulture)}, {binding.Alias}.tableoid, {binding.Alias}.ctid, TRUE "
+                + $"FROM unnest(@lockedTableOids, @lockedCtids) AS u(row_tableoid, row_ctid) "
+                + $"JOIN {qualifiedOwningTable} p ON p.tableoid = u.row_tableoid::oid AND p.ctid = u.row_ctid::tid{joinSuffix}";
+            var cteSql = PostgresCascadeWalkSql.BuildCascadeWalkCte(
+                seedSql,
+                graph.Nodes,
+                graph.CascadeEdges
+            );
+            plans.Add(new IntermediateLockPlan(cteSql, graph.Nodes, intermediateNodeIds));
+        }
+
+        return plans;
+    }
+
+    private static async Task LockIntermediateCascadeNodesAsync(
+        PostgresUnitOfWork unitOfWork,
+        List<IntermediateLockPlan> plans,
+        string[] lockedTableOids,
+        string[] lockedCtids,
+        CancellationToken cancellationToken
+    )
+    {
+        for (var i = 0; i < plans.Count; i++)
+        {
+            var plan = plans[i];
+            await PostgresCascadeWalkSql
+                .LockReachableRowsToFixpointAsync(
+                    unitOfWork,
+                    plan.CteSql,
+                    plan.Nodes,
+                    cmd =>
+                    {
+                        cmd.Parameters.Add(
+                            new NpgsqlParameter(
+                                "lockedTableOids",
+                                NpgsqlDbType.Array | NpgsqlDbType.Text
+                            )
+                            {
+                                Value = lockedTableOids,
+                            }
+                        );
+                        cmd.Parameters.Add(
+                            new NpgsqlParameter(
+                                "lockedCtids",
+                                NpgsqlDbType.Array | NpgsqlDbType.Text
+                            )
+                            {
+                                Value = lockedCtids,
+                            }
+                        );
+                    },
+                    plan.IntermediateNodeIds,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+    }
+
     private static async Task ExecuteLockStatementsAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
-        IReadOnlyList<string> lockSqls,
+        List<string> lockSqls,
         string[] lockedTableOids,
         string[] lockedCtids,
         CancellationToken cancellationToken
@@ -657,4 +752,10 @@ internal sealed class PostgresPurgeBatchStore(
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private sealed record IntermediateLockPlan(
+        string CteSql,
+        IReadOnlyList<(string Schema, string Table)> Nodes,
+        HashSet<int> IntermediateNodeIds
+    );
 }

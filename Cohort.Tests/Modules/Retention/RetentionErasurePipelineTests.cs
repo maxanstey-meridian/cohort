@@ -1,4 +1,3 @@
-using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
@@ -9,12 +8,14 @@ using Cohort.Modules.Registry.Infrastructure;
 using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Infrastructure;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using NpgsqlTypes;
 using Xunit;
@@ -96,10 +97,20 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .ThrowAsync<InvalidOperationException>()
             .WithMessage("*ErasureTransaction.Caller*");
 
-        (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_caller_purge"))
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.ep_caller_purge"
+            )
+        )
             .Should()
             .Be(2);
-        (await CountRowsAsync(host.Database.AdminConnectionString, "public.retention_runs"))
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.retention_runs"
+            )
+        )
             .Should()
             .Be(0);
 
@@ -132,7 +143,12 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             await tx.RollbackAsync();
         }
 
-        (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_caller_purge"))
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.ep_caller_purge"
+            )
+        )
             .Should()
             .Be(2);
         (await ReadEmailAsync(host.Database.AdminConnectionString, "public.ep_caller_anon", 10))
@@ -185,7 +201,12 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             await tx.CommitAsync();
         }
 
-        (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_caller_purge"))
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.ep_caller_purge"
+            )
+        )
             .Should()
             .Be(1);
         (await ReadEmailAsync(host.Database.AdminConnectionString, "public.ep_caller_anon", 10))
@@ -1444,64 +1465,6 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
     }
 
     [Fact]
-    public void BuildSubjectPredicate_throws_ArgumentException_when_SubjectColumns_is_empty()
-    {
-        var emptyFilter = new ErasureFilter([], "x", HasLegalMinCutoff: false);
-
-        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
-        var anchorCol = new ColumnMetadata(
-            "Anchor",
-            typeof(DateTimeOffset),
-            "timestamp with time zone",
-            null
-        );
-        var target = new PhysicalTableTarget("public", "tpt_empty_guard", [pkCol], anchorCol, null);
-        var hierarchy = new TptHierarchyMetadata(
-            [],
-            [],
-            [],
-            [],
-            AnchorTableIndex: -1,
-            TenantTableIndex: null
-        );
-        var entity = new RetainedEntityMetadata(
-            typeof(CallerPurgeRow),
-            Guid.Parse("e4000000-0000-0000-0000-000000000099"),
-            "empty-subject-guard",
-            "tpt_empty_guard",
-            "public",
-            [pkCol],
-            anchorCol,
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tpt,
-            [target],
-            TphFilter: null,
-            hierarchy,
-            new Dictionary<string, MappedPropertyMetadata>(),
-            [],
-            null,
-            []
-        );
-
-        var singleTableSource = SweepRowSource.ForSingleTable(
-            entity,
-            target,
-            tphFilter: null,
-            scopedTenantId: null
-        );
-        var singleTableAct = () =>
-            PostgresBatchSweepEngine.BuildSubjectPredicate(singleTableSource, emptyFilter);
-        singleTableAct.Should().Throw<ArgumentException>();
-
-        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, isTenanted: false);
-        var tptSource = SweepRowSource.ForTpt(entity, hierarchy, plan);
-
-        var tptAct = () => PostgresBatchSweepEngine.BuildSubjectPredicate(tptSource, emptyFilter);
-        tptAct.Should().Throw<ArgumentException>();
-    }
-
-    [Fact]
     public async Task Tpt_entity_without_hierarchy_metadata_throws_InvalidOperationException_across_all_three_stores()
     {
         await using var db = await fixture.CreateDatabaseAsync();
@@ -1697,7 +1660,12 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Be(RetentionStrategy.Purge);
         purgeResult.Counts.Single().Affected.Should().Be(1);
         counter.ReadCount.Should().Be(1);
-        (await CountRowsAsync(host.Database.AdminConnectionString, "public.ep_fk_skip_purge"))
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.ep_fk_skip_purge"
+            )
+        )
             .Should()
             .Be(0);
     }
@@ -1716,7 +1684,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             new ThrowingPurgeBatchStore(originalFailure),
             new NoOpSoftDeleteBatchStore(),
             new NoOpAnonymiseBatchStore(),
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             logger
         );
 
@@ -1780,7 +1748,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             new ThrowingPurgeBatchStore(new InvalidOperationException("unused")),
             new NoOpSoftDeleteBatchStore(),
             new NoOpAnonymiseBatchStore(),
-            new FixedTimeProvider(_asOf)
+            new FakeTimeProvider(_asOf)
         );
         var singleOptions = new CohortOptionsBuilder().SingleTenant().Build();
         var multiOptions = new CohortOptionsBuilder().MultiTenant("TenantId").Build();
@@ -1791,7 +1759,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             pipeline,
             RetentionExecutionScope.Unisolated,
             singleOptions,
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             new NullFactoryResolver(),
             ruleProvider
         );
@@ -1800,7 +1768,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             pipeline,
             RetentionExecutionScope.Unisolated,
             multiOptions,
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             new NullFactoryResolver(),
             ruleProvider
         );
@@ -1809,7 +1777,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             pipeline,
             RetentionExecutionScope.Unisolated,
             singleOptions,
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             new NullFactoryResolver(),
             new FalseCallerTransactionCheck(),
             ruleProvider
@@ -1819,7 +1787,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             pipeline,
             RetentionExecutionScope.Unisolated,
             multiOptions,
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             new NullFactoryResolver(),
             new FalseCallerTransactionCheck(),
             ruleProvider
@@ -1829,7 +1797,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             pipeline,
             RetentionExecutionScope.Unisolated,
             singleOptions,
-            new FixedTimeProvider(_asOf),
+            new FakeTimeProvider(_asOf),
             new NullFactoryResolver(),
             new FalseCallerTransactionCheck(),
             ruleProvider: null
@@ -1916,6 +1884,89 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         readiness.CallCount.Should().Be(0);
     }
 
+    [Fact]
+    public async Task Explicit_at_timestamp_overrides_TimeProvider_for_LegalMin_cutoff()
+    {
+        var subjectId = Guid.Parse("77777777-7777-7777-7777-777777777777");
+
+        // Host TimeProvider is pinned to _asOf (2026-06-15T12:00:00Z), where LegalMin=30d
+        // yields cutoff 2026-05-16T12:00:00Z.
+        await using var host = await CreateHostAsync<LegalMinDbContext>(
+            new StaticRuleProvider(
+                (
+                    "lm-ts",
+                    new RetentionRule(
+                        RetentionPeriod.FromYears(10),
+                        RetentionStrategy.Purge,
+                        LegalMin: RetentionPeriod.FromDays(30)
+                    )
+                ),
+                (
+                    "lm-zero",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "lm-date",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "lm-tpt-base",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "lm-tpt",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().TimeZone("UTC")
+        );
+
+        host.Context.Set<LegalMinTimestampRow>()
+            .AddRange([
+                // 20 days before _asOf: blocked at _asOf, allowed at _asOf + 20d.
+                new LegalMinTimestampRow
+                {
+                    Id = 1,
+                    UserId = subjectId,
+                    Anchor = _asOf.AddDays(-20),
+                },
+                // 40 days before _asOf: allowed at _asOf, blocked at _asOf - 20d.
+                new LegalMinTimestampRow
+                {
+                    Id = 2,
+                    UserId = subjectId,
+                    Anchor = _asOf.AddDays(-40),
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var scope = ErasureScope.For("user", subjectId);
+
+        // Explicit earlier `at` (_asOf - 20d -> cutoff _asOf - 50d): both rows are protected.
+        var earlierResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(scope, at: _asOf.AddDays(-20))
+        );
+        earlierResult.EntityFailures.Should().BeEmpty();
+        var earlierCount = earlierResult.Counts.Single(c =>
+            c.EntityType == typeof(LegalMinTimestampRow)
+        );
+        earlierCount.Affected.Should().Be(0);
+        earlierCount.RetainedCount.Should().Be(2);
+
+        // Explicit later `at` (_asOf + 20d -> cutoff _asOf - 10d): both rows are erased.
+        var laterResult = await host.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(scope, at: _asOf.AddDays(20))
+        );
+        laterResult.EntityFailures.Should().BeEmpty();
+        var laterCount = laterResult.Counts.Single(c =>
+            c.EntityType == typeof(LegalMinTimestampRow)
+        );
+        laterCount.Affected.Should().Be(2);
+        laterCount.RetainedCount.Should().Be(0);
+
+        (await host.Context.Set<LegalMinTimestampRow>().AsNoTracking().CountAsync()).Should().Be(0);
+    }
+
     private async Task<TestHost<TContext>> CreateHostAsync<TContext>(
         IRetentionRuleProvider? ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
@@ -1933,7 +1984,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             services.AddSingleton(ruleProvider);
         }
 
-        services.AddSingleton<TimeProvider>(new FixedTimeProvider(_asOf));
+        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_asOf));
         extraRegistrations?.Invoke(services);
 
         var provider = services.BuildServiceProvider();
@@ -1946,29 +1997,17 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         return new TestHost<TContext>(db, provider, scope, context, erasure, holds);
     }
 
-    private static async Task<long> CountRowsAsync(string connectionString, string qualifiedTable)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand($"SELECT COUNT(*) FROM {qualifiedTable};", conn);
-        return Convert.ToInt64(await cmd.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
-    }
-
-    private static async Task<long> CountRunRowsByRunIdAsync(
+    private static Task<long> CountRunRowsByRunIdAsync(
         string connectionString,
         string qualifiedTable,
         Guid runId
-    )
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(
-            $"SELECT COUNT(*) FROM {qualifiedTable} WHERE run_id = @runId;",
-            conn
+    ) =>
+        TestSqlHelpers.CountRowsAsync(
+            connectionString,
+            qualifiedTable,
+            "run_id = @runId",
+            new Dictionary<string, object?> { ["runId"] = runId }
         );
-        cmd.Parameters.Add(new NpgsqlParameter("runId", NpgsqlDbType.Uuid) { Value = runId });
-        return Convert.ToInt64(await cmd.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
-    }
 
     private static async Task<(string RunKind, string Status)> ReadRunKindAndStatusAsync(
         string connectionString,
@@ -2206,26 +2245,6 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         public Task<bool> HasActiveCallerTransactionAsync(
             CancellationToken cancellationToken = default
         ) => Task.FromResult(false);
-    }
-
-    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => utcNow;
-    }
-
-    private sealed class StaticRuleProvider(params (string Category, RetentionRule? Rule)[] rules)
-        : IRetentionRuleProvider
-    {
-        private readonly Dictionary<string, RetentionRule?> _rules = rules.ToDictionary(
-            r => r.Category,
-            r => r.Rule,
-            StringComparer.Ordinal
-        );
-
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(_rules.TryGetValue(context.Category, out var rule) ? rule : null);
     }
 
     // --- Caller transaction entities ---

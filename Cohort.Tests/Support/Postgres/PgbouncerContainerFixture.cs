@@ -63,8 +63,8 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         _startGate.Dispose();
     }
 
-    // Only one runtime oracle row runs through the proxy, so the container pair starts
-    // lazily instead of paying two container starts for the other runtime tests.
+    // Most tests in fixtures that inject PgbouncerContainerFixture do not use the proxy, so the
+    // container pair starts lazily instead of paying two container starts when unused.
     public async Task EnsureStartedAsync(CancellationToken cancellationToken = default)
     {
         if (_started)
@@ -154,8 +154,6 @@ public sealed class PgbouncerContainerFixture : IAsyncLifetime, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
-
         _createdDatabases.TryRemove(databaseName, out _);
 
         if (_postgres is null)

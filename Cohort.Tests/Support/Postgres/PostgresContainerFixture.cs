@@ -61,8 +61,6 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         string? password = null
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
-
         var builder = new NpgsqlConnectionStringBuilder(AdminConnectionString)
         {
             Database = databaseName,
@@ -82,8 +80,6 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(initializeAsync);
-
         var templateName = $"cohort_tpl_{Guid.NewGuid():N}";
         await CreateRawDatabaseAsync(templateName, templateDatabaseName: null, cancellationToken);
         await ConfigureDatabaseGrantsAsync(templateName, cancellationToken);
@@ -169,9 +165,6 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-
         var dbAdminConnectionString = BuildConnectionString(databaseName);
         await using var connection = new NpgsqlConnection(dbAdminConnectionString);
         await connection.OpenAsync(cancellationToken);
@@ -348,9 +341,6 @@ public sealed class PostgresContainerFixture : IAsyncLifetime, IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal static string QuoteIdentifier(string identifier)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(identifier);
-        return $"\"{identifier.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
-    }
+    internal static string QuoteIdentifier(string identifier) =>
+        $"\"{identifier.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 }

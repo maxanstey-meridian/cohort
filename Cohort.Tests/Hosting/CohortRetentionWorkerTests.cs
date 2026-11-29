@@ -94,6 +94,49 @@ public sealed class CohortRetentionWorkerTests
     }
 
     [Fact]
+    public async Task SingleTenant_tick_does_not_invoke_tenant_source_or_log_errors()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+        var tenantSource = new FakeTenantSource([new TenantContext(_tenantOneId)])
+        {
+            FailNextCall = true,
+        };
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddSingleton<IRetentionTenantSource>(tenantSource);
+        services.AddCohort<TenantedOnlyContext>(options =>
+            options.SingleTenant().Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+        services.AddCohortWorker();
+
+        await using var provider = services.BuildServiceProvider();
+        await WithStartedWorkerAsync(provider, clock, recorder, async () =>
+        {
+            clock.Advance(TimeSpan.FromMinutes(6));
+            var first = await recorder.WaitForCallAsync(0, _timeout);
+            first.Request.Should().BeOfType<RetentionSweepRequest.UntenantedRequest>();
+
+            var timersBeforeRelease = clock.TimerRegistrations;
+            first.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            recorder.CallsCount.Should().Be(1);
+            tenantSource.CallCount.Should().Be(0);
+            logger.Entries.Should().BeEmpty();
+        });
+    }
+
+    [Fact]
     public async Task MultiTenant_with_retained_tenantless_entity_sweeps_each_tenant_and_untenanted_in_distinct_scopes()
     {
         var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
@@ -163,13 +206,21 @@ public sealed class CohortRetentionWorkerTests
         var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
         var clock = new ObservableFakeTimeProvider(startUtc);
         var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
         var tenantSource = new FakeTenantSource([new TenantContext(_tenantOneId)]);
+        var dbContextResolutions = 0;
 
         var services = new ServiceCollection();
         services.AddSingleton<TimeProvider>(clock);
-        services.AddDbContext<TenantedOnlyContext>(options =>
-            options.UseNpgsql("Host=localhost;Database=cohort_unused")
-        );
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddScoped<TenantedOnlyContext>(_ =>
+        {
+            Interlocked.Increment(ref dbContextResolutions);
+            var options = new DbContextOptionsBuilder<TenantedOnlyContext>()
+                .UseNpgsql("Host=localhost;Database=cohort_unused")
+                .Options;
+            return new TenantedOnlyContext(options);
+        });
         services.AddCohort<TenantedOnlyContext>(options =>
             options.MultiTenant("TenantId").Schedule("0 3 * * *").TimeZone("UTC")
         );
@@ -197,6 +248,22 @@ public sealed class CohortRetentionWorkerTests
                 .Which.Tenant.Id.Should()
                 .Be(_tenantOneId);
             recorder.CallsCount.Should().Be(1);
+
+            // Second tick reuses cached false result and still skips Untenanted().
+            clock.Advance(TimeSpan.FromHours(24));
+            var call1 = await recorder.WaitForCallAsync(1, _timeout);
+            timersBeforeRelease = clock.TimerRegistrations;
+            call1.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            call1
+                .Request.Should()
+                .BeOfType<RetentionSweepRequest.TenantedRequest>()
+                .Which.Tenant.Id.Should()
+                .Be(_tenantOneId);
+            recorder.CallsCount.Should().Be(2);
+            dbContextResolutions.Should().Be(1);
+            logger.Entries.Should().BeEmpty();
         });
     }
 
@@ -522,6 +589,27 @@ public sealed class CohortRetentionWorkerTests
             );
 
         act.Should().Throw<InvalidOperationException>();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Constructor_throws_InvalidOperationException_on_empty_or_whitespace_timezone(
+        string? timeZone
+    )
+    {
+        var options = BuildOptions(TenancyMode.SingleTenant, "0 3 * * *", timeZone!);
+        using var provider = new ServiceCollection().BuildServiceProvider();
+
+        var act = () =>
+            new CohortRetentionWorker(
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                options,
+                new FakeTimeProvider()
+            );
+
+        act.Should().Throw<InvalidOperationException>().WithMessage("*non-empty time zone*");
     }
 
     [Theory]

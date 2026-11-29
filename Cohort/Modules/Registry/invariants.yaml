@@ -30,7 +30,7 @@ invariants:
       - CohortReadinessTests.PreSql_altered_or_missing_cohort_tables_in_model_refuses_without_opening_connection
       - CohortReadinessTests.PreSql_validator_hardening_refuses_bad_tenant_types_ToView_and_conflicts_and_accepts_converter_and_private_base_tenant
       - CohortReadinessTests.ValidateCohortTables_unions_columns_across_duplicate_table_snapshots
-      - CohortReadinessTests.Postgres_below_15_refuses_inside_readiness_scope
+      - ReadinessOracleTests.Cap_Readiness_Postgresql_Below_15
       - CohortReadinessTests.Missing_retained_table_throws_CohortReadinessException_listing_missing_table
   - id: REG-003
     title: Readiness auto-install guards all five mapping shapes and partition hierarchies under a transaction-scoped advisory lock, verifying trigger function identity and caching per IModel in a singleton cache except in caller transactions or partitioned models

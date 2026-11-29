@@ -6,7 +6,6 @@ public abstract record RowExpectation
 {
     private protected RowExpectation(IReadOnlyDictionary<string, object?> keyValues)
     {
-        ArgumentNullException.ThrowIfNull(keyValues);
         if (keyValues.Count == 0)
         {
             throw new ArgumentException(
@@ -58,7 +57,6 @@ public sealed record PresentRowExpectation : RowExpectation
     )
         : base(keyValues)
     {
-        ArgumentNullException.ThrowIfNull(expectedColumnValues);
         ExpectedColumnValues = expectedColumnValues;
     }
 
@@ -90,8 +88,6 @@ public sealed record SoftDeletedRowExpectation : RowExpectation
             );
         }
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(deletedAtColumn);
-
         FlagColumn = flagColumn;
         DeletedAtColumn = deletedAtColumn;
         ExpectedDeletedAtMin = expectedDeletedAtMin;
@@ -116,9 +112,6 @@ public sealed record AnonymisedRowExpectation : RowExpectation
     )
         : base(keyValues)
     {
-        ArgumentNullException.ThrowIfNull(expectedBlankColumns);
-        ArgumentException.ThrowIfNullOrWhiteSpace(anonymisedAtColumn);
-
         ExpectedBlankColumns = expectedBlankColumns;
         AnonymisedAtColumn = anonymisedAtColumn;
     }

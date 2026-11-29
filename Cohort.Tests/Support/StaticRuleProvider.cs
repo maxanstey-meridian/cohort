@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Tests.Support.Judge;
@@ -15,13 +16,11 @@ public sealed class StaticRuleProvider : IRetentionRuleProvider
 
     public StaticRuleProvider(IReadOnlyDictionary<string, RetentionRule?> rules)
     {
-        ArgumentNullException.ThrowIfNull(rules);
         _rules = new Dictionary<string, RetentionRule?>(rules, StringComparer.Ordinal);
     }
 
     public StaticRuleProvider(params (string Category, RetentionRule? Rule)[] rules)
     {
-        ArgumentNullException.ThrowIfNull(rules);
         var map = new Dictionary<string, RetentionRule?>(StringComparer.Ordinal);
         foreach (var (category, rule) in rules)
         {
@@ -41,10 +40,22 @@ public sealed class StaticRuleProvider : IRetentionRuleProvider
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(context);
         _receivedContexts.Add(context);
         return Task.FromResult(_rules.GetValueOrDefault(context.Category));
     }
+}
+
+public sealed class DelegateRuleProvider(
+    Func<RetentionResolutionContext, CancellationToken, Task<RetentionRule?>> resolver
+) : IRetentionRuleProvider
+{
+    public DelegateRuleProvider(Func<RetentionResolutionContext, RetentionRule?> resolver)
+        : this((context, _) => Task.FromResult(resolver(context))) { }
+
+    public Task<RetentionRule?> ResolveAsync(
+        RetentionResolutionContext context,
+        CancellationToken cancellationToken = default
+    ) => resolver(context, cancellationToken);
 }
 
 public static class TestSqlHelpers
@@ -55,9 +66,6 @@ public static class TestSqlHelpers
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -70,9 +78,6 @@ public static class TestSqlHelpers
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(context);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-
         var connection = (NpgsqlConnection)context.Database.GetDbConnection();
         var openedHere = false;
         if (connection.State != ConnectionState.Open)
@@ -95,6 +100,34 @@ public static class TestSqlHelpers
         }
     }
 
+    public static async Task<long> CountRowsAsync(
+        string connectionString,
+        string tableSql,
+        string? whereSql = null,
+        IReadOnlyDictionary<string, object?>? parameters = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        var sql = string.IsNullOrWhiteSpace(whereSql)
+            ? $"SELECT COUNT(*) FROM {tableSql};"
+            : $"SELECT COUNT(*) FROM {tableSql} WHERE {whereSql};";
+
+        await using var command = new NpgsqlCommand(sql, connection);
+        if (parameters is not null)
+        {
+            foreach (var (name, value) in parameters)
+            {
+                command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            }
+        }
+
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
     public static async Task AssertTableStateAsync(
         TablePostStateJudge judge,
         string table,
@@ -103,10 +136,6 @@ public static class TestSqlHelpers
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(judge);
-        ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        ArgumentNullException.ThrowIfNull(expectations);
-
         var dotIndex = table.IndexOf('.', StringComparison.Ordinal);
         var schema = dotIndex >= 0 ? table[..dotIndex] : "public";
         var tableName = dotIndex >= 0 ? table[(dotIndex + 1)..] : table;

@@ -1,26 +1,22 @@
 using Cohort.Application;
 using Cohort.Domain;
-using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Time.Testing;
-using Npgsql;
+using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class SpeechScribeStyleSuite : ILayerBSuite
+public sealed class SpeechScribeStyleTemplateFixture(PostgresContainerFixture postgres)
+    : LayerBTemplateFixture(postgres)
 {
-    private const string TranscriptEntityId = "51000000-0000-0000-0000-000000000001";
-    private const string UserPreferenceEntityId = "51000000-0000-0000-0000-000000000002";
+    internal const string TranscriptEntityId = "51000000-0000-0000-0000-000000000001";
+    internal const string UserPreferenceEntityId = "51000000-0000-0000-0000-000000000002";
 
-    private static readonly DateTimeOffset _asOf = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
-
-    private static readonly string _schemaDdl =
+    protected override string TemplateDdl { get; } =
         """
             CREATE TABLE public.transcripts (
                 id text PRIMARY KEY,
@@ -40,79 +36,35 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
         + "\n"
         + LayerBCohortTables.BuildCreateTablesAndGrantsSql("public");
 
-    public string SuiteName => "SpeechScribeStyle";
+    protected override IReadOnlyList<(string TableName, Guid EntityId)> GuardedTables { get; } =
+    [
+        ("transcripts", Guid.Parse(TranscriptEntityId)),
+        ("user_preferences", Guid.Parse(UserPreferenceEntityId)),
+    ];
+}
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentNullException.ThrowIfNull(postgres);
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixture)
+    : IClassFixture<SpeechScribeStyleTemplateFixture>
+{
+    private const string TranscriptEntityId = SpeechScribeStyleTemplateFixture.TranscriptEntityId;
+    private const string UserPreferenceEntityId =
+        SpeechScribeStyleTemplateFixture.UserPreferenceEntityId;
 
-        var templateName = await postgres.CreateTemplateDatabaseAsync(
-            async connection =>
-            {
-                await using var command = new NpgsqlCommand(_schemaDdl, connection);
-                await command.ExecuteNonQueryAsync(cancellationToken);
+    private static readonly DateTimeOffset _asOf = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
-                var migrationBuilder = new MigrationBuilder(
-                    CohortMigrationTestHelper.NpgsqlProviderName
-                );
-                migrationBuilder.CreateCohortHoldGuard("public");
-                migrationBuilder.GuardHeldRows(
-                    "transcripts",
-                    Guid.Parse(TranscriptEntityId),
-                    schema: "public"
-                );
-                migrationBuilder.GuardHeldRows(
-                    "user_preferences",
-                    Guid.Parse(UserPreferenceEntityId),
-                    schema: "public"
-                );
-                await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-                    connection,
-                    migrationBuilder.Operations,
-                    cancellationToken
-                );
-            },
-            cancellationToken
-        );
-
-        var cases = new List<LayerBCaseResult>
-        {
-            await RunZeroPeriodBoundarySweepAsync(postgres, templateName, cancellationToken),
-            await RunErasureRetainedUserSubjectTablesAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-            await RunUnmarkedErasureSubjectRefusedByReadinessAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-        };
-
-        return new LayerBSuiteResult(SuiteName, cases, []);
-    }
-
-    private static Task<LayerBCaseResult> RunZeroPeriodBoundarySweepAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task ZeroPeriodBoundarySweepAsync()
     {
         const string userId = "usr_5101";
         const string pastDueId = "trn_past_due";
         const string exactBoundaryId = "trn_exact_boundary";
         const string futureId = "trn_future";
 
-        return RunScenarioAsync<SpeechScribeSeedDbContext, SpeechScribeDbContext>(
-            postgres,
-            templateName,
-            "corpus/speechscribe-style/zero-period-boundary-sweep",
-            DefaultRules(),
-            options => new SpeechScribeSeedDbContext(options),
+        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeDbContext>(
+            fixture,
+            db => BuildServiceProvider<SpeechScribeDbContext>(db, DefaultRules()),
             db =>
             {
                 db.Transcripts.AddRange(
@@ -145,12 +97,12 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
             async (database, services) =>
             {
                 var sweep = services.GetRequiredService<IRetentionSweep>();
-                var result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(at: _asOf),
-                    cancellationToken
-                );
+                var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(at: _asOf));
 
-                EnsureNoEntityFailures(result.EntityFailures, "zero-period boundary sweep");
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "zero-period boundary sweep"
+                );
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
                 var tableResult = await tableJudge.VerifyAsync(
@@ -164,8 +116,7 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                             TestSqlHelpers.Columns(("body", "future transcript"))
                         ),
                     ],
-                    strictRowCount: true,
-                    cancellationToken
+                    strictRowCount: true
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(tableResult, "transcripts post-state");
 
@@ -177,7 +128,6 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                         TenantId: null,
                         RunKind: "sweep",
                         Status: "completed",
-                        RequireCompletedAt: true,
                         EntitySummaries:
                         [
                             new ExpectedEntitySummary(
@@ -195,20 +145,15 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                                 ExpectedRecordKeys: []
                             ),
                         ]
-                    ),
-                    cancellationToken
+                    )
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(ledgerResult, "sweep ledger");
-            },
-            cancellationToken
+            }
         );
     }
 
-    private static Task<LayerBCaseResult> RunErasureRetainedUserSubjectTablesAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task ErasureRetainedUserSubjectTablesAsync()
     {
         const string targetUserId = "usr_target";
         const string otherUserId = "usr_other";
@@ -217,12 +162,9 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
         const string targetPreferenceId = "pref_target";
         const string otherPreferenceId = "pref_other";
 
-        return RunScenarioAsync<SpeechScribeSeedDbContext, SpeechScribeDbContext>(
-            postgres,
-            templateName,
-            "corpus/speechscribe-style/erasure-retained-user-subject-tables",
-            DefaultRules(),
-            options => new SpeechScribeSeedDbContext(options),
+        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeDbContext>(
+            fixture,
+            db => BuildServiceProvider<SpeechScribeDbContext>(db, DefaultRules()),
             db =>
             {
                 db.Transcripts.AddRange(
@@ -268,11 +210,13 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                     RetentionErasureRequest.Untenanted(
                         ErasureScope.For("user", targetUserId),
                         at: _asOf
-                    ),
-                    cancellationToken
+                    )
                 );
 
-                EnsureNoEntityFailures(result.EntityFailures, "retained user-subject erasure");
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "retained user-subject erasure"
+                );
                 if (!result.Complete)
                 {
                     throw new InvalidOperationException(
@@ -291,8 +235,7 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                             TestSqlHelpers.Columns(("body", "other user transcript"))
                         ),
                     ],
-                    strictRowCount: true,
-                    cancellationToken
+                    strictRowCount: true
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(transcriptsResult, "transcripts post-state");
 
@@ -306,8 +249,7 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                             TestSqlHelpers.Columns(("locale", "fr-FR"))
                         ),
                     ],
-                    strictRowCount: true,
-                    cancellationToken
+                    strictRowCount: true
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(
                     preferencesResult,
@@ -322,7 +264,6 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                         TenantId: null,
                         RunKind: "erasure",
                         Status: "completed",
-                        RequireCompletedAt: true,
                         EntitySummaries:
                         [
                             new ExpectedEntitySummary(
@@ -338,34 +279,30 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
                                 Affected: 1
                             ),
                         ]
-                    ),
-                    cancellationToken
+                    )
                 );
                 LayerBExecutionHelper.EnsureJudgeMatch(ledgerResult, "erasure ledger");
-            },
-            cancellationToken
+            }
         );
     }
 
-    private static Task<LayerBCaseResult> RunUnmarkedErasureSubjectRefusedByReadinessAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task UnmarkedErasureSubjectRefusedByReadinessAsync()
     {
         const string targetUserId = "usr_unmarked";
 
-        return RunScenarioAsync<
-            SpeechScribeUnmarkedSeedDbContext,
-            SpeechScribeUnmarkedErasureDbContext
-        >(
-            postgres,
-            templateName,
-            "corpus/speechscribe-style/unmarked-erasure-subject-refused-by-readiness",
-            new StaticRuleProvider(
-                ("transcripts", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
-            ),
-            options => new SpeechScribeUnmarkedSeedDbContext(options),
+        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeUnmarkedErasureDbContext>(
+            fixture,
+            db =>
+                BuildServiceProvider<SpeechScribeUnmarkedErasureDbContext>(
+                    db,
+                    new StaticRuleProvider(
+                        (
+                            "transcripts",
+                            new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                        )
+                    )
+                ),
             db =>
             {
                 db.Transcripts.Add(
@@ -392,99 +329,29 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
             async (_, services) =>
             {
                 var erasure = services.GetRequiredService<IRetentionErasure>();
-                try
-                {
-                    await erasure.ExecuteAsync(
+                await Assert.ThrowsAsync<CohortReadinessException>(() =>
+                    erasure.ExecuteAsync(
                         RetentionErasureRequest.Untenanted(
                             ErasureScope.For("user", targetUserId),
                             at: _asOf
-                        ),
-                        cancellationToken
-                    );
-                    throw new InvalidOperationException(
-                        "Expected CohortReadinessException for unmarked [ErasureSubject] entity."
-                    );
-                }
-                catch (CohortReadinessException) { }
-            },
-            cancellationToken
+                        )
+                    )
+                );
+            }
         );
     }
 
-    private static async Task<LayerBCaseResult> RunScenarioAsync<TSeedDbContext, TCohortDbContext>(
-        PostgresContainerFixture postgres,
-        string templateName,
-        string caseId,
-        IRetentionRuleProvider ruleProvider,
-        Func<DbContextOptions<TSeedDbContext>, TSeedDbContext> createSeedContext,
-        Action<TSeedDbContext> seed,
-        Func<TestPostgresDatabase, IServiceProvider, Task> actAndJudgeAsync,
-        CancellationToken cancellationToken
-    )
-        where TSeedDbContext : DbContext
-        where TCohortDbContext : DbContext
-    {
-        TestPostgresDatabase? database = null;
-        ServiceProvider? serviceProvider = null;
-
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                caseId,
-                async () =>
-                {
-                    database = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-
-                    var seedOptions = new DbContextOptionsBuilder<TSeedDbContext>()
-                        .UseNpgsql(database.TenantRoleConnectionString)
-                        .Options;
-                    await using (var seedDb = createSeedContext(seedOptions))
-                    {
-                        seed(seedDb);
-                        await seedDb.SaveChangesAsync(cancellationToken);
-                    }
-
-                    serviceProvider = BuildServiceProvider<TCohortDbContext>(
-                        database.TenantRoleConnectionString,
-                        ruleProvider
-                    );
-
-                    return new ScenarioResources(database, serviceProvider);
-                },
-                async resources =>
-                {
-                    await using var actScope = resources.ServiceProvider.CreateAsyncScope();
-                    await actAndJudgeAsync(resources.Database, actScope.ServiceProvider);
-                }
-            );
-        }
-        finally
-        {
-            if (serviceProvider is not null)
-            {
-                await serviceProvider.DisposeAsync();
-            }
-
-            if (database is not null)
-            {
-                await database.DisposeAsync();
-            }
-        }
-    }
-
     private static ServiceProvider BuildServiceProvider<TDbContext>(
-        string connectionString,
+        TestPostgresDatabase database,
         IRetentionRuleProvider ruleProvider
     )
-        where TDbContext : DbContext
-    {
-        var services = new ServiceCollection();
-        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_asOf));
-        services.AddSingleton(ruleProvider);
-        services.AddDbContext<TDbContext>(options => options.UseNpgsql(connectionString));
-        services.AddCohort<TDbContext>(options => options.SingleTenant());
-        return services.BuildServiceProvider();
-    }
+        where TDbContext : DbContext =>
+        LayerBExecutionHelper.BuildServiceProvider<TDbContext>(
+            database.TenantRoleConnectionString,
+            ruleProvider,
+            options => options.SingleTenant(),
+            _asOf
+        );
 
     private static StaticRuleProvider DefaultRules() =>
         new(
@@ -495,20 +362,11 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
             )
         );
 
-    private static void EnsureNoEntityFailures(IReadOnlyList<string> entityFailures, string context)
-    {
-        if (entityFailures.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"{context}: unexpected entity failures: {string.Join("; ", entityFailures)}"
-            );
-        }
-    }
-
     private static Dictionary<string, object?> Key(string id) =>
         new(StringComparer.Ordinal) { ["id"] = id };
 
-    private static void ConfigureTranscriptEntity(ModelBuilder modelBuilder)
+    private static void ConfigureHostModel<TPreference>(ModelBuilder modelBuilder)
+        where TPreference : class, IUserPreferenceEntity
     {
         modelBuilder.Entity<SpeechScribeTranscript>(entity =>
         {
@@ -520,13 +378,8 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
             entity.Property(e => e.Body).HasColumnName("body");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
         });
-    }
 
-    private static void ConfigureHostModel(ModelBuilder modelBuilder)
-    {
-        ConfigureTranscriptEntity(modelBuilder);
-
-        modelBuilder.Entity<SpeechScribeUserPreference>(entity =>
+        modelBuilder.Entity<TPreference>(entity =>
         {
             entity.ToTable("user_preferences", "public");
             entity.HasKey(e => e.Id);
@@ -535,39 +388,19 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
             entity.Property(e => e.Locale).HasColumnName("locale");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
         });
+
+        modelBuilder.ConfigureCohortTables();
     }
 
-    private static void ConfigureUnmarkedHostModel(ModelBuilder modelBuilder)
+    private interface IUserPreferenceEntity
     {
-        ConfigureTranscriptEntity(modelBuilder);
+        public string Id { get; set; }
 
-        modelBuilder.Entity<SpeechScribeUnmarkedPreference>(entity =>
-        {
-            entity.ToTable("user_preferences", "public");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).HasColumnName("id").ValueGeneratedNever();
-            entity.Property(e => e.UserId).HasColumnName("user_id");
-            entity.Property(e => e.Locale).HasColumnName("locale");
-            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
-        });
-    }
+        public string UserId { get; set; }
 
-    private sealed record ScenarioResources(
-        TestPostgresDatabase Database,
-        ServiceProvider ServiceProvider
-    );
+        public string Locale { get; set; }
 
-    private sealed class SpeechScribeSeedDbContext(
-        DbContextOptions<SpeechScribeSeedDbContext> options
-    ) : DbContext(options)
-    {
-        public DbSet<SpeechScribeTranscript> Transcripts => Set<SpeechScribeTranscript>();
-
-        public DbSet<SpeechScribeUserPreference> UserPreferences =>
-            Set<SpeechScribeUserPreference>();
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel(modelBuilder);
+        public DateTimeOffset UpdatedAt { get; set; }
     }
 
     private sealed class SpeechScribeDbContext(DbContextOptions<SpeechScribeDbContext> options)
@@ -578,24 +411,8 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
         public DbSet<SpeechScribeUserPreference> UserPreferences =>
             Set<SpeechScribeUserPreference>();
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
-        {
-            ConfigureHostModel(modelBuilder);
-            modelBuilder.ConfigureCohortTables();
-        }
-    }
-
-    private sealed class SpeechScribeUnmarkedSeedDbContext(
-        DbContextOptions<SpeechScribeUnmarkedSeedDbContext> options
-    ) : DbContext(options)
-    {
-        public DbSet<SpeechScribeTranscript> Transcripts => Set<SpeechScribeTranscript>();
-
-        public DbSet<SpeechScribeUnmarkedPreference> UserPreferences =>
-            Set<SpeechScribeUnmarkedPreference>();
-
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureUnmarkedHostModel(modelBuilder);
+            ConfigureHostModel<SpeechScribeUserPreference>(modelBuilder);
     }
 
     private sealed class SpeechScribeUnmarkedErasureDbContext(
@@ -607,11 +424,8 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
         public DbSet<SpeechScribeUnmarkedPreference> UserPreferences =>
             Set<SpeechScribeUnmarkedPreference>();
 
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
-        {
-            ConfigureUnmarkedHostModel(modelBuilder);
-            modelBuilder.ConfigureCohortTables();
-        }
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel<SpeechScribeUnmarkedPreference>(modelBuilder);
     }
 
     [Retain("transcripts", nameof(ExpiresAt))]
@@ -632,7 +446,7 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
 
     [Retain("user-preferences", nameof(UpdatedAt))]
     [RetentionEntityId(UserPreferenceEntityId)]
-    private sealed class SpeechScribeUserPreference
+    private sealed class SpeechScribeUserPreference : IUserPreferenceEntity
     {
         public string Id { get; set; } = string.Empty;
 
@@ -644,7 +458,7 @@ public sealed class SpeechScribeStyleSuite : ILayerBSuite
         public DateTimeOffset UpdatedAt { get; set; }
     }
 
-    private sealed class SpeechScribeUnmarkedPreference
+    private sealed class SpeechScribeUnmarkedPreference : IUserPreferenceEntity
     {
         public string Id { get; set; } = string.Empty;
 

@@ -1,33 +1,26 @@
 using System.Text.Json;
 using Cohort.Application;
 using Cohort.Domain;
-using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Time.Testing;
-using Npgsql;
+using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class AbpStyleSuite : ILayerBSuite
+public sealed class AbpStyleTemplateFixture(PostgresContainerFixture postgres)
+    : LayerBTemplateFixture(postgres)
 {
-    private const string UserEntityIdText = "b2000000-0000-0000-0000-000000000001";
-    private const string OrgUnitEntityIdText = "b2000000-0000-0000-0000-000000000002";
-    private const string AuditLogEntityIdText = "b2000000-0000-0000-0000-000000000003";
+    internal const string UserEntityIdText = "b2000000-0000-0000-0000-000000000001";
+    internal const string OrgUnitEntityIdText = "b2000000-0000-0000-0000-000000000002";
+    internal const string AuditLogEntityIdText = "b2000000-0000-0000-0000-000000000003";
 
-    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
-
-    private static readonly Guid _tenantA = Guid.Parse("a1000000-0000-0000-0000-000000000001");
-    private static readonly Guid _tenantB = Guid.Parse("a1000000-0000-0000-0000-000000000002");
-
-    private static readonly string _templateDdl = $"""
+    protected override string TemplateDdl { get; } = $"""
         CREATE TABLE public."AbpUsers" (
             "Id" uuid NOT NULL,
             "TenantId" uuid NULL,
@@ -111,526 +104,378 @@ public sealed class AbpStyleSuite : ILayerBSuite
         {LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")}
         """;
 
-    public string SuiteName => "AbpStyle";
+    protected override IReadOnlyList<(string TableName, Guid EntityId)> GuardedTables { get; } =
+    [
+        ("AbpUsers", Guid.Parse(UserEntityIdText)),
+        ("AbpOrganizationUnits", Guid.Parse(OrgUnitEntityIdText)),
+        ("AbpAuditLogs", Guid.Parse(AuditLogEntityIdText)),
+    ];
+}
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class AbpStyleSuite(AbpStyleTemplateFixture fixture)
+    : IClassFixture<AbpStyleTemplateFixture>
+{
+    private const string UserEntityIdText = AbpStyleTemplateFixture.UserEntityIdText;
+    private const string OrgUnitEntityIdText = AbpStyleTemplateFixture.OrgUnitEntityIdText;
+    private const string AuditLogEntityIdText = AbpStyleTemplateFixture.AuditLogEntityIdText;
+
+    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+
+    private static readonly Guid _tenantA = Guid.Parse("a1000000-0000-0000-0000-000000000001");
+    private static readonly Guid _tenantB = Guid.Parse("a1000000-0000-0000-0000-000000000002");
+
+    [Fact]
+    public Task SoftDeleteFlagTimestampWithVersionIncrementAsync()
     {
-        ArgumentNullException.ThrowIfNull(postgres);
-
-        var templateName = await postgres.CreateTemplateDatabaseAsync(
-            async connection =>
-            {
-                await using var command = new NpgsqlCommand(_templateDdl, connection);
-                await command.ExecuteNonQueryAsync(cancellationToken);
-
-                var migrationBuilder = new MigrationBuilder(
-                    CohortMigrationTestHelper.NpgsqlProviderName
-                );
-                migrationBuilder.CreateCohortHoldGuard("public");
-                migrationBuilder.GuardHeldRows(
-                    "AbpUsers",
-                    Guid.Parse(UserEntityIdText),
-                    schema: "public"
-                );
-                migrationBuilder.GuardHeldRows(
-                    "AbpOrganizationUnits",
-                    Guid.Parse(OrgUnitEntityIdText),
-                    schema: "public"
-                );
-                migrationBuilder.GuardHeldRows(
-                    "AbpAuditLogs",
-                    Guid.Parse(AuditLogEntityIdText),
-                    schema: "public"
-                );
-                await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-                    connection,
-                    migrationBuilder.Operations,
-                    cancellationToken
-                );
-            },
-            cancellationToken
-        );
-
-        var cases = new List<LayerBCaseResult>
-        {
-            await RunSoftDeleteFlagTimestampWithVersionIncrementAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-            await RunAlreadySoftDeletedSkippedAndPurgedAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-            await RunTenantIsolationNullableTenantIdAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-            await RunSelfReferencingNoActionOrgUnitBlockingAsync(
-                postgres,
-                templateName,
-                cancellationToken
-            ),
-        };
-
-        return new LayerBSuiteResult(SuiteName, cases, []);
-    }
-
-    private static async Task<LayerBCaseResult> RunSoftDeleteFlagTimestampWithVersionIncrementAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
-
         var dueUserId = Guid.Parse("b2100000-0000-0000-0000-000000000001");
         var freshUserId = Guid.Parse("b2100000-0000-0000-0000-000000000002");
         var roleId = Guid.Parse("b2100000-0000-0000-0000-000000000099");
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/abp-style/soft-delete-flag-timestamp-with-version-increment",
-                setupAsync: async () =>
-                {
-                    var rules = DefaultRules(
-                        users: new RetentionRule(
-                            RetentionPeriod.FromDays(30),
-                            RetentionStrategy.SoftDelete
-                        )
-                    );
+        var rules = DefaultRules(
+            users: new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete)
+        );
 
-                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
-
-                    await using var context = CreateSeedContext(
-                        db.TenantRoleConnectionString,
-                        _tenantA
-                    );
-
-                    context.Users.AddRange(
-                        new AbpUser
-                        {
-                            Id = dueUserId,
-                            TenantId = _tenantA,
-                            UserName = "due.user",
-                            Email = "due@tenant-a.example",
-                            EntityVersion = 2,
-                            ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal)
-                            {
-                                ["tier"] = "standard",
-                            },
-                            ConcurrencyStamp = "stamp-due-1",
-                            CreationTime = _sweepAt.AddDays(-60),
-                            IsDeleted = false,
-                        },
-                        new AbpUser
-                        {
-                            Id = freshUserId,
-                            TenantId = _tenantA,
-                            UserName = "fresh.user",
-                            Email = "fresh@tenant-a.example",
-                            EntityVersion = 1,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-fresh-1",
-                            CreationTime = _sweepAt.AddDays(-5),
-                            IsDeleted = false,
-                        }
-                    );
-
-                    context.UserRoles.Add(
-                        new AbpUserRole
-                        {
-                            UserId = dueUserId,
-                            RoleId = roleId,
-                            TenantId = _tenantA,
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-
-                    var result = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt),
-                        cancellationToken
-                    );
-
-                    if (result.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Sweep reported entity failures: {string.Join("; ", result.EntityFailures)}"
-                        );
-                    }
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUsers",
-                            [
-                                RowExpectation.SoftDeleted(
-                                    TestSqlHelpers.Columns(("Id", dueUserId)),
-                                    flagColumn: "IsDeleted",
-                                    deletedAtColumn: "DeletionTime",
-                                    expectedDeletedAtMin: _sweepAt,
-                                    expectedColumnValues: TestSqlHelpers.Columns(
-                                        ("EntityVersion", 3),
-                                        ("LastModificationTime", _sweepAt)
-                                    )
-                                ),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", freshUserId)),
-                                    TestSqlHelpers.Columns(
-                                        ("IsDeleted", false),
-                                        ("DeletionTime", null),
-                                        ("EntityVersion", 1)
-                                    )
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUsers soft-delete post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUserRoles",
-                            [
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(
-                                        ("UserId", dueUserId),
-                                        ("RoleId", roleId)
-                                    ),
-                                    TestSqlHelpers.Columns(("TenantId", _tenantA))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUserRoles preserved on soft-delete"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: _tenantA.ToString(),
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(usersAffected: 1)
-                            ),
-                            cancellationToken
-                        ),
-                        "ABP soft-delete sweep ledger"
-                    );
-                }
-            );
-        }
-        finally
-        {
-            if (services is not null)
+        return LayerBExecutionHelper.RunScenarioAsync<AbpStyleDbContext>(
+            fixture,
+            db => BuildServices(db.TenantRoleConnectionString, rules, _tenantA),
+            context =>
             {
-                await services.DisposeAsync();
+                context.Users.AddRange(
+                    new AbpUser
+                    {
+                        Id = dueUserId,
+                        TenantId = _tenantA,
+                        UserName = "due.user",
+                        Email = "due@tenant-a.example",
+                        EntityVersion = 2,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["tier"] = "standard",
+                        },
+                        ConcurrencyStamp = "stamp-due-1",
+                        CreationTime = _sweepAt.AddDays(-60),
+                        IsDeleted = false,
+                    },
+                    new AbpUser
+                    {
+                        Id = freshUserId,
+                        TenantId = _tenantA,
+                        UserName = "fresh.user",
+                        Email = "fresh@tenant-a.example",
+                        EntityVersion = 1,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-fresh-1",
+                        CreationTime = _sweepAt.AddDays(-5),
+                        IsDeleted = false,
+                    }
+                );
+
+                context.UserRoles.Add(
+                    new AbpUserRole
+                    {
+                        UserId = dueUserId,
+                        RoleId = roleId,
+                        TenantId = _tenantA,
+                    }
+                );
+            },
+            async (db, services) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt)
+                );
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "ABP soft-delete sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUsers",
+                        [
+                            RowExpectation.SoftDeleted(
+                                TestSqlHelpers.Columns(("Id", dueUserId)),
+                                flagColumn: "IsDeleted",
+                                deletedAtColumn: "DeletionTime",
+                                expectedDeletedAtMin: _sweepAt,
+                                expectedColumnValues: TestSqlHelpers.Columns(
+                                    ("EntityVersion", 3),
+                                    ("LastModificationTime", _sweepAt)
+                                )
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", freshUserId)),
+                                TestSqlHelpers.Columns(
+                                    ("IsDeleted", false),
+                                    ("DeletionTime", null),
+                                    ("EntityVersion", 1)
+                                )
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUsers soft-delete post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUserRoles",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("UserId", dueUserId), ("RoleId", roleId)),
+                                TestSqlHelpers.Columns(("TenantId", _tenantA))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUserRoles preserved on soft-delete"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: _tenantA.ToString(),
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(usersAffected: 1)
+                        )
+                    ),
+                    "ABP soft-delete sweep ledger"
+                );
             }
-        }
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunAlreadySoftDeletedSkippedAndPurgedAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task AlreadySoftDeletedSkippedAndPurgedAsync()
     {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
-        MutableRuleProvider? rules = null;
-
         var alreadyDeletedId = Guid.Parse("b2200000-0000-0000-0000-000000000001");
         var activeDueId = Guid.Parse("b2200000-0000-0000-0000-000000000002");
         var roleId = Guid.Parse("b2200000-0000-0000-0000-000000000099");
         byte[] passkeyCredentialId = [0x01, 0x02, 0x03, 0x04, 0xA1, 0xB2, 0xC3, 0xD4];
         var originalDeletionTime = _sweepAt.AddDays(-10);
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/abp-style/already-soft-deleted-skipped-by-soft-delete-and-purged-by-purge",
-                setupAsync: async () =>
-                {
-                    rules = DefaultRules(
-                        users: new RetentionRule(
-                            RetentionPeriod.FromDays(30),
-                            RetentionStrategy.SoftDelete
-                        )
-                    );
+        var rules = DefaultRules(
+            users: new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.SoftDelete)
+        );
 
-                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
+        return LayerBExecutionHelper.RunScenarioAsync<AbpStyleDbContext>(
+            fixture,
+            db => BuildServices(db.TenantRoleConnectionString, rules, _tenantA),
+            context =>
+            {
+                context.Users.AddRange(
+                    new AbpUser
+                    {
+                        Id = alreadyDeletedId,
+                        TenantId = _tenantA,
+                        UserName = "already.deleted",
+                        Email = "already@tenant-a.example",
+                        EntityVersion = 4,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-already-1",
+                        CreationTime = _sweepAt.AddDays(-90),
+                        IsDeleted = true,
+                        DeletionTime = originalDeletionTime,
+                    },
+                    new AbpUser
+                    {
+                        Id = activeDueId,
+                        TenantId = _tenantA,
+                        UserName = "active.due",
+                        Email = "active.due@tenant-a.example",
+                        EntityVersion = 1,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-active-1",
+                        CreationTime = _sweepAt.AddDays(-60),
+                        IsDeleted = false,
+                    }
+                );
 
-                    await using var context = CreateSeedContext(
-                        db.TenantRoleConnectionString,
-                        _tenantA
-                    );
+                context.UserRoles.Add(
+                    new AbpUserRole
+                    {
+                        UserId = alreadyDeletedId,
+                        RoleId = roleId,
+                        TenantId = _tenantA,
+                    }
+                );
 
-                    context.Users.AddRange(
-                        new AbpUser
+                context.UserPasskeys.Add(
+                    new AbpUserPasskey
+                    {
+                        CredentialId = passkeyCredentialId,
+                        UserId = alreadyDeletedId,
+                        TenantId = _tenantA,
+                        Data = new PasskeyData
                         {
-                            Id = alreadyDeletedId,
-                            TenantId = _tenantA,
-                            UserName = "already.deleted",
-                            Email = "already@tenant-a.example",
-                            EntityVersion = 4,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-already-1",
-                            CreationTime = _sweepAt.AddDays(-90),
-                            IsDeleted = true,
-                            DeletionTime = originalDeletionTime,
+                            Name = "YubiKey 5",
+                            SignCount = 7,
+                            IsBackedUp = true,
                         },
-                        new AbpUser
-                        {
-                            Id = activeDueId,
-                            TenantId = _tenantA,
-                            UserName = "active.due",
-                            Email = "active.due@tenant-a.example",
-                            EntityVersion = 1,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-active-1",
-                            CreationTime = _sweepAt.AddDays(-60),
-                            IsDeleted = false,
-                        }
-                    );
-
-                    context.UserRoles.Add(
-                        new AbpUserRole
-                        {
-                            UserId = alreadyDeletedId,
-                            RoleId = roleId,
-                            TenantId = _tenantA,
-                        }
-                    );
-
-                    context.UserPasskeys.Add(
-                        new AbpUserPasskey
-                        {
-                            CredentialId = passkeyCredentialId,
-                            UserId = alreadyDeletedId,
-                            TenantId = _tenantA,
-                            Data = new PasskeyData
-                            {
-                                Name = "YubiKey 5",
-                                SignCount = 7,
-                                IsBackedUp = true,
-                            },
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-
-                    var softDeleteResult = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt),
-                        cancellationToken
-                    );
-
-                    if (softDeleteResult.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Soft-delete sweep failed: {string.Join("; ", softDeleteResult.EntityFailures)}"
-                        );
                     }
+                );
+            },
+            async (db, services) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
 
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUsers",
-                            [
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", alreadyDeletedId)),
-                                    TestSqlHelpers.Columns(
-                                        ("IsDeleted", true),
-                                        ("DeletionTime", originalDeletionTime),
-                                        ("EntityVersion", 4)
-                                    )
-                                ),
-                                RowExpectation.SoftDeleted(
-                                    TestSqlHelpers.Columns(("Id", activeDueId)),
-                                    flagColumn: "IsDeleted",
-                                    deletedAtColumn: "DeletionTime",
-                                    expectedDeletedAtMin: _sweepAt
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUsers after soft-delete sweep"
-                    );
+                var softDeleteResult = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt)
+                );
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    softDeleteResult.EntityFailures,
+                    "ABP soft-delete sweep"
+                );
 
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUserPasskeys",
-                            [
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId)),
-                                    TestSqlHelpers.Columns(
-                                        ("UserId", alreadyDeletedId),
-                                        ("TenantId", _tenantA)
-                                    )
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUserPasskeys preserved on soft-delete"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                softDeleteResult.SweepId,
-                                TenantId: _tenantA.ToString(),
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(usersAffected: 1)
-                            ),
-                            cancellationToken
-                        ),
-                        "Soft-delete sweep ledger"
-                    );
-
-                    rules!.SetRule(
-                        "abp-users",
-                        new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
-                    );
-
-                    var purgeResult = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt),
-                        cancellationToken
-                    );
-
-                    if (purgeResult.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Purge sweep failed: {string.Join("; ", purgeResult.EntityFailures)}"
-                        );
-                    }
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUsers",
-                            [
-                                RowExpectation.Purged(
-                                    TestSqlHelpers.Columns(("Id", alreadyDeletedId))
-                                ),
-                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", activeDueId))),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUsers after purge sweep"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUserRoles",
-                            [
-                                RowExpectation.Purged(
-                                    TestSqlHelpers.Columns(
-                                        ("UserId", alreadyDeletedId),
-                                        ("RoleId", roleId)
-                                    )
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUserRoles cascade-purged"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpUserPasskeys",
-                            [
-                                RowExpectation.Purged(
-                                    TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpUserPasskeys cascade-purged"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                purgeResult.SweepId,
-                                TenantId: _tenantA.ToString(),
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(
-                                    usersStrategy: "purge",
-                                    usersAffected: 2
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUsers",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", alreadyDeletedId)),
+                                TestSqlHelpers.Columns(
+                                    ("IsDeleted", true),
+                                    ("DeletionTime", originalDeletionTime),
+                                    ("EntityVersion", 4)
                                 )
                             ),
-                            cancellationToken
-                        ),
-                        "Purge sweep ledger"
-                    );
-                }
-            );
-        }
-        finally
-        {
-            if (services is not null)
-            {
-                await services.DisposeAsync();
+                            RowExpectation.SoftDeleted(
+                                TestSqlHelpers.Columns(("Id", activeDueId)),
+                                flagColumn: "IsDeleted",
+                                deletedAtColumn: "DeletionTime",
+                                expectedDeletedAtMin: _sweepAt
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUsers after soft-delete sweep"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUserPasskeys",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId)),
+                                TestSqlHelpers.Columns(
+                                    ("UserId", alreadyDeletedId),
+                                    ("TenantId", _tenantA)
+                                )
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUserPasskeys preserved on soft-delete"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            softDeleteResult.SweepId,
+                            TenantId: _tenantA.ToString(),
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(usersAffected: 1)
+                        )
+                    ),
+                    "Soft-delete sweep ledger"
+                );
+
+                rules.SetRule(
+                    "abp-users",
+                    new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+                );
+
+                var purgeResult = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt)
+                );
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    purgeResult.EntityFailures,
+                    "ABP purge sweep"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUsers",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Columns(("Id", alreadyDeletedId))),
+                            RowExpectation.Purged(TestSqlHelpers.Columns(("Id", activeDueId))),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUsers after purge sweep"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUserRoles",
+                        [
+                            RowExpectation.Purged(
+                                TestSqlHelpers.Columns(
+                                    ("UserId", alreadyDeletedId),
+                                    ("RoleId", roleId)
+                                )
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUserRoles cascade-purged"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpUserPasskeys",
+                        [
+                            RowExpectation.Purged(
+                                TestSqlHelpers.Columns(("CredentialId", passkeyCredentialId))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpUserPasskeys cascade-purged"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            purgeResult.SweepId,
+                            TenantId: _tenantA.ToString(),
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(
+                                usersStrategy: "purge",
+                                usersAffected: 2
+                            )
+                        )
+                    ),
+                    "Purge sweep ledger"
+                );
             }
-        }
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunTenantIsolationNullableTenantIdAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task TenantIsolationNullableTenantIdAsync()
     {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
-
         var logTenantA = Guid.Parse("b2300000-0000-0000-0000-000000000001");
         var logTenantB = Guid.Parse("b2300000-0000-0000-0000-000000000002");
         var logHostNull = Guid.Parse("b2300000-0000-0000-0000-000000000003");
@@ -638,350 +483,267 @@ public sealed class AbpStyleSuite : ILayerBSuite
         var actionTenantB = Guid.Parse("b2300000-0000-0000-0000-000000000012");
         var actionHostNull = Guid.Parse("b2300000-0000-0000-0000-000000000013");
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/abp-style/tenant-isolation-nullable-tenant-id",
-                setupAsync: async () =>
-                {
-                    var rules = DefaultRules(
-                        auditLogs: new RetentionRule(
-                            RetentionPeriod.FromDays(30),
-                            RetentionStrategy.Purge
-                        )
-                    );
+        var rules = DefaultRules(
+            auditLogs: new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+        );
 
-                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
-
-                    await using var context = CreateSeedContext(
-                        db.TenantRoleConnectionString,
-                        _tenantA
-                    );
-
-                    context.AuditLogs.AddRange(
-                        new AbpAuditLog
-                        {
-                            Id = logTenantA,
-                            TenantId = _tenantA,
-                            ApplicationName = "TenantA",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 42,
-                            ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal)
-                            {
-                                ["env"] = "prod",
-                            },
-                            ConcurrencyStamp = "stamp-log-a",
-                        },
-                        new AbpAuditLog
-                        {
-                            Id = logTenantB,
-                            TenantId = _tenantB,
-                            ApplicationName = "TenantB",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 15,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-log-b",
-                        },
-                        new AbpAuditLog
-                        {
-                            Id = logHostNull,
-                            TenantId = null,
-                            ApplicationName = "Host",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 7,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-log-host",
-                        }
-                    );
-
-                    context.AuditLogActions.AddRange(
-                        new AbpAuditLogAction
-                        {
-                            Id = actionTenantA,
-                            TenantId = _tenantA,
-                            AuditLogId = logTenantA,
-                            ServiceName = "UsersAppService",
-                            MethodName = "GetAsync",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 12,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                        },
-                        new AbpAuditLogAction
-                        {
-                            Id = actionTenantB,
-                            TenantId = _tenantB,
-                            AuditLogId = logTenantB,
-                            ServiceName = "UsersAppService",
-                            MethodName = "GetAsync",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 10,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                        },
-                        new AbpAuditLogAction
-                        {
-                            Id = actionHostNull,
-                            TenantId = null,
-                            AuditLogId = logHostNull,
-                            ServiceName = "HostAppService",
-                            MethodName = "PingAsync",
-                            ExecutionTime = _sweepAt.AddDays(-60),
-                            ExecutionDuration = 3,
-                            ExtraProperties = null,
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-
-                    var result = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt),
-                        cancellationToken
-                    );
-
-                    if (result.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Sweep reported entity failures: {string.Join("; ", result.EntityFailures)}"
-                        );
-                    }
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpAuditLogs",
-                            [
-                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", logTenantA))),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", logTenantB)),
-                                    TestSqlHelpers.Columns(("TenantId", _tenantB))
-                                ),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", logHostNull)),
-                                    TestSqlHelpers.Columns(("TenantId", null))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpAuditLogs tenant isolation post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpAuditLogActions",
-                            [
-                                RowExpectation.Purged(
-                                    TestSqlHelpers.Columns(("Id", actionTenantA))
-                                ),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", actionTenantB)),
-                                    TestSqlHelpers.Columns(("TenantId", _tenantB))
-                                ),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", actionHostNull)),
-                                    TestSqlHelpers.Columns(("TenantId", null))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpAuditLogActions tenant isolation post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: _tenantA.ToString(),
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(auditLogsAffected: 1)
-                            ),
-                            cancellationToken
-                        ),
-                        "Tenant-isolation sweep ledger"
-                    );
-                }
-            );
-        }
-        finally
-        {
-            if (services is not null)
+        return LayerBExecutionHelper.RunScenarioAsync<AbpStyleDbContext>(
+            fixture,
+            db => BuildServices(db.TenantRoleConnectionString, rules, _tenantA),
+            context =>
             {
-                await services.DisposeAsync();
+                context.AuditLogs.AddRange(
+                    new AbpAuditLog
+                    {
+                        Id = logTenantA,
+                        TenantId = _tenantA,
+                        ApplicationName = "TenantA",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 42,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["env"] = "prod",
+                        },
+                        ConcurrencyStamp = "stamp-log-a",
+                    },
+                    new AbpAuditLog
+                    {
+                        Id = logTenantB,
+                        TenantId = _tenantB,
+                        ApplicationName = "TenantB",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 15,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-log-b",
+                    },
+                    new AbpAuditLog
+                    {
+                        Id = logHostNull,
+                        TenantId = null,
+                        ApplicationName = "Host",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 7,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-log-host",
+                    }
+                );
+
+                context.AuditLogActions.AddRange(
+                    new AbpAuditLogAction
+                    {
+                        Id = actionTenantA,
+                        TenantId = _tenantA,
+                        AuditLogId = logTenantA,
+                        ServiceName = "UsersAppService",
+                        MethodName = "GetAsync",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 12,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                    },
+                    new AbpAuditLogAction
+                    {
+                        Id = actionTenantB,
+                        TenantId = _tenantB,
+                        AuditLogId = logTenantB,
+                        ServiceName = "UsersAppService",
+                        MethodName = "GetAsync",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 10,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                    },
+                    new AbpAuditLogAction
+                    {
+                        Id = actionHostNull,
+                        TenantId = null,
+                        AuditLogId = logHostNull,
+                        ServiceName = "HostAppService",
+                        MethodName = "PingAsync",
+                        ExecutionTime = _sweepAt.AddDays(-60),
+                        ExecutionDuration = 3,
+                        ExtraProperties = null,
+                    }
+                );
+            },
+            async (db, services) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt)
+                );
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "ABP tenant isolation sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpAuditLogs",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Columns(("Id", logTenantA))),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", logTenantB)),
+                                TestSqlHelpers.Columns(("TenantId", _tenantB))
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", logHostNull)),
+                                TestSqlHelpers.Columns(("TenantId", null))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpAuditLogs tenant isolation post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpAuditLogActions",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Columns(("Id", actionTenantA))),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", actionTenantB)),
+                                TestSqlHelpers.Columns(("TenantId", _tenantB))
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", actionHostNull)),
+                                TestSqlHelpers.Columns(("TenantId", null))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpAuditLogActions tenant isolation post-state"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: _tenantA.ToString(),
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(auditLogsAffected: 1)
+                        )
+                    ),
+                    "Tenant-isolation sweep ledger"
+                );
             }
-        }
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunSelfReferencingNoActionOrgUnitBlockingAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task SelfReferencingNoActionOrgUnitBlockingAsync()
     {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
-
         var rootOrgId = Guid.Parse("b2400000-0000-0000-0000-000000000001");
         var childOrgId = Guid.Parse("b2400000-0000-0000-0000-000000000002");
         var leafDueOrgId = Guid.Parse("b2400000-0000-0000-0000-000000000003");
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/abp-style/self-referencing-no-action-org-unit-blocking",
-                setupAsync: async () =>
-                {
-                    var rules = DefaultRules(
-                        orgUnits: new RetentionRule(
-                            RetentionPeriod.FromDays(30),
-                            RetentionStrategy.Purge
-                        )
-                    );
+        var rules = DefaultRules(
+            orgUnits: new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+        );
 
-                    services = BuildServices(db.TenantRoleConnectionString, rules, _tenantA);
-
-                    await using var context = CreateSeedContext(
-                        db.TenantRoleConnectionString,
-                        _tenantA
-                    );
-
-                    context.OrganizationUnits.AddRange(
-                        new AbpOrganizationUnit
-                        {
-                            Id = rootOrgId,
-                            TenantId = _tenantA,
-                            ParentId = null,
-                            Code = "00001",
-                            DisplayName = "Headquarters",
-                            EntityVersion = 1,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-org-root",
-                            CreationTime = _sweepAt.AddDays(-90),
-                            IsDeleted = false,
-                        },
-                        new AbpOrganizationUnit
-                        {
-                            Id = childOrgId,
-                            TenantId = _tenantA,
-                            ParentId = rootOrgId,
-                            Code = "00001.00001",
-                            DisplayName = "Active Branch",
-                            EntityVersion = 1,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-org-child",
-                            CreationTime = _sweepAt.AddDays(-5),
-                            IsDeleted = false,
-                        },
-                        new AbpOrganizationUnit
-                        {
-                            Id = leafDueOrgId,
-                            TenantId = _tenantA,
-                            ParentId = null,
-                            Code = "00002",
-                            DisplayName = "Retired Office",
-                            EntityVersion = 1,
-                            ExtraProperties = new Dictionary<string, string>(
-                                StringComparer.Ordinal
-                            ),
-                            ConcurrencyStamp = "stamp-org-leaf",
-                            CreationTime = _sweepAt.AddDays(-90),
-                            IsDeleted = false,
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-
-                    var result = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt),
-                        cancellationToken
-                    );
-
-                    if (result.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Sweep reported entity failures: {string.Join("; ", result.EntityFailures)}"
-                        );
-                    }
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AbpOrganizationUnits",
-                            [
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", rootOrgId)),
-                                    TestSqlHelpers.Columns(("DisplayName", "Headquarters"))
-                                ),
-                                RowExpectation.Present(
-                                    TestSqlHelpers.Columns(("Id", childOrgId)),
-                                    TestSqlHelpers.Columns(("ParentId", rootOrgId))
-                                ),
-                                RowExpectation.Purged(TestSqlHelpers.Columns(("Id", leafDueOrgId))),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AbpOrganizationUnits self-referencing NO ACTION post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: _tenantA.ToString(),
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(
-                                    orgUnitsStrategy: "purge",
-                                    orgUnitsAffected: 1,
-                                    orgUnitsBlocked: 1
-                                )
-                            ),
-                            cancellationToken
-                        ),
-                        "Self-referencing org-unit sweep ledger"
-                    );
-                }
-            );
-        }
-        finally
-        {
-            if (services is not null)
+        return LayerBExecutionHelper.RunScenarioAsync<AbpStyleDbContext>(
+            fixture,
+            db => BuildServices(db.TenantRoleConnectionString, rules, _tenantA),
+            context =>
             {
-                await services.DisposeAsync();
+                context.OrganizationUnits.AddRange(
+                    new AbpOrganizationUnit
+                    {
+                        Id = rootOrgId,
+                        TenantId = _tenantA,
+                        ParentId = null,
+                        Code = "00001",
+                        DisplayName = "Headquarters",
+                        EntityVersion = 1,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-org-root",
+                        CreationTime = _sweepAt.AddDays(-90),
+                        IsDeleted = false,
+                    },
+                    new AbpOrganizationUnit
+                    {
+                        Id = childOrgId,
+                        TenantId = _tenantA,
+                        ParentId = rootOrgId,
+                        Code = "00001.00001",
+                        DisplayName = "Active Branch",
+                        EntityVersion = 1,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-org-child",
+                        CreationTime = _sweepAt.AddDays(-5),
+                        IsDeleted = false,
+                    },
+                    new AbpOrganizationUnit
+                    {
+                        Id = leafDueOrgId,
+                        TenantId = _tenantA,
+                        ParentId = null,
+                        Code = "00002",
+                        DisplayName = "Retired Office",
+                        EntityVersion = 1,
+                        ExtraProperties = new Dictionary<string, string>(StringComparer.Ordinal),
+                        ConcurrencyStamp = "stamp-org-leaf",
+                        CreationTime = _sweepAt.AddDays(-90),
+                        IsDeleted = false,
+                    }
+                );
+            },
+            async (db, services) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(
+                    RetentionSweepRequest.Tenanted(new TenantContext(_tenantA), _sweepAt)
+                );
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "ABP self-referencing org-unit sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AbpOrganizationUnits",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", rootOrgId)),
+                                TestSqlHelpers.Columns(("DisplayName", "Headquarters"))
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Columns(("Id", childOrgId)),
+                                TestSqlHelpers.Columns(("ParentId", rootOrgId))
+                            ),
+                            RowExpectation.Purged(TestSqlHelpers.Columns(("Id", leafDueOrgId))),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AbpOrganizationUnits self-referencing NO ACTION post-state"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: _tenantA.ToString(),
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(
+                                orgUnitsStrategy: "purge",
+                                orgUnitsAffected: 1,
+                                orgUnitsBlocked: 1
+                            )
+                        )
+                    ),
+                    "Self-referencing org-unit sweep ledger"
+                );
             }
-        }
+        );
     }
 
     private static MutableRuleProvider DefaultRules(
@@ -1038,40 +800,26 @@ public sealed class AbpStyleSuite : ILayerBSuite
             ),
         ];
 
-    private static AbpStyleSeedDbContext CreateSeedContext(
-        string connectionString,
-        Guid? currentTenantId
-    )
-    {
-        var options = new DbContextOptionsBuilder<AbpStyleSeedDbContext>()
-            .UseNpgsql(connectionString)
-            .Options;
-        return new AbpStyleSeedDbContext(options, new AmbientTenantAccessor(currentTenantId));
-    }
-
     private static ServiceProvider BuildServices(
         string connectionString,
         IRetentionRuleProvider ruleProvider,
         Guid? currentTenantId
-    )
-    {
-        var services = new ServiceCollection();
-        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
-        services.AddSingleton(ruleProvider);
-        services.AddSingleton(new AmbientTenantAccessor(currentTenantId));
-        services.AddDbContext<AbpStyleDbContext>(options => options.UseNpgsql(connectionString));
-        services.AddCohort<AbpStyleDbContext>(options =>
-            options
-                .MultiTenant("TenantId")
-                .SoftDeleteFlagAndTimestamp("IsDeleted", "DeletionTime", ctx =>
-                    [
-                        new ColumnAssignment.Increment("EntityVersion"),
-                        new ColumnAssignment.Set("LastModificationTime", ctx.Now),
-                    ]
-                )
+    ) =>
+        LayerBExecutionHelper.BuildServiceProvider<AbpStyleDbContext>(
+            connectionString,
+            ruleProvider,
+            options =>
+                options
+                    .MultiTenant("TenantId")
+                    .SoftDeleteFlagAndTimestamp("IsDeleted", "DeletionTime", ctx =>
+                        [
+                            new ColumnAssignment.Increment("EntityVersion"),
+                            new ColumnAssignment.Set("LastModificationTime", ctx.Now),
+                        ]
+                    ),
+            _sweepAt,
+            services => services.AddSingleton(new AmbientTenantAccessor(currentTenantId))
         );
-        return services.BuildServiceProvider();
-    }
 
     private sealed class AmbientTenantAccessor(Guid? currentTenantId)
     {
@@ -1094,8 +842,8 @@ public sealed class AbpStyleSuite : ILayerBSuite
         ) => Task.FromResult(_rules.TryGetValue(context.Category, out var rule) ? rule : null);
     }
 
-    private abstract class AbpStyleDbContextBase(
-        DbContextOptions options,
+    private sealed class AbpStyleDbContext(
+        DbContextOptions<AbpStyleDbContext> options,
         AmbientTenantAccessor tenantAccessor
     ) : DbContext(options)
     {
@@ -1156,7 +904,7 @@ public sealed class AbpStyleSuite : ILayerBSuite
 
         public DbSet<AbpAuditLogAction> AuditLogActions => Set<AbpAuditLogAction>();
 
-        protected void ConfigureHostModel(ModelBuilder modelBuilder)
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<AbpUser>(entity =>
             {
@@ -1250,6 +998,8 @@ public sealed class AbpStyleSuite : ILayerBSuite
                     .OnDelete(DeleteBehavior.Cascade);
                 entity.HasQueryFilter(a => a.TenantId == CurrentTenantId);
             });
+
+            modelBuilder.ConfigureCohortTables();
         }
 
         private static bool DictionariesEqual(
@@ -1293,27 +1043,6 @@ public sealed class AbpStyleSuite : ILayerBSuite
             }
 
             return hash;
-        }
-    }
-
-    private sealed class AbpStyleSeedDbContext(
-        DbContextOptions<AbpStyleSeedDbContext> options,
-        AmbientTenantAccessor tenantAccessor
-    ) : AbpStyleDbContextBase(options, tenantAccessor)
-    {
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel(modelBuilder);
-    }
-
-    private sealed class AbpStyleDbContext(
-        DbContextOptions<AbpStyleDbContext> options,
-        AmbientTenantAccessor tenantAccessor
-    ) : AbpStyleDbContextBase(options, tenantAccessor)
-    {
-        protected override void OnModelCreating(ModelBuilder modelBuilder)
-        {
-            ConfigureHostModel(modelBuilder);
-            modelBuilder.ConfigureCohortTables();
         }
     }
 

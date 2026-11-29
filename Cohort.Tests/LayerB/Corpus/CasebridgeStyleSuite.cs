@@ -9,27 +9,21 @@ using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
-using Npgsql;
+using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class CasebridgeStyleSuite : ILayerBSuite
+public sealed class CasebridgeStyleTemplateFixture(PostgresContainerFixture postgres)
+    : LayerBTemplateFixture(postgres)
 {
-    private const string SchemaName = "public";
-    private const string RedactedBodyLiteral = "[redacted]";
+    internal const string CaseEntityIdText = "b4020000-0000-0000-0000-000000000001";
+    internal const string CaseNoteEntityIdText = "b4020000-0000-0000-0000-000000000002";
+    internal const string PaymentRecordEntityIdText = "b4020000-0000-0000-0000-000000000003";
+    internal const string SystemAuditEntryEntityIdText = "b4020000-0000-0000-0000-000000000004";
 
-    private const string CaseEntityIdText = "b4020000-0000-0000-0000-000000000001";
-    private const string CaseNoteEntityIdText = "b4020000-0000-0000-0000-000000000002";
-    private const string PaymentRecordEntityIdText = "b4020000-0000-0000-0000-000000000003";
-    private const string SystemAuditEntryEntityIdText = "b4020000-0000-0000-0000-000000000004";
-
-    private static readonly Guid _paymentRecordEntityId = Guid.Parse(PaymentRecordEntityIdText);
-    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
-
-    private static readonly string _templateSchemaSql =
+    protected override string TemplateDdl { get; } =
         """
             CREATE TABLE public.cases (
                 id uuid NOT NULL,
@@ -167,106 +161,39 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             GRANT SELECT, INSERT, UPDATE, DELETE ON public.system_audit_entries TO cohort_app_system;
             """
         + Environment.NewLine
-        + LayerBCohortTables.BuildCreateTablesAndGrantsSql(SchemaName);
+        + LayerBCohortTables.BuildCreateTablesAndGrantsSql("public");
 
-    public string SuiteName => "CasebridgeStyle";
+    protected override IReadOnlyList<(string TableName, Guid EntityId)> GuardedTables { get; } =
+    [
+        ("cases", Guid.Parse(CaseEntityIdText)),
+        ("case_notes", Guid.Parse(CaseNoteEntityIdText)),
+        ("payment_records", Guid.Parse(PaymentRecordEntityIdText)),
+        ("system_audit_entries", Guid.Parse(SystemAuditEntryEntityIdText)),
+    ];
+}
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
+    : IClassFixture<CasebridgeStyleTemplateFixture>
+{
+    private const string SchemaName = "public";
+    private const string RedactedBodyLiteral = "[redacted]";
+
+    private const string CaseEntityIdText = CasebridgeStyleTemplateFixture.CaseEntityIdText;
+    private const string CaseNoteEntityIdText = CasebridgeStyleTemplateFixture.CaseNoteEntityIdText;
+    private const string PaymentRecordEntityIdText =
+        CasebridgeStyleTemplateFixture.PaymentRecordEntityIdText;
+    private const string SystemAuditEntryEntityIdText =
+        CasebridgeStyleTemplateFixture.SystemAuditEntryEntityIdText;
+
+    private static readonly Guid _paymentRecordEntityId = Guid.Parse(PaymentRecordEntityIdText);
+    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task AnonymiseSweepPassesImmutableHistoryTriggerAsync()
     {
-        ArgumentNullException.ThrowIfNull(postgres);
-
-        var templateName = await postgres
-            .CreateTemplateDatabaseAsync(
-                async connection =>
-                {
-                    await using var command = new NpgsqlCommand(_templateSchemaSql, connection);
-                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-                    var migrationBuilder = new MigrationBuilder(
-                        CohortMigrationTestHelper.NpgsqlProviderName
-                    );
-                    migrationBuilder.CreateCohortHoldGuard(SchemaName);
-                    migrationBuilder.GuardHeldRows(
-                        "cases",
-                        Guid.Parse(CaseEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    migrationBuilder.GuardHeldRows(
-                        "case_notes",
-                        Guid.Parse(CaseNoteEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    migrationBuilder.GuardHeldRows(
-                        "payment_records",
-                        _paymentRecordEntityId,
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    migrationBuilder.GuardHeldRows(
-                        "system_audit_entries",
-                        Guid.Parse(SystemAuditEntryEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    await CohortMigrationTestHelper
-                        .ApplyMigrationOperationsAsync(
-                            connection,
-                            migrationBuilder.Operations,
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                },
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        var cases = new List<LayerBCaseResult>
-        {
-            await RunAnonymiseSweepPassesImmutableHistoryTriggerAsync(
-                    postgres,
-                    templateName,
-                    cancellationToken
-                )
-                .ConfigureAwait(false),
-            await RunNullClosedAtSkippedInNullAnchorCountAsync(
-                    postgres,
-                    templateName,
-                    cancellationToken
-                )
-                .ConfigureAwait(false),
-            await RunLegalMinProtectsPaymentRecordsSweepAndHostDeleteAsync(
-                    postgres,
-                    templateName,
-                    cancellationToken
-                )
-                .ConfigureAwait(false),
-            await RunRlsIsolatedTenantSweepAsync(postgres, templateName, cancellationToken)
-                .ConfigureAwait(false),
-            await RunSystemContextSweepsTenantlessAuditUnderRlsAsync(
-                    postgres,
-                    templateName,
-                    cancellationToken
-                )
-                .ConfigureAwait(false),
-        };
-
-        return new LayerBSuiteResult(SuiteName, cases, []);
-    }
-
-    private static async Task<LayerBCaseResult> RunAnonymiseSweepPassesImmutableHistoryTriggerAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
+        await using var db = await fixture.CreateDatabaseAsync();
 
         var orgA = Guid.Parse("c1000000-0000-0000-0000-000000000001");
         var caseId = Guid.Parse("c1000000-0000-0000-0000-000000000101");
@@ -277,145 +204,117 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
 
         await using var provider = BuildServiceProvider(db, DefaultRules());
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/casebridge-style/anonymise-sweep-passes-immutable-history-trigger",
-                () =>
-                    SeedTenantAsync(
-                        provider,
-                        orgA,
-                        context =>
-                        {
-                            context.Cases.Add(
-                                new CaseEntity
-                                {
-                                    Id = caseId,
-                                    OrganisationId = orgA,
-                                    PersonId = personId,
-                                    Reference = "CB-2026-001",
-                                    ClosedAt = null,
-                                }
-                            );
-                            context.CaseNotes.AddRange(
-                                new CaseNoteEntity
-                                {
-                                    Id = dueNoteId,
-                                    OrganisationId = orgA,
-                                    CaseId = caseId,
-                                    AuthorUserId = authorId,
-                                    Body = "Sensitive witness statement",
-                                    CreatedAt = _sweepAt.AddDays(-120),
-                                    AnonymisedAt = null,
-                                },
-                                new CaseNoteEntity
-                                {
-                                    Id = freshNoteId,
-                                    OrganisationId = orgA,
-                                    CaseId = caseId,
-                                    AuthorUserId = authorId,
-                                    Body = "Recent case update",
-                                    CreatedAt = _sweepAt.AddDays(-10),
-                                    AnonymisedAt = null,
-                                }
-                            );
-                        },
-                        cancellationToken
-                    ),
-                async () =>
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.Add(
+                new CaseEntity
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(
-                            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    EnsureNoEntityFailures(result);
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "case_notes",
-                                [
-                                    RowExpectation.Anonymised(
-                                        IdKey(dueNoteId),
-                                        TestSqlHelpers.Columns(
-                                            ("body", RedactedBodyLiteral),
-                                            ("author_user_id", null)
-                                        ),
-                                        "anonymised_at"
-                                    ),
-                                    RowExpectation.Present(
-                                        IdKey(freshNoteId),
-                                        TestSqlHelpers.Columns(
-                                            ("body", "Recent case update"),
-                                            ("author_user_id", authorId),
-                                            ("anonymised_at", null)
-                                        )
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "case_notes post-anonymise state"
-                    );
-
-                    var holdJudge = new HoldAndSqlStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await holdJudge
-                            .AssertStatementBlockedWithSqlStateAsync(
-                                db.AdminConnectionString,
-                                $"DELETE FROM public.case_notes WHERE id = '{dueNoteId}';",
-                                SchemaName,
-                                "case_notes",
-                                IdKey(dueNoteId),
-                                expectedSqlState: "P0001",
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "case_notes immutable BEFORE DELETE trigger"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: orgA.ToString(),
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries(
-                                        casesNullAnchor: 1,
-                                        caseNotesAffected: 1,
-                                        caseNotesKeys: [dueNoteId.ToString()]
-                                    )
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "case_notes anonymise sweep ledger"
-                    );
+                    Id = caseId,
+                    OrganisationId = orgA,
+                    PersonId = personId,
+                    Reference = "CB-2026-001",
+                    ClosedAt = null,
                 }
-            )
-            .ConfigureAwait(false);
+            );
+            context.CaseNotes.AddRange(
+                new CaseNoteEntity
+                {
+                    Id = dueNoteId,
+                    OrganisationId = orgA,
+                    CaseId = caseId,
+                    AuthorUserId = authorId,
+                    Body = "Sensitive witness statement",
+                    CreatedAt = _sweepAt.AddDays(-120),
+                    AnonymisedAt = null,
+                },
+                new CaseNoteEntity
+                {
+                    Id = freshNoteId,
+                    OrganisationId = orgA,
+                    CaseId = caseId,
+                    AuthorUserId = authorId,
+                    Body = "Recent case update",
+                    CreatedAt = _sweepAt.AddDays(-10),
+                    AnonymisedAt = null,
+                }
+            );
+        });
+
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var result = await sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt)
+        );
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            result.EntityFailures,
+            "case_notes anonymise sweep"
+        );
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "case_notes",
+                [
+                    RowExpectation.Anonymised(
+                        IdKey(dueNoteId),
+                        TestSqlHelpers.Columns(
+                            ("body", RedactedBodyLiteral),
+                            ("author_user_id", null)
+                        ),
+                        "anonymised_at"
+                    ),
+                    RowExpectation.Present(
+                        IdKey(freshNoteId),
+                        TestSqlHelpers.Columns(
+                            ("body", "Recent case update"),
+                            ("author_user_id", authorId),
+                            ("anonymised_at", null)
+                        )
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "case_notes post-anonymise state"
+        );
+
+        var holdJudge = new HoldAndSqlStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await holdJudge.AssertStatementBlockedWithSqlStateAsync(
+                db.AdminConnectionString,
+                $"DELETE FROM public.case_notes WHERE id = '{dueNoteId}';",
+                SchemaName,
+                "case_notes",
+                IdKey(dueNoteId),
+                expectedSqlState: "P0001"
+            ),
+            "case_notes immutable BEFORE DELETE trigger"
+        );
+
+        var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await ledgerJudge.VerifyRunAsync(
+                SchemaName,
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: orgA.ToString(),
+                    RunKind: "sweep",
+                    Status: "completed",
+                    BuildSummaries(
+                        casesNullAnchor: 1,
+                        caseNotesAffected: 1,
+                        caseNotesKeys: [dueNoteId.ToString()]
+                    )
+                )
+            ),
+            "case_notes anonymise sweep ledger"
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunNullClosedAtSkippedInNullAnchorCountAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public async Task NullClosedAtSkippedInNullAnchorCountAsync()
     {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
+        await using var db = await fixture.CreateDatabaseAsync();
 
         var orgA = Guid.Parse("c2000000-0000-0000-0000-000000000001");
         var openCaseId = Guid.Parse("c2000000-0000-0000-0000-000000000101");
@@ -428,119 +327,91 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             DefaultRules(casesRule: new(RetentionPeriod.FromDays(90), RetentionStrategy.Purge))
         );
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/casebridge-style/null-closed-at-skipped-in-null-anchor-count",
-                () =>
-                    SeedTenantAsync(
-                        provider,
-                        orgA,
-                        context =>
-                        {
-                            context.Cases.AddRange(
-                                new CaseEntity
-                                {
-                                    Id = openCaseId,
-                                    OrganisationId = orgA,
-                                    PersonId = personId,
-                                    Reference = "CB-OPEN-001",
-                                    ClosedAt = null,
-                                },
-                                new CaseEntity
-                                {
-                                    Id = closedDueCaseId,
-                                    OrganisationId = orgA,
-                                    PersonId = personId,
-                                    Reference = "CB-CLOSED-DUE",
-                                    ClosedAt = _sweepAt.AddDays(-120),
-                                },
-                                new CaseEntity
-                                {
-                                    Id = closedFreshCaseId,
-                                    OrganisationId = orgA,
-                                    PersonId = personId,
-                                    Reference = "CB-CLOSED-FRESH",
-                                    ClosedAt = _sweepAt.AddDays(-10),
-                                }
-                            );
-                        },
-                        cancellationToken
-                    ),
-                async () =>
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.AddRange(
+                new CaseEntity
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(
-                            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    EnsureNoEntityFailures(result);
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "cases",
-                                [
-                                    RowExpectation.Purged(IdKey(closedDueCaseId)),
-                                    RowExpectation.Present(
-                                        IdKey(openCaseId),
-                                        TestSqlHelpers.Columns(
-                                            ("reference", "CB-OPEN-001"),
-                                            ("closed_at", null)
-                                        )
-                                    ),
-                                    RowExpectation.Present(
-                                        IdKey(closedFreshCaseId),
-                                        TestSqlHelpers.Columns(("reference", "CB-CLOSED-FRESH"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "cases null-anchor post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: orgA.ToString(),
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries(
-                                        casesAffected: 1,
-                                        casesNullAnchor: 1,
-                                        casesKeys: [closedDueCaseId.ToString()]
-                                    )
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "cases null-anchor sweep ledger"
-                    );
+                    Id = openCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personId,
+                    Reference = "CB-OPEN-001",
+                    ClosedAt = null,
+                },
+                new CaseEntity
+                {
+                    Id = closedDueCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personId,
+                    Reference = "CB-CLOSED-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                },
+                new CaseEntity
+                {
+                    Id = closedFreshCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personId,
+                    Reference = "CB-CLOSED-FRESH",
+                    ClosedAt = _sweepAt.AddDays(-10),
                 }
-            )
-            .ConfigureAwait(false);
+            );
+        });
+
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var result = await sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt)
+        );
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            result.EntityFailures,
+            "cases null-anchor sweep"
+        );
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "cases",
+                [
+                    RowExpectation.Purged(IdKey(closedDueCaseId)),
+                    RowExpectation.Present(
+                        IdKey(openCaseId),
+                        TestSqlHelpers.Columns(("reference", "CB-OPEN-001"), ("closed_at", null))
+                    ),
+                    RowExpectation.Present(
+                        IdKey(closedFreshCaseId),
+                        TestSqlHelpers.Columns(("reference", "CB-CLOSED-FRESH"))
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "cases null-anchor post-state"
+        );
+
+        var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await ledgerJudge.VerifyRunAsync(
+                SchemaName,
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: orgA.ToString(),
+                    RunKind: "sweep",
+                    Status: "completed",
+                    BuildSummaries(
+                        casesAffected: 1,
+                        casesNullAnchor: 1,
+                        casesKeys: [closedDueCaseId.ToString()]
+                    )
+                )
+            ),
+            "cases null-anchor sweep ledger"
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunLegalMinProtectsPaymentRecordsSweepAndHostDeleteAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public async Task LegalMinProtectsPaymentRecordsSweepAndHostDeleteAsync()
     {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
+        await using var db = await fixture.CreateDatabaseAsync();
 
         var orgA = Guid.Parse("c3000000-0000-0000-0000-000000000001");
         var paymentId = Guid.Parse("c3000000-0000-0000-0000-000000000501");
@@ -559,131 +430,100 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             )
         );
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/casebridge-style/legal-min-protects-payment-records-sweep-and-host-delete",
-                () =>
-                    SeedTenantAsync(
-                        provider,
-                        orgA,
-                        context =>
-                        {
-                            context.PaymentRecords.Add(
-                                new PaymentRecordEntity
-                                {
-                                    Id = paymentId,
-                                    OrganisationId = orgA,
-                                    CaseId = null,
-                                    AmountPence = 12500,
-                                    RecordedAt = _sweepAt.AddDays(-90),
-                                }
-                            );
-                        },
-                        cancellationToken
-                    ),
-                async () =>
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.PaymentRecords.Add(
+                new PaymentRecordEntity
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(
-                            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    EnsureNoEntityFailures(result);
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "payment_records",
-                                [
-                                    RowExpectation.Present(
-                                        IdKey(paymentId),
-                                        TestSqlHelpers.Columns(("amount_pence", 12500))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "payment_records post-sweep under LegalMin"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: orgA.ToString(),
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries()
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "payment_records LegalMin sweep ledger"
-                    );
-
-                    var guard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
-                    var deleteExecuted = false;
-                    var outcome = await guard
-                        .ExecuteAsync(
-                            [RetainedRow.ForKey(_paymentRecordEntityId, orgA, paymentId)],
-                            _ =>
-                            {
-                                deleteExecuted = true;
-                                return Task.CompletedTask;
-                            },
-                            tenant: new TenantContext(orgA),
-                            cancellationToken: cancellationToken
-                        )
-                        .ConfigureAwait(false);
-
-                    if (outcome != HostDeleteOutcome.Protected || deleteExecuted)
-                    {
-                        throw new InvalidOperationException(
-                            $"Expected LegalMin to protect payment_records row from host delete, got outcome={outcome}, deleteExecuted={deleteExecuted}."
-                        );
-                    }
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "payment_records",
-                                [
-                                    RowExpectation.Present(
-                                        IdKey(paymentId),
-                                        TestSqlHelpers.Columns(("amount_pence", 12500))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "payment_records post-host-delete-guard under LegalMin"
-                    );
+                    Id = paymentId,
+                    OrganisationId = orgA,
+                    CaseId = null,
+                    AmountPence = 12500,
+                    RecordedAt = _sweepAt.AddDays(-90),
                 }
-            )
-            .ConfigureAwait(false);
+            );
+        });
+
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var result = await sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt)
+        );
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            result.EntityFailures,
+            "payment_records LegalMin sweep"
+        );
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "payment_records",
+                [
+                    RowExpectation.Present(
+                        IdKey(paymentId),
+                        TestSqlHelpers.Columns(("amount_pence", 12500))
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "payment_records post-sweep under LegalMin"
+        );
+
+        var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await ledgerJudge.VerifyRunAsync(
+                SchemaName,
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: orgA.ToString(),
+                    RunKind: "sweep",
+                    Status: "completed",
+                    BuildSummaries()
+                )
+            ),
+            "payment_records LegalMin sweep ledger"
+        );
+
+        var guard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
+        var deleteExecuted = false;
+        var outcome = await guard.ExecuteAsync(
+            [RetainedRow.ForKey(_paymentRecordEntityId, orgA, paymentId)],
+            _ =>
+            {
+                deleteExecuted = true;
+                return Task.CompletedTask;
+            },
+            tenant: new TenantContext(orgA)
+        );
+
+        if (outcome != HostDeleteOutcome.Protected || deleteExecuted)
+        {
+            throw new InvalidOperationException(
+                $"Expected LegalMin to protect payment_records row from host delete, got outcome={outcome}, deleteExecuted={deleteExecuted}."
+            );
+        }
+
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "payment_records",
+                [
+                    RowExpectation.Present(
+                        IdKey(paymentId),
+                        TestSqlHelpers.Columns(("amount_pence", 12500))
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "payment_records post-host-delete-guard under LegalMin"
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunRlsIsolatedTenantSweepAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public async Task RlsIsolatedTenantSweepAsync()
     {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
+        await using var db = await fixture.CreateDatabaseAsync();
 
         var orgA = Guid.Parse("c4000000-0000-0000-0000-000000000001");
         var orgB = Guid.Parse("c4000000-0000-0000-0000-000000000002");
@@ -699,241 +539,189 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             DefaultRules(casesRule: new(RetentionPeriod.FromDays(90), RetentionStrategy.Purge))
         );
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/casebridge-style/rls-isolated-tenant-sweep",
-                async () =>
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.AddRange(
+                new CaseEntity
                 {
-                    await SeedTenantAsync(
-                            provider,
-                            orgA,
-                            context =>
-                            {
-                                context.Cases.AddRange(
-                                    new CaseEntity
-                                    {
-                                        Id = orgADueCaseId,
-                                        OrganisationId = orgA,
-                                        PersonId = personA,
-                                        Reference = "ORG-A-DUE",
-                                        ClosedAt = _sweepAt.AddDays(-120),
-                                    },
-                                    new CaseEntity
-                                    {
-                                        Id = orgAFreshCaseId,
-                                        OrganisationId = orgA,
-                                        PersonId = personA,
-                                        Reference = "ORG-A-FRESH",
-                                        ClosedAt = _sweepAt.AddDays(-10),
-                                    }
-                                );
-                            },
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-
-                    await SeedTenantAsync(
-                            provider,
-                            orgB,
-                            context =>
-                            {
-                                context.Cases.AddRange(
-                                    new CaseEntity
-                                    {
-                                        Id = orgBDueCaseId,
-                                        OrganisationId = orgB,
-                                        PersonId = personB,
-                                        Reference = "ORG-B-DUE",
-                                        ClosedAt = _sweepAt.AddDays(-120),
-                                    },
-                                    new CaseEntity
-                                    {
-                                        Id = orgBFreshCaseId,
-                                        OrganisationId = orgB,
-                                        PersonId = personB,
-                                        Reference = "ORG-B-FRESH",
-                                        ClosedAt = _sweepAt.AddDays(-10),
-                                    }
-                                );
-                            },
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
+                    Id = orgADueCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "ORG-A-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
                 },
-                async () =>
+                new CaseEntity
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(
-                            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    EnsureNoEntityFailures(result);
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "cases",
-                                [
-                                    RowExpectation.Purged(IdKey(orgADueCaseId)),
-                                    RowExpectation.Present(
-                                        IdKey(orgAFreshCaseId),
-                                        TestSqlHelpers.Columns(
-                                            ("organisation_id", orgA),
-                                            ("reference", "ORG-A-FRESH")
-                                        )
-                                    ),
-                                    RowExpectation.Present(
-                                        IdKey(orgBDueCaseId),
-                                        TestSqlHelpers.Columns(
-                                            ("organisation_id", orgB),
-                                            ("reference", "ORG-B-DUE")
-                                        )
-                                    ),
-                                    RowExpectation.Present(
-                                        IdKey(orgBFreshCaseId),
-                                        TestSqlHelpers.Columns(
-                                            ("organisation_id", orgB),
-                                            ("reference", "ORG-B-FRESH")
-                                        )
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "cases RLS tenant isolation post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: orgA.ToString(),
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries(
-                                        casesAffected: 1,
-                                        casesKeys: [orgADueCaseId.ToString()]
-                                    )
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "cases RLS isolated sweep ledger"
-                    );
+                    Id = orgAFreshCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "ORG-A-FRESH",
+                    ClosedAt = _sweepAt.AddDays(-10),
                 }
-            )
-            .ConfigureAwait(false);
+            );
+        });
+
+        await SeedTenantAsync(provider, orgB, context =>
+        {
+            context.Cases.AddRange(
+                new CaseEntity
+                {
+                    Id = orgBDueCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "ORG-B-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                },
+                new CaseEntity
+                {
+                    Id = orgBFreshCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "ORG-B-FRESH",
+                    ClosedAt = _sweepAt.AddDays(-10),
+                }
+            );
+        });
+
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var result = await sweep.ExecuteAsync(
+            RetentionSweepRequest.Tenanted(new TenantContext(orgA), _sweepAt)
+        );
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            result.EntityFailures,
+            "cases RLS isolated sweep"
+        );
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "cases",
+                [
+                    RowExpectation.Purged(IdKey(orgADueCaseId)),
+                    RowExpectation.Present(
+                        IdKey(orgAFreshCaseId),
+                        TestSqlHelpers.Columns(
+                            ("organisation_id", orgA),
+                            ("reference", "ORG-A-FRESH")
+                        )
+                    ),
+                    RowExpectation.Present(
+                        IdKey(orgBDueCaseId),
+                        TestSqlHelpers.Columns(
+                            ("organisation_id", orgB),
+                            ("reference", "ORG-B-DUE")
+                        )
+                    ),
+                    RowExpectation.Present(
+                        IdKey(orgBFreshCaseId),
+                        TestSqlHelpers.Columns(
+                            ("organisation_id", orgB),
+                            ("reference", "ORG-B-FRESH")
+                        )
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "cases RLS tenant isolation post-state"
+        );
+
+        var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await ledgerJudge.VerifyRunAsync(
+                SchemaName,
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: orgA.ToString(),
+                    RunKind: "sweep",
+                    Status: "completed",
+                    BuildSummaries(casesAffected: 1, casesKeys: [orgADueCaseId.ToString()])
+                )
+            ),
+            "cases RLS isolated sweep ledger"
+        );
     }
 
-    private static async Task<LayerBCaseResult> RunSystemContextSweepsTenantlessAuditUnderRlsAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public async Task SystemContextSweepsTenantlessAuditUnderRlsAsync()
     {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
+        await using var db = await fixture.CreateDatabaseAsync();
 
         var dueAuditId = Guid.Parse("c5000000-0000-0000-0000-000000000101");
         var freshAuditId = Guid.Parse("c5000000-0000-0000-0000-000000000102");
 
         await using var provider = BuildServiceProvider(db, DefaultRules());
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/casebridge-style/system-context-sweeps-tenantless-audit-under-rls",
-                () =>
-                    SeedInScopeAsync(
-                        provider,
-                        new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass),
-                        context =>
-                        {
-                            context.SystemAuditEntries.AddRange(
-                                new SystemAuditEntryEntity
-                                {
-                                    Id = dueAuditId,
-                                    EventType = "nightly.cleanup",
-                                    RecordedAt = _sweepAt.AddDays(-120),
-                                },
-                                new SystemAuditEntryEntity
-                                {
-                                    Id = freshAuditId,
-                                    EventType = "schema.check",
-                                    RecordedAt = _sweepAt.AddDays(-10),
-                                }
-                            );
-                        },
-                        cancellationToken
+        await SeedInScopeAsync(
+            provider,
+            new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass),
+            context =>
+            {
+                context.SystemAuditEntries.AddRange(
+                    new SystemAuditEntryEntity
+                    {
+                        Id = dueAuditId,
+                        EventType = "nightly.cleanup",
+                        RecordedAt = _sweepAt.AddDays(-120),
+                    },
+                    new SystemAuditEntryEntity
+                    {
+                        Id = freshAuditId,
+                        EventType = "schema.check",
+                        RecordedAt = _sweepAt.AddDays(-10),
+                    }
+                );
+            }
+        );
+
+        await using var scope = provider.CreateAsyncScope();
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            result.EntityFailures,
+            "system_audit_entries tenantless sweep"
+        );
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "system_audit_entries",
+                [
+                    RowExpectation.Purged(IdKey(dueAuditId)),
+                    RowExpectation.Present(
+                        IdKey(freshAuditId),
+                        TestSqlHelpers.Columns(("event_type", "schema.check"))
                     ),
-                async () =>
-                {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt), cancellationToken)
-                        .ConfigureAwait(false);
-                    EnsureNoEntityFailures(result);
+                ],
+                strictRowCount: true
+            ),
+            "system_audit_entries post-system-sweep state"
+        );
 
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "system_audit_entries",
-                                [
-                                    RowExpectation.Purged(IdKey(dueAuditId)),
-                                    RowExpectation.Present(
-                                        IdKey(freshAuditId),
-                                        TestSqlHelpers.Columns(("event_type", "schema.check"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "system_audit_entries post-system-sweep state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: null,
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    [
-                                        new ExpectedEntitySummary(
-                                            SystemAuditEntryEntityIdText,
-                                            "casebridge-system-audit",
-                                            "purge",
-                                            Affected: 1,
-                                            ExpectedRecordKeys: [dueAuditId.ToString()]
-                                        ),
-                                    ]
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "system_audit_entries tenantless sweep ledger"
-                    );
-                }
-            )
-            .ConfigureAwait(false);
+        var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await ledgerJudge.VerifyRunAsync(
+                SchemaName,
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: null,
+                    RunKind: "sweep",
+                    Status: "completed",
+                    [
+                        new ExpectedEntitySummary(
+                            SystemAuditEntryEntityIdText,
+                            "casebridge-system-audit",
+                            "purge",
+                            Affected: 1,
+                            ExpectedRecordKeys: [dueAuditId.ToString()]
+                        ),
+                    ]
+                )
+            ),
+            "system_audit_entries tenantless sweep ledger"
+        );
     }
 
     private static ServiceProvider BuildServiceProvider(
@@ -952,9 +740,6 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
         services.AddSingleton(rlsScope);
         services.AddSingleton<IRetentionExecutionScope>(rlsScope);
         services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));
-        services.AddDbContext<CasebridgeSeedDbContext>(options =>
-            options.UseNpgsql(database.TenantRoleConnectionString).AddInterceptors(interceptor)
-        );
         services.AddDbContext<CasebridgeDbContext>(options =>
             options.UseNpgsql(database.TenantRoleConnectionString).AddInterceptors(interceptor)
         );
@@ -1021,122 +806,26 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
     private static Task SeedTenantAsync(
         ServiceProvider provider,
         Guid organisationId,
-        Action<CasebridgeSeedDbContext> seed,
-        CancellationToken cancellationToken
-    ) =>
-        SeedInScopeAsync(
-            provider,
-            new RetentionExecutionContext.Tenant(organisationId),
-            seed,
-            cancellationToken
-        );
+        Action<CasebridgeDbContext> seed
+    ) => SeedInScopeAsync(provider, new RetentionExecutionContext.Tenant(organisationId), seed);
 
     private static async Task SeedInScopeAsync(
         ServiceProvider provider,
         RetentionExecutionContext executionContext,
-        Action<CasebridgeSeedDbContext> seed,
-        CancellationToken cancellationToken
+        Action<CasebridgeDbContext> seed
     )
     {
         var executionScope = provider.GetRequiredService<IRetentionExecutionScope>();
-        await executionScope
-            .RunAsync(
-                executionContext,
-                async () =>
-                {
-                    await using var scope = provider.CreateAsyncScope();
-                    var context =
-                        scope.ServiceProvider.GetRequiredService<CasebridgeSeedDbContext>();
-                    seed(context);
-                    await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                },
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-    }
-
-    private static void EnsureNoEntityFailures(RetentionSweepResult result)
-    {
-        if (result.EntityFailures.Count > 0)
+        await executionScope.RunAsync(executionContext, async () =>
         {
-            throw new InvalidOperationException(
-                $"Expected zero entity failures, got {result.EntityFailures.Count}: {string.Join("; ", result.EntityFailures)}"
-            );
-        }
+            await using var scope = provider.CreateAsyncScope();
+            var context = scope.ServiceProvider.GetRequiredService<CasebridgeDbContext>();
+            seed(context);
+            await context.SaveChangesAsync();
+        });
     }
 
     private static Dictionary<string, object?> IdKey(Guid id) => TestSqlHelpers.Columns(("id", id));
-
-    private static void ConfigureHostModel(ModelBuilder modelBuilder)
-    {
-        modelBuilder.Entity<CaseEntity>(entity =>
-        {
-            entity.ToTable("cases", SchemaName);
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
-            entity.Property(e => e.PersonId).HasColumnName("person_id");
-            entity.Property(e => e.Reference).HasColumnName("reference").IsRequired();
-            entity.Property(e => e.ClosedAt).HasColumnName("closed_at");
-            entity
-                .Property(e => e.RowVersion)
-                .HasColumnName("xmin")
-                .HasColumnType("xid")
-                .ValueGeneratedOnAddOrUpdate()
-                .IsConcurrencyToken();
-        });
-
-        modelBuilder.Entity<CaseNoteEntity>(entity =>
-        {
-            entity.ToTable("case_notes", SchemaName);
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
-            entity.Property(e => e.CaseId).HasColumnName("case_id");
-            entity.Property(e => e.AuthorUserId).HasColumnName("author_user_id");
-            entity.Property(e => e.Body).HasColumnName("body").IsRequired();
-            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
-            entity.Property(e => e.AnonymisedAt).HasColumnName("anonymised_at");
-            entity
-                .Property(e => e.RowVersion)
-                .HasColumnName("xmin")
-                .HasColumnType("xid")
-                .ValueGeneratedOnAddOrUpdate()
-                .IsConcurrencyToken();
-
-            entity
-                .HasOne(e => e.Case)
-                .WithMany()
-                .HasForeignKey(e => e.CaseId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-
-        modelBuilder.Entity<PaymentRecordEntity>(entity =>
-        {
-            entity.ToTable("payment_records", SchemaName);
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
-            entity.Property(e => e.CaseId).HasColumnName("case_id");
-            entity.Property(e => e.AmountPence).HasColumnName("amount_pence");
-            entity.Property(e => e.RecordedAt).HasColumnName("recorded_at");
-
-            entity
-                .HasOne(e => e.Case)
-                .WithMany()
-                .HasForeignKey(e => e.CaseId)
-                .OnDelete(DeleteBehavior.SetNull);
-        });
-
-        modelBuilder.Entity<SystemAuditEntryEntity>(entity =>
-        {
-            entity.ToTable("system_audit_entries", SchemaName);
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).HasColumnName("id");
-            entity.Property(e => e.EventType).HasColumnName("event_type").IsRequired();
-            entity.Property(e => e.RecordedAt).HasColumnName("recorded_at");
-        });
-    }
 
     private sealed record ActiveRlsSession(string ConnectionString, Guid? OrganisationId);
 
@@ -1179,7 +868,7 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
 
             try
             {
-                await work().ConfigureAwait(false);
+                await work();
             }
             finally
             {
@@ -1227,11 +916,10 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
         )
         {
             await ApplyOrganisationSettingAsync(
-                    connection,
-                    scope.ActiveOrganisationId,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
+                connection,
+                scope.ActiveOrganisationId,
+                cancellationToken
+            );
         }
 
         public override InterceptionResult ConnectionClosing(
@@ -1257,15 +945,13 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             if (connection.State == ConnectionState.Open)
             {
                 await ApplyOrganisationSettingAsync(
-                        connection,
-                        organisationId: null,
-                        CancellationToken.None
-                    )
-                    .ConfigureAwait(false);
+                    connection,
+                    organisationId: null,
+                    CancellationToken.None
+                );
             }
 
-            return await base.ConnectionClosingAsync(connection, eventData, result)
-                .ConfigureAwait(false);
+            return await base.ConnectionClosingAsync(connection, eventData, result);
         }
 
         private void SwitchConnectionStringIfNeeded(DbConnection connection)
@@ -1299,7 +985,7 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
         {
             await using var command = connection.CreateCommand();
             ConfigureSettingCommand(command, organisationId);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
         private static void ConfigureSettingCommand(DbCommand command, Guid? organisationId)
@@ -1311,21 +997,6 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
             parameter.Value = organisationId?.ToString() ?? string.Empty;
             command.Parameters.Add(parameter);
         }
-    }
-
-    private sealed class CasebridgeSeedDbContext(DbContextOptions<CasebridgeSeedDbContext> options)
-        : DbContext(options)
-    {
-        public DbSet<CaseEntity> Cases => Set<CaseEntity>();
-
-        public DbSet<CaseNoteEntity> CaseNotes => Set<CaseNoteEntity>();
-
-        public DbSet<PaymentRecordEntity> PaymentRecords => Set<PaymentRecordEntity>();
-
-        public DbSet<SystemAuditEntryEntity> SystemAuditEntries => Set<SystemAuditEntryEntity>();
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel(modelBuilder);
     }
 
     private sealed class CasebridgeDbContext(DbContextOptions<CasebridgeDbContext> options)
@@ -1341,7 +1012,74 @@ public sealed class CasebridgeStyleSuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            ConfigureHostModel(modelBuilder);
+            modelBuilder.Entity<CaseEntity>(entity =>
+            {
+                entity.ToTable("cases", SchemaName);
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).HasColumnName("id");
+                entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
+                entity.Property(e => e.PersonId).HasColumnName("person_id");
+                entity.Property(e => e.Reference).HasColumnName("reference").IsRequired();
+                entity.Property(e => e.ClosedAt).HasColumnName("closed_at");
+                entity
+                    .Property(e => e.RowVersion)
+                    .HasColumnName("xmin")
+                    .HasColumnType("xid")
+                    .ValueGeneratedOnAddOrUpdate()
+                    .IsConcurrencyToken();
+            });
+
+            modelBuilder.Entity<CaseNoteEntity>(entity =>
+            {
+                entity.ToTable("case_notes", SchemaName);
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).HasColumnName("id");
+                entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
+                entity.Property(e => e.CaseId).HasColumnName("case_id");
+                entity.Property(e => e.AuthorUserId).HasColumnName("author_user_id");
+                entity.Property(e => e.Body).HasColumnName("body").IsRequired();
+                entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+                entity.Property(e => e.AnonymisedAt).HasColumnName("anonymised_at");
+                entity
+                    .Property(e => e.RowVersion)
+                    .HasColumnName("xmin")
+                    .HasColumnType("xid")
+                    .ValueGeneratedOnAddOrUpdate()
+                    .IsConcurrencyToken();
+
+                entity
+                    .HasOne(e => e.Case)
+                    .WithMany()
+                    .HasForeignKey(e => e.CaseId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<PaymentRecordEntity>(entity =>
+            {
+                entity.ToTable("payment_records", SchemaName);
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).HasColumnName("id");
+                entity.Property(e => e.OrganisationId).HasColumnName("organisation_id");
+                entity.Property(e => e.CaseId).HasColumnName("case_id");
+                entity.Property(e => e.AmountPence).HasColumnName("amount_pence");
+                entity.Property(e => e.RecordedAt).HasColumnName("recorded_at");
+
+                entity
+                    .HasOne(e => e.Case)
+                    .WithMany()
+                    .HasForeignKey(e => e.CaseId)
+                    .OnDelete(DeleteBehavior.SetNull);
+            });
+
+            modelBuilder.Entity<SystemAuditEntryEntity>(entity =>
+            {
+                entity.ToTable("system_audit_entries", SchemaName);
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).HasColumnName("id");
+                entity.Property(e => e.EventType).HasColumnName("event_type").IsRequired();
+                entity.Property(e => e.RecordedAt).HasColumnName("recorded_at");
+            });
+
             modelBuilder.ConfigureCohortTables();
         }
     }

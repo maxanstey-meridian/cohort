@@ -1,30 +1,29 @@
 using System.Globalization;
 using Cohort.Application;
 using Cohort.Domain;
-using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.DependencyInjection;
-using Npgsql;
+using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class EShopOrderingSuite : ILayerBSuite
+public sealed class EShopOrderingTemplateFixture(PostgresContainerFixture postgres)
+    : LayerBTemplateFixture(postgres)
 {
-    private const string SchemaName = "ordering";
+    internal const string OrderingSchemaName = "ordering";
 
-    private const string BuyerEntityIdText = "b4010000-0000-0000-0000-000000000001";
-    private const string PaymentMethodEntityIdText = "b4010000-0000-0000-0000-000000000002";
-    private const string OrderEntityIdText = "b4010000-0000-0000-0000-000000000003";
+    internal const string BuyerEntityIdText = "b4010000-0000-0000-0000-000000000001";
+    internal const string PaymentMethodEntityIdText = "b4010000-0000-0000-0000-000000000002";
+    internal const string OrderEntityIdText = "b4010000-0000-0000-0000-000000000003";
 
-    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+    protected override string SchemaName => OrderingSchemaName;
 
-    private static readonly string _templateSchemaSql =
+    protected override string TemplateDdl { get; } =
         """
             CREATE SCHEMA ordering;
 
@@ -120,702 +119,581 @@ public sealed class EShopOrderingSuite : ILayerBSuite
                 GRANT SELECT ON TABLES TO cohort_app_system;
             """
         + Environment.NewLine
-        + LayerBCohortTables.BuildCreateTablesAndGrantsSql(SchemaName);
+        + LayerBCohortTables.BuildCreateTablesAndGrantsSql(OrderingSchemaName);
 
-    public string SuiteName => "EShopOrdering";
+    protected override IReadOnlyList<(string TableName, Guid EntityId)> GuardedTables { get; } =
+    [
+        ("buyers", Guid.Parse(BuyerEntityIdText)),
+        ("paymentmethods", Guid.Parse(PaymentMethodEntityIdText)),
+        ("orders", Guid.Parse(OrderEntityIdText)),
+    ];
+}
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentNullException.ThrowIfNull(postgres);
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class EShopOrderingSuite(EShopOrderingTemplateFixture fixture)
+    : IClassFixture<EShopOrderingTemplateFixture>
+{
+    private const string SchemaName = EShopOrderingTemplateFixture.OrderingSchemaName;
+    private const string BuyerEntityIdText = EShopOrderingTemplateFixture.BuyerEntityIdText;
+    private const string PaymentMethodEntityIdText =
+        EShopOrderingTemplateFixture.PaymentMethodEntityIdText;
+    private const string OrderEntityIdText = EShopOrderingTemplateFixture.OrderEntityIdText;
 
-        var templateName = await postgres
-            .CreateTemplateDatabaseAsync(
-                async connection =>
+    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public Task NonPublicSchemaSweepWithOwnedAddressAsync() =>
+        LayerBExecutionHelper.RunScenarioAsync<
+            OrderingDbContext,
+            (int DueOrderId, int DueItemId, int FreshOrderId, int FreshItemId)
+        >(
+            fixture,
+            db => BuildServiceProvider(db.TenantRoleConnectionString, DefaultRules()),
+            async context =>
+            {
+                var visa = new CardType { Id = 1, Name = "Visa" };
+                var buyer = new Buyer
                 {
-                    await using var command = new NpgsqlCommand(_templateSchemaSql, connection);
-                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    IdentityGuid = "buyer-001",
+                    Name = "Ada Lovelace",
+                    CreatedAt = _sweepAt.AddDays(-10),
+                };
+                var paymentMethod = new PaymentMethod
+                {
+                    CardType = visa,
+                    Buyer = buyer,
+                    Alias = "Primary Visa",
+                    CardHolderName = "Ada Lovelace",
+                    CardNumber = "4111-XXXX-XXXX-1111",
+                    Expiration = _sweepAt.AddDays(180),
+                };
 
-                    var migrationBuilder = new MigrationBuilder(
-                        CohortMigrationTestHelper.NpgsqlProviderName
-                    );
-                    migrationBuilder.CreateCohortHoldGuard(SchemaName);
-                    migrationBuilder.GuardHeldRows(
-                        "buyers",
-                        Guid.Parse(BuyerEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    migrationBuilder.GuardHeldRows(
-                        "paymentmethods",
-                        Guid.Parse(PaymentMethodEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    migrationBuilder.GuardHeldRows(
+                var dueOrder = new Order
+                {
+                    OrderDate = _sweepAt.AddDays(-60),
+                    Address = new Address
+                    {
+                        Street = "12 Analytical Engine Way",
+                        City = "London",
+                        State = "Greater London",
+                        Country = "UK",
+                        ZipCode = "SW1A 1AA",
+                    },
+                    Buyer = buyer,
+                    BuyerIdentityGuid = buyer.IdentityGuid,
+                    OrderStatus = OrderStatus.Shipped,
+                    Description = "Due historical order",
+                    PaymentMethod = paymentMethod,
+                    OrderItems =
+                    [
+                        new OrderItem
+                        {
+                            ProductName = "Brass Gear",
+                            UnitPrice = 19.50m,
+                            Discount = 0m,
+                            Units = 2,
+                            ProductId = 101,
+                        },
+                    ],
+                };
+
+                var freshOrder = new Order
+                {
+                    OrderDate = _sweepAt.AddDays(-5),
+                    Address = new Address
+                    {
+                        Street = "42 Babbage Square",
+                        City = "Bristol",
+                        State = "Avon",
+                        Country = "UK",
+                        ZipCode = "BS1 4TR",
+                    },
+                    Buyer = buyer,
+                    BuyerIdentityGuid = buyer.IdentityGuid,
+                    OrderStatus = OrderStatus.Submitted,
+                    Description = "Active recent order",
+                    PaymentMethod = paymentMethod,
+                    OrderItems =
+                    [
+                        new OrderItem
+                        {
+                            ProductName = "Punch Card Pack",
+                            UnitPrice = 9.99m,
+                            Discount = 0m,
+                            Units = 5,
+                            ProductId = 102,
+                        },
+                    ],
+                };
+
+                context.CardTypes.Add(visa);
+                context.Buyers.Add(buyer);
+                context.PaymentMethods.Add(paymentMethod);
+                context.Orders.AddRange(dueOrder, freshOrder);
+                await context.SaveChangesAsync();
+
+                return (
+                    DueOrderId: dueOrder.Id,
+                    DueItemId: dueOrder.OrderItems[0].Id,
+                    FreshOrderId: freshOrder.Id,
+                    FreshItemId: freshOrder.OrderItems[0].Id
+                );
+            },
+            async (db, services, state) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "non-public schema sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
                         "orders",
-                        Guid.Parse(OrderEntityIdText),
-                        schema: SchemaName,
-                        cohortSchema: SchemaName
-                    );
-                    await CohortMigrationTestHelper
-                        .ApplyMigrationOperationsAsync(
-                            connection,
-                            migrationBuilder.Operations,
-                            cancellationToken
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Row(state.DueOrderId)),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.FreshOrderId),
+                                TestSqlHelpers.Columns(
+                                    ("Address_Street", "42 Babbage Square"),
+                                    ("Address_City", "Bristol"),
+                                    ("Address_ZipCode", "BS1 4TR"),
+                                    ("OrderStatus", "Submitted")
+                                )
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.orders post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "orderItems",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Row(state.DueItemId)),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.FreshItemId),
+                                TestSqlHelpers.Columns(("ProductName", "Punch Card Pack"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.orderItems post-state"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        SchemaName,
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "sweep",
+                            Status: "completed",
+                            BuildSummaries(
+                                ordersAffected: 1,
+                                orderRecordKeys:
+                                [
+                                    state.DueOrderId.ToString(CultureInfo.InvariantCulture),
+                                ]
+                            )
                         )
-                        .ConfigureAwait(false);
-                },
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        var cases = new List<LayerBCaseResult>
-        {
-            await RunNonPublicSchemaSweepWithOwnedAddressAsync(
-                    postgres,
-                    templateName,
-                    cancellationToken
-                )
-                .ConfigureAwait(false),
-            await RunRestrictChildBlocksParentPurgeAsync(postgres, templateName, cancellationToken)
-                .ConfigureAwait(false),
-            await RunErasureNonPublicTablesAsync(postgres, templateName, cancellationToken)
-                .ConfigureAwait(false),
-        };
-
-        return new LayerBSuiteResult(SuiteName, cases, []);
-    }
-
-    private static async Task<LayerBCaseResult> RunNonPublicSchemaSweepWithOwnedAddressAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
-
-        await using var provider = BuildServiceProvider(
-            db.TenantRoleConnectionString,
-            DefaultRules()
+                    ),
+                    "ordering sweep ledger"
+                );
+            }
         );
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/eshop-ordering/non-public-schema-sweep-with-owned-address",
-                async () =>
+    [Fact]
+    public Task RestrictChildBlocksParentPurgeAsync() =>
+        LayerBExecutionHelper.RunScenarioAsync<
+            OrderingDbContext,
+            (int PaymentMethodId, int OrderId)
+        >(
+            fixture,
+            db =>
+                BuildServiceProvider(
+                    db.TenantRoleConnectionString,
+                    DefaultRules(paymentMethods: RetentionPeriod.FromDays(30))
+                ),
+            async context =>
+            {
+                var mastercard = new CardType { Id = 2, Name = "Mastercard" };
+                var buyer = new Buyer
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
+                    IdentityGuid = "buyer-restrict-001",
+                    Name = "Grace Hopper",
+                    CreatedAt = _sweepAt.AddDays(-10),
+                };
+                var duePaymentMethod = new PaymentMethod
+                {
+                    CardType = mastercard,
+                    Buyer = buyer,
+                    Alias = "Expired Corporate Card",
+                    CardHolderName = "Grace Hopper",
+                    CardNumber = "5500-XXXX-XXXX-0004",
+                    Expiration = _sweepAt.AddDays(-90),
+                };
+                var referencingFreshOrder = new Order
+                {
+                    OrderDate = _sweepAt.AddDays(-5),
+                    Address = new Address
+                    {
+                        Street = "1 Compiler Lane",
+                        City = "New Haven",
+                        State = "CT",
+                        Country = "US",
+                        ZipCode = "06510",
+                    },
+                    Buyer = buyer,
+                    BuyerIdentityGuid = buyer.IdentityGuid,
+                    OrderStatus = OrderStatus.Paid,
+                    Description = "Order referencing due payment method via ON DELETE RESTRICT",
+                    PaymentMethod = duePaymentMethod,
+                };
 
-                    var visa = new CardType { Id = 1, Name = "Visa" };
-                    var buyer = new Buyer
-                    {
-                        IdentityGuid = "buyer-001",
-                        Name = "Ada Lovelace",
-                        CreatedAt = _sweepAt.AddDays(-10),
-                    };
-                    var paymentMethod = new PaymentMethod
-                    {
-                        CardType = visa,
-                        Buyer = buyer,
-                        Alias = "Primary Visa",
-                        CardHolderName = "Ada Lovelace",
-                        CardNumber = "4111-XXXX-XXXX-1111",
-                        Expiration = _sweepAt.AddDays(180),
-                    };
+                context.CardTypes.Add(mastercard);
+                context.Buyers.Add(buyer);
+                context.PaymentMethods.Add(duePaymentMethod);
+                context.Orders.Add(referencingFreshOrder);
+                await context.SaveChangesAsync();
 
-                    var dueOrder = new Order
-                    {
-                        OrderDate = _sweepAt.AddDays(-60),
-                        Address = new Address
-                        {
-                            Street = "12 Analytical Engine Way",
-                            City = "London",
-                            State = "Greater London",
-                            Country = "UK",
-                            ZipCode = "SW1A 1AA",
-                        },
-                        Buyer = buyer,
-                        BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = OrderStatus.Shipped,
-                        Description = "Due historical order",
-                        PaymentMethod = paymentMethod,
-                        OrderItems =
+                return (PaymentMethodId: duePaymentMethod.Id, OrderId: referencingFreshOrder.Id);
+            },
+            async (db, services, state) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "RESTRICT-blocked sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "paymentmethods",
                         [
-                            new OrderItem
-                            {
-                                ProductName = "Brass Gear",
-                                UnitPrice = 19.50m,
-                                Discount = 0m,
-                                Units = 2,
-                                ProductId = 101,
-                            },
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.PaymentMethodId),
+                                TestSqlHelpers.Columns(("Alias", "Expired Corporate Card"))
+                            ),
                         ],
-                    };
+                        strictRowCount: true
+                    ),
+                    "ordering.paymentmethods post-state (blocked by RESTRICT)"
+                );
 
-                    var freshOrder = new Order
-                    {
-                        OrderDate = _sweepAt.AddDays(-5),
-                        Address = new Address
-                        {
-                            Street = "42 Babbage Square",
-                            City = "Bristol",
-                            State = "Avon",
-                            Country = "UK",
-                            ZipCode = "BS1 4TR",
-                        },
-                        Buyer = buyer,
-                        BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = OrderStatus.Submitted,
-                        Description = "Active recent order",
-                        PaymentMethod = paymentMethod,
-                        OrderItems =
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "orders",
                         [
-                            new OrderItem
-                            {
-                                ProductName = "Punch Card Pack",
-                                UnitPrice = 9.99m,
-                                Discount = 0m,
-                                Units = 5,
-                                ProductId = 102,
-                            },
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.OrderId),
+                                TestSqlHelpers.Columns(("PaymentMethodId", state.PaymentMethodId))
+                            ),
                         ],
-                    };
+                        strictRowCount: true
+                    ),
+                    "ordering.orders post-state"
+                );
 
-                    context.CardTypes.Add(visa);
-                    context.Buyers.Add(buyer);
-                    context.PaymentMethods.Add(paymentMethod);
-                    context.Orders.AddRange(dueOrder, freshOrder);
-                    await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-                    return (
-                        DueOrderId: dueOrder.Id,
-                        DueItemId: dueOrder.OrderItems[0].Id,
-                        FreshOrderId: freshOrder.Id,
-                        FreshItemId: freshOrder.OrderItems[0].Id
-                    );
-                },
-                async state =>
-                {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt), cancellationToken)
-                        .ConfigureAwait(false);
-
-                    EnsureNoEntityFailures(result.EntityFailures, "non-public schema sweep");
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "orders",
-                                [
-                                    RowExpectation.Purged(TestSqlHelpers.Row(state.DueOrderId)),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.FreshOrderId),
-                                        TestSqlHelpers.Columns(
-                                            ("Address_Street", "42 Babbage Square"),
-                                            ("Address_City", "Bristol"),
-                                            ("Address_ZipCode", "BS1 4TR"),
-                                            ("OrderStatus", "Submitted")
-                                        )
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.orders post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "orderItems",
-                                [
-                                    RowExpectation.Purged(TestSqlHelpers.Row(state.DueItemId)),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.FreshItemId),
-                                        TestSqlHelpers.Columns(("ProductName", "Punch Card Pack"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.orderItems post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: null,
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries(
-                                        ordersAffected: 1,
-                                        orderRecordKeys:
-                                        [
-                                            state.DueOrderId.ToString(CultureInfo.InvariantCulture),
-                                        ]
-                                    )
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering sweep ledger"
-                    );
-                }
-            )
-            .ConfigureAwait(false);
-    }
-
-    private static async Task<LayerBCaseResult> RunRestrictChildBlocksParentPurgeAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
-
-        await using var provider = BuildServiceProvider(
-            db.TenantRoleConnectionString,
-            DefaultRules(paymentMethods: RetentionPeriod.FromDays(30))
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        SchemaName,
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "sweep",
+                            Status: "completed",
+                            BuildSummaries(paymentMethodsBlocked: 1)
+                        )
+                    ),
+                    "ordering RESTRICT-blocked sweep ledger"
+                );
+            }
         );
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/eshop-ordering/restrict-child-blocks-parent-purge",
-                async () =>
-                {
-                    await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
-
-                    var mastercard = new CardType { Id = 2, Name = "Mastercard" };
-                    var buyer = new Buyer
-                    {
-                        IdentityGuid = "buyer-restrict-001",
-                        Name = "Grace Hopper",
-                        CreatedAt = _sweepAt.AddDays(-10),
-                    };
-                    var duePaymentMethod = new PaymentMethod
-                    {
-                        CardType = mastercard,
-                        Buyer = buyer,
-                        Alias = "Expired Corporate Card",
-                        CardHolderName = "Grace Hopper",
-                        CardNumber = "5500-XXXX-XXXX-0004",
-                        Expiration = _sweepAt.AddDays(-90),
-                    };
-                    var referencingFreshOrder = new Order
-                    {
-                        OrderDate = _sweepAt.AddDays(-5),
-                        Address = new Address
-                        {
-                            Street = "1 Compiler Lane",
-                            City = "New Haven",
-                            State = "CT",
-                            Country = "US",
-                            ZipCode = "06510",
-                        },
-                        Buyer = buyer,
-                        BuyerIdentityGuid = buyer.IdentityGuid,
-                        OrderStatus = OrderStatus.Paid,
-                        Description = "Order referencing due payment method via ON DELETE RESTRICT",
-                        PaymentMethod = duePaymentMethod,
-                    };
-
-                    context.CardTypes.Add(mastercard);
-                    context.Buyers.Add(buyer);
-                    context.PaymentMethods.Add(duePaymentMethod);
-                    context.Orders.Add(referencingFreshOrder);
-                    await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-                    return (
-                        PaymentMethodId: duePaymentMethod.Id,
-                        OrderId: referencingFreshOrder.Id
-                    );
-                },
-                async state =>
-                {
-                    await using var scope = provider.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                    var result = await sweep
-                        .ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt), cancellationToken)
-                        .ConfigureAwait(false);
-
-                    EnsureNoEntityFailures(result.EntityFailures, "RESTRICT-blocked sweep");
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "paymentmethods",
-                                [
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.PaymentMethodId),
-                                        TestSqlHelpers.Columns(("Alias", "Expired Corporate Card"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.paymentmethods post-state (blocked by RESTRICT)"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "orders",
-                                [
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.OrderId),
-                                        TestSqlHelpers.Columns(
-                                            ("PaymentMethodId", state.PaymentMethodId)
-                                        )
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.orders post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: null,
-                                    RunKind: "sweep",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    BuildSummaries(paymentMethodsBlocked: 1)
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering RESTRICT-blocked sweep ledger"
-                    );
-                }
-            )
-            .ConfigureAwait(false);
-    }
-
-    private static async Task<LayerBCaseResult> RunErasureNonPublicTablesAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
+    [Fact]
+    public Task ErasureNonPublicTablesAsync()
     {
-        await using var db = await postgres
-            .CreateDatabaseAsync(templateName, cancellationToken)
-            .ConfigureAwait(false);
-
-        await using var provider = BuildServiceProvider(
-            db.TenantRoleConnectionString,
-            DefaultRules(orders: RetentionPeriod.FromYears(5))
-        );
-
         const string targetBuyerGuid = "buyer-erase-target";
         const string bystanderBuyerGuid = "buyer-erase-bystander";
 
-        return await LayerBExecutionHelper
-            .RunCaseAsync(
-                "corpus/eshop-ordering/erasure-non-public-tables",
-                async () =>
+        return LayerBExecutionHelper.RunScenarioAsync<
+            OrderingDbContext,
+            (
+                int TargetBuyerId,
+                int BystanderBuyerId,
+                int TargetPaymentId,
+                int BystanderPaymentId,
+                int TargetOrderId,
+                int BystanderOrderId,
+                int TargetItemId,
+                int BystanderItemId
+            )
+        >(
+            fixture,
+            db =>
+                BuildServiceProvider(
+                    db.TenantRoleConnectionString,
+                    DefaultRules(orders: RetentionPeriod.FromYears(5))
+                ),
+            async context =>
+            {
+                var amex = new CardType { Id = 3, Name = "Amex" };
+                var targetBuyer = new Buyer
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var context = scope.ServiceProvider.GetRequiredService<OrderingSeedDbContext>();
-
-                    var amex = new CardType { Id = 3, Name = "Amex" };
-                    var targetBuyer = new Buyer
-                    {
-                        IdentityGuid = targetBuyerGuid,
-                        Name = "Target Buyer",
-                        CreatedAt = _sweepAt.AddDays(-15),
-                    };
-                    var bystanderBuyer = new Buyer
-                    {
-                        IdentityGuid = bystanderBuyerGuid,
-                        Name = "Bystander Buyer",
-                        CreatedAt = _sweepAt.AddDays(-15),
-                    };
-
-                    var targetPayment = new PaymentMethod
-                    {
-                        CardType = amex,
-                        Buyer = targetBuyer,
-                        Alias = "Target Card",
-                        CardHolderName = "Target Buyer",
-                        CardNumber = "3782-XXXX-XXXX-0001",
-                        Expiration = _sweepAt.AddDays(365),
-                    };
-                    var bystanderPayment = new PaymentMethod
-                    {
-                        CardType = amex,
-                        Buyer = bystanderBuyer,
-                        Alias = "Bystander Card",
-                        CardHolderName = "Bystander Buyer",
-                        CardNumber = "3782-XXXX-XXXX-0002",
-                        Expiration = _sweepAt.AddDays(365),
-                    };
-
-                    var targetOrder = new Order
-                    {
-                        OrderDate = _sweepAt.AddDays(-10),
-                        Address = new Address
-                        {
-                            Street = "10 Erasure Road",
-                            City = "Leeds",
-                            State = "West Yorkshire",
-                            Country = "UK",
-                            ZipCode = "LS1 1AA",
-                        },
-                        Buyer = targetBuyer,
-                        BuyerIdentityGuid = targetBuyerGuid,
-                        OrderStatus = OrderStatus.Submitted,
-                        PaymentMethod = targetPayment,
-                        OrderItems =
-                        [
-                            new OrderItem
-                            {
-                                ProductName = "Target Widget",
-                                UnitPrice = 12.00m,
-                                Discount = 0m,
-                                Units = 1,
-                                ProductId = 201,
-                            },
-                        ],
-                    };
-                    var bystanderOrder = new Order
-                    {
-                        OrderDate = _sweepAt.AddDays(-10),
-                        Address = new Address
-                        {
-                            Street = "20 Keep Avenue",
-                            City = "York",
-                            State = "North Yorkshire",
-                            Country = "UK",
-                            ZipCode = "YO1 7EP",
-                        },
-                        Buyer = bystanderBuyer,
-                        BuyerIdentityGuid = bystanderBuyerGuid,
-                        OrderStatus = OrderStatus.Submitted,
-                        PaymentMethod = bystanderPayment,
-                        OrderItems =
-                        [
-                            new OrderItem
-                            {
-                                ProductName = "Bystander Widget",
-                                UnitPrice = 24.00m,
-                                Discount = 0m,
-                                Units = 1,
-                                ProductId = 202,
-                            },
-                        ],
-                    };
-
-                    context.CardTypes.Add(amex);
-                    context.Buyers.AddRange(targetBuyer, bystanderBuyer);
-                    context.PaymentMethods.AddRange(targetPayment, bystanderPayment);
-                    context.Orders.AddRange(targetOrder, bystanderOrder);
-                    await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-                    return (
-                        TargetBuyerId: targetBuyer.Id,
-                        BystanderBuyerId: bystanderBuyer.Id,
-                        TargetPaymentId: targetPayment.Id,
-                        BystanderPaymentId: bystanderPayment.Id,
-                        TargetOrderId: targetOrder.Id,
-                        BystanderOrderId: bystanderOrder.Id,
-                        TargetItemId: targetOrder.OrderItems[0].Id,
-                        BystanderItemId: bystanderOrder.OrderItems[0].Id
-                    );
-                },
-                async state =>
+                    IdentityGuid = targetBuyerGuid,
+                    Name = "Target Buyer",
+                    CreatedAt = _sweepAt.AddDays(-15),
+                };
+                var bystanderBuyer = new Buyer
                 {
-                    await using var scope = provider.CreateAsyncScope();
-                    var erasure = scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
-                    var result = await erasure
-                        .ExecuteAsync(
-                            RetentionErasureRequest.Untenanted(
-                                ErasureScope.For("buyer", targetBuyerGuid),
-                                _sweepAt
-                            ),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
+                    IdentityGuid = bystanderBuyerGuid,
+                    Name = "Bystander Buyer",
+                    CreatedAt = _sweepAt.AddDays(-15),
+                };
 
-                    if (result.Complete)
+                var targetPayment = new PaymentMethod
+                {
+                    CardType = amex,
+                    Buyer = targetBuyer,
+                    Alias = "Target Card",
+                    CardHolderName = "Target Buyer",
+                    CardNumber = "3782-XXXX-XXXX-0001",
+                    Expiration = _sweepAt.AddDays(365),
+                };
+                var bystanderPayment = new PaymentMethod
+                {
+                    CardType = amex,
+                    Buyer = bystanderBuyer,
+                    Alias = "Bystander Card",
+                    CardHolderName = "Bystander Buyer",
+                    CardNumber = "3782-XXXX-XXXX-0002",
+                    Expiration = _sweepAt.AddDays(365),
+                };
+
+                var targetOrder = new Order
+                {
+                    OrderDate = _sweepAt.AddDays(-10),
+                    Address = new Address
                     {
-                        throw new InvalidOperationException(
-                            "Expected non-public schema erasure run to report Complete = false because retained PaymentMethod blocks Buyer cascade."
-                        );
-                    }
+                        Street = "10 Erasure Road",
+                        City = "Leeds",
+                        State = "West Yorkshire",
+                        Country = "UK",
+                        ZipCode = "LS1 1AA",
+                    },
+                    Buyer = targetBuyer,
+                    BuyerIdentityGuid = targetBuyerGuid,
+                    OrderStatus = OrderStatus.Submitted,
+                    PaymentMethod = targetPayment,
+                    OrderItems =
+                    [
+                        new OrderItem
+                        {
+                            ProductName = "Target Widget",
+                            UnitPrice = 12.00m,
+                            Discount = 0m,
+                            Units = 1,
+                            ProductId = 201,
+                        },
+                    ],
+                };
+                var bystanderOrder = new Order
+                {
+                    OrderDate = _sweepAt.AddDays(-10),
+                    Address = new Address
+                    {
+                        Street = "20 Keep Avenue",
+                        City = "York",
+                        State = "North Yorkshire",
+                        Country = "UK",
+                        ZipCode = "YO1 7EP",
+                    },
+                    Buyer = bystanderBuyer,
+                    BuyerIdentityGuid = bystanderBuyerGuid,
+                    OrderStatus = OrderStatus.Submitted,
+                    PaymentMethod = bystanderPayment,
+                    OrderItems =
+                    [
+                        new OrderItem
+                        {
+                            ProductName = "Bystander Widget",
+                            UnitPrice = 24.00m,
+                            Discount = 0m,
+                            Units = 1,
+                            ProductId = 202,
+                        },
+                    ],
+                };
 
-                    EnsureNoEntityFailures(result.EntityFailures, "non-public schema erasure");
+                context.CardTypes.Add(amex);
+                context.Buyers.AddRange(targetBuyer, bystanderBuyer);
+                context.PaymentMethods.AddRange(targetPayment, bystanderPayment);
+                context.Orders.AddRange(targetOrder, bystanderOrder);
+                await context.SaveChangesAsync();
 
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "orders",
-                                [
-                                    RowExpectation.Purged(TestSqlHelpers.Row(state.TargetOrderId)),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.BystanderOrderId),
-                                        TestSqlHelpers.Columns(
-                                            ("BuyerIdentityGuid", bystanderBuyerGuid)
-                                        )
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.orders post-erasure"
-                    );
+                return (
+                    TargetBuyerId: targetBuyer.Id,
+                    BystanderBuyerId: bystanderBuyer.Id,
+                    TargetPaymentId: targetPayment.Id,
+                    BystanderPaymentId: bystanderPayment.Id,
+                    TargetOrderId: targetOrder.Id,
+                    BystanderOrderId: bystanderOrder.Id,
+                    TargetItemId: targetOrder.OrderItems[0].Id,
+                    BystanderItemId: bystanderOrder.OrderItems[0].Id
+                );
+            },
+            async (db, services, state) =>
+            {
+                var erasure = services.GetRequiredService<IRetentionErasure>();
+                var result = await erasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("buyer", targetBuyerGuid),
+                        _sweepAt
+                    )
+                );
 
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "orderItems",
-                                [
-                                    RowExpectation.Purged(TestSqlHelpers.Row(state.TargetItemId)),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.BystanderItemId),
-                                        TestSqlHelpers.Columns(("ProductName", "Bystander Widget"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.orderItems post-erasure"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "buyers",
-                                [
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.TargetBuyerId),
-                                        TestSqlHelpers.Columns(
-                                            ("IdentityGuid", targetBuyerGuid),
-                                            ("Name", "Target Buyer")
-                                        )
-                                    ),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.BystanderBuyerId),
-                                        TestSqlHelpers.Columns(("IdentityGuid", bystanderBuyerGuid))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.buyers post-erasure"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge
-                            .VerifyAsync(
-                                SchemaName,
-                                "paymentmethods",
-                                [
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.TargetPaymentId),
-                                        TestSqlHelpers.Columns(("Alias", "Target Card"))
-                                    ),
-                                    RowExpectation.Present(
-                                        TestSqlHelpers.Row(state.BystanderPaymentId),
-                                        TestSqlHelpers.Columns(("Alias", "Bystander Card"))
-                                    ),
-                                ],
-                                strictRowCount: true,
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering.paymentmethods post-erasure"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge
-                            .VerifyRunAsync(
-                                SchemaName,
-                                new ExpectedRetentionRun(
-                                    result.SweepId,
-                                    TenantId: null,
-                                    RunKind: "erasure",
-                                    Status: "completed",
-                                    RequireCompletedAt: true,
-                                    [
-                                        new ExpectedEntitySummary(
-                                            OrderEntityIdText,
-                                            "eshop-orders",
-                                            "purge",
-                                            Affected: 1
-                                        ),
-                                        new ExpectedEntitySummary(
-                                            BuyerEntityIdText,
-                                            "eshop-buyers",
-                                            "purge",
-                                            Affected: 0,
-                                            Blocked: 1
-                                        ),
-                                    ]
-                                ),
-                                cancellationToken
-                            )
-                            .ConfigureAwait(false),
-                        "ordering erasure ledger"
+                if (result.Complete)
+                {
+                    throw new InvalidOperationException(
+                        "Expected non-public schema erasure run to report Complete = false because retained PaymentMethod blocks Buyer cascade."
                     );
                 }
-            )
-            .ConfigureAwait(false);
+
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "non-public schema erasure"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "orders",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Row(state.TargetOrderId)),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.BystanderOrderId),
+                                TestSqlHelpers.Columns(("BuyerIdentityGuid", bystanderBuyerGuid))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.orders post-erasure"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "orderItems",
+                        [
+                            RowExpectation.Purged(TestSqlHelpers.Row(state.TargetItemId)),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.BystanderItemId),
+                                TestSqlHelpers.Columns(("ProductName", "Bystander Widget"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.orderItems post-erasure"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "buyers",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.TargetBuyerId),
+                                TestSqlHelpers.Columns(
+                                    ("IdentityGuid", targetBuyerGuid),
+                                    ("Name", "Target Buyer")
+                                )
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.BystanderBuyerId),
+                                TestSqlHelpers.Columns(("IdentityGuid", bystanderBuyerGuid))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.buyers post-erasure"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        SchemaName,
+                        "paymentmethods",
+                        [
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.TargetPaymentId),
+                                TestSqlHelpers.Columns(("Alias", "Target Card"))
+                            ),
+                            RowExpectation.Present(
+                                TestSqlHelpers.Row(state.BystanderPaymentId),
+                                TestSqlHelpers.Columns(("Alias", "Bystander Card"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "ordering.paymentmethods post-erasure"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        SchemaName,
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "erasure",
+                            Status: "completed",
+                            [
+                                new ExpectedEntitySummary(
+                                    OrderEntityIdText,
+                                    "eshop-orders",
+                                    "purge",
+                                    Affected: 1
+                                ),
+                                new ExpectedEntitySummary(
+                                    BuyerEntityIdText,
+                                    "eshop-buyers",
+                                    "purge",
+                                    Affected: 0,
+                                    Blocked: 1
+                                ),
+                            ]
+                        )
+                    ),
+                    "ordering erasure ledger"
+                );
+            }
+        );
     }
 
     private static ServiceProvider BuildServiceProvider(
         string connectionString,
         IReadOnlyDictionary<string, RetentionRule?> rules
-    )
-    {
-        var services = new ServiceCollection();
-        services.AddDbContext<OrderingSeedDbContext>(options =>
-            options.UseNpgsql(connectionString)
+    ) =>
+        LayerBExecutionHelper.BuildServiceProvider<OrderingDbContext>(
+            connectionString,
+            new StaticRuleProvider(rules),
+            options => options.SingleTenant()
         );
-        services.AddDbContext<OrderingDbContext>(options => options.UseNpgsql(connectionString));
-        services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));
-        services.AddCohort<OrderingDbContext>(options => options.SingleTenant());
-        return services.BuildServiceProvider();
-    }
 
     private static Dictionary<string, RetentionRule?> DefaultRules(
         RetentionPeriod? orders = null,
@@ -864,125 +742,6 @@ public sealed class EShopOrderingSuite : ILayerBSuite
             ),
         ];
 
-    private static void EnsureNoEntityFailures(
-        IReadOnlyList<string> entityFailures,
-        string operation
-    )
-    {
-        if (entityFailures.Count != 0)
-        {
-            throw new InvalidOperationException(
-                $"Expected zero entity failures during {operation}, but got {entityFailures.Count}: {string.Join("; ", entityFailures)}"
-            );
-        }
-    }
-
-    private static void ConfigureHostModel(ModelBuilder modelBuilder)
-    {
-        modelBuilder.HasDefaultSchema(SchemaName);
-
-        modelBuilder.HasSequence<long>("buyerseq", SchemaName).StartsAt(1).IncrementsBy(10);
-        modelBuilder.HasSequence<long>("orderseq", SchemaName).StartsAt(1).IncrementsBy(10);
-        modelBuilder.HasSequence<long>("orderitemseq", SchemaName).StartsAt(1).IncrementsBy(10);
-        modelBuilder.HasSequence<long>("paymentseq", SchemaName).StartsAt(1).IncrementsBy(10);
-
-        modelBuilder.Entity<CardType>(entity =>
-        {
-            entity.ToTable("cardtypes");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).ValueGeneratedNever();
-            entity.Property(e => e.Name).HasMaxLength(200).IsRequired();
-        });
-
-        modelBuilder.Entity<Buyer>(entity =>
-        {
-            entity.ToTable("buyers");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).UseHiLo("buyerseq", SchemaName);
-            entity.Property(e => e.IdentityGuid).HasMaxLength(200).IsRequired();
-            entity.HasIndex(e => e.IdentityGuid).IsUnique();
-            entity.Property(e => e.CreatedAt).IsRequired();
-        });
-
-        modelBuilder.Entity<PaymentMethod>(entity =>
-        {
-            entity.ToTable("paymentmethods");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).UseHiLo("paymentseq", SchemaName);
-            entity.Property<int>("BuyerId");
-            entity.Property(e => e.Alias).HasMaxLength(200).IsRequired();
-            entity.Property(e => e.CardHolderName).HasMaxLength(200).IsRequired();
-            entity.Property(e => e.CardNumber).HasMaxLength(25).IsRequired();
-            entity.Property(e => e.Expiration).IsRequired();
-
-            entity
-                .HasOne(e => e.Buyer)
-                .WithMany(b => b.PaymentMethods)
-                .HasForeignKey("BuyerId")
-                .OnDelete(DeleteBehavior.Cascade);
-
-            entity
-                .HasOne(e => e.CardType)
-                .WithMany()
-                .HasForeignKey(e => e.CardTypeId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-
-        modelBuilder.Entity<Order>(entity =>
-        {
-            entity.ToTable("orders");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).UseHiLo("orderseq", SchemaName);
-            entity.Property(e => e.OrderDate).IsRequired();
-            entity
-                .Property(e => e.OrderStatus)
-                .HasConversion<EnumToStringConverter<OrderStatus>>()
-                .HasMaxLength(30)
-                .IsRequired();
-            entity.Property<int?>("BuyerId");
-            entity.Property(e => e.BuyerIdentityGuid).HasMaxLength(200);
-
-            entity.OwnsOne(
-                e => e.Address,
-                address =>
-                {
-                    address.Property(a => a.Street).HasColumnName("Address_Street");
-                    address.Property(a => a.City).HasColumnName("Address_City");
-                    address.Property(a => a.State).HasColumnName("Address_State");
-                    address.Property(a => a.Country).HasColumnName("Address_Country");
-                    address.Property(a => a.ZipCode).HasColumnName("Address_ZipCode");
-                }
-            );
-
-            entity
-                .HasOne(e => e.Buyer)
-                .WithMany()
-                .HasForeignKey("BuyerId")
-                .OnDelete(DeleteBehavior.ClientSetNull);
-
-            entity
-                .HasOne(e => e.PaymentMethod)
-                .WithMany()
-                .HasForeignKey(e => e.PaymentMethodId)
-                .OnDelete(DeleteBehavior.Restrict);
-        });
-
-        modelBuilder.Entity<OrderItem>(entity =>
-        {
-            entity.ToTable("orderItems");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).UseHiLo("orderitemseq", SchemaName);
-            entity.Property<int>("OrderId");
-            entity.Property(e => e.ProductName).IsRequired();
-
-            entity
-                .HasOne(e => e.Order)
-                .WithMany(o => o.OrderItems)
-                .HasForeignKey("OrderId")
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-    }
-
     private enum OrderStatus
     {
         Submitted,
@@ -991,23 +750,6 @@ public sealed class EShopOrderingSuite : ILayerBSuite
         Paid,
         Shipped,
         Cancelled,
-    }
-
-    private sealed class OrderingSeedDbContext(DbContextOptions<OrderingSeedDbContext> options)
-        : DbContext(options)
-    {
-        public DbSet<CardType> CardTypes => Set<CardType>();
-
-        public DbSet<Buyer> Buyers => Set<Buyer>();
-
-        public DbSet<PaymentMethod> PaymentMethods => Set<PaymentMethod>();
-
-        public DbSet<Order> Orders => Set<Order>();
-
-        public DbSet<OrderItem> OrderItems => Set<OrderItem>();
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel(modelBuilder);
     }
 
     private sealed class OrderingDbContext(DbContextOptions<OrderingDbContext> options)
@@ -1025,7 +767,109 @@ public sealed class EShopOrderingSuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            ConfigureHostModel(modelBuilder);
+            modelBuilder.HasDefaultSchema(SchemaName);
+
+            modelBuilder.HasSequence<long>("buyerseq", SchemaName).StartsAt(1).IncrementsBy(10);
+            modelBuilder.HasSequence<long>("orderseq", SchemaName).StartsAt(1).IncrementsBy(10);
+            modelBuilder.HasSequence<long>("orderitemseq", SchemaName).StartsAt(1).IncrementsBy(10);
+            modelBuilder.HasSequence<long>("paymentseq", SchemaName).StartsAt(1).IncrementsBy(10);
+
+            modelBuilder.Entity<CardType>(entity =>
+            {
+                entity.ToTable("cardtypes");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).ValueGeneratedNever();
+                entity.Property(e => e.Name).HasMaxLength(200).IsRequired();
+            });
+
+            modelBuilder.Entity<Buyer>(entity =>
+            {
+                entity.ToTable("buyers");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).UseHiLo("buyerseq", SchemaName);
+                entity.Property(e => e.IdentityGuid).HasMaxLength(200).IsRequired();
+                entity.HasIndex(e => e.IdentityGuid).IsUnique();
+                entity.Property(e => e.CreatedAt).IsRequired();
+            });
+
+            modelBuilder.Entity<PaymentMethod>(entity =>
+            {
+                entity.ToTable("paymentmethods");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).UseHiLo("paymentseq", SchemaName);
+                entity.Property<int>("BuyerId");
+                entity.Property(e => e.Alias).HasMaxLength(200).IsRequired();
+                entity.Property(e => e.CardHolderName).HasMaxLength(200).IsRequired();
+                entity.Property(e => e.CardNumber).HasMaxLength(25).IsRequired();
+                entity.Property(e => e.Expiration).IsRequired();
+
+                entity
+                    .HasOne(e => e.Buyer)
+                    .WithMany(b => b.PaymentMethods)
+                    .HasForeignKey("BuyerId")
+                    .OnDelete(DeleteBehavior.Cascade);
+
+                entity
+                    .HasOne(e => e.CardType)
+                    .WithMany()
+                    .HasForeignKey(e => e.CardTypeId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<Order>(entity =>
+            {
+                entity.ToTable("orders");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).UseHiLo("orderseq", SchemaName);
+                entity.Property(e => e.OrderDate).IsRequired();
+                entity
+                    .Property(e => e.OrderStatus)
+                    .HasConversion<EnumToStringConverter<OrderStatus>>()
+                    .HasMaxLength(30)
+                    .IsRequired();
+                entity.Property<int?>("BuyerId");
+                entity.Property(e => e.BuyerIdentityGuid).HasMaxLength(200);
+
+                entity.OwnsOne(
+                    e => e.Address,
+                    address =>
+                    {
+                        address.Property(a => a.Street).HasColumnName("Address_Street");
+                        address.Property(a => a.City).HasColumnName("Address_City");
+                        address.Property(a => a.State).HasColumnName("Address_State");
+                        address.Property(a => a.Country).HasColumnName("Address_Country");
+                        address.Property(a => a.ZipCode).HasColumnName("Address_ZipCode");
+                    }
+                );
+
+                entity
+                    .HasOne(e => e.Buyer)
+                    .WithMany()
+                    .HasForeignKey("BuyerId")
+                    .OnDelete(DeleteBehavior.ClientSetNull);
+
+                entity
+                    .HasOne(e => e.PaymentMethod)
+                    .WithMany()
+                    .HasForeignKey(e => e.PaymentMethodId)
+                    .OnDelete(DeleteBehavior.Restrict);
+            });
+
+            modelBuilder.Entity<OrderItem>(entity =>
+            {
+                entity.ToTable("orderItems");
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).UseHiLo("orderitemseq", SchemaName);
+                entity.Property<int>("OrderId");
+                entity.Property(e => e.ProductName).IsRequired();
+
+                entity
+                    .HasOne(e => e.Order)
+                    .WithMany(o => o.OrderItems)
+                    .HasForeignKey("OrderId")
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
             modelBuilder.ConfigureCohortTables(SchemaName);
         }
     }

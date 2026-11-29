@@ -1119,6 +1119,57 @@ public sealed class ForeignKeyGraphPlannerTests
         graph.EntityPlans[_idA].BlockingPaths.Should().BeEmpty();
     }
 
+    [Fact]
+    public void Fan_in_parent_waits_for_all_children_then_preempts_later_named_independent_entity_deterministically()
+    {
+        // a_child and c_child both reference b_parent (inDegree[b_parent] == 2), while
+        // z_independent has no FKs (inDegree == 0).
+        // Expected order: a_child (0 -> decrements b_parent to 1), c_child (0 -> decrements
+        // b_parent to 0), b_parent (now 0 and < z_independent), z_independent.
+        var childA = Entity(_idA, "public", "a_child");
+        var childC = Entity(_idB, "public", "c_child");
+        var parentB = Entity(_idC, "public", "b_parent");
+        var independentZ = Entity(_idD, "public", "z_independent");
+
+        var edges = new[]
+        {
+            Edge(
+                1,
+                "fk_a_parent",
+                "public",
+                "a_child",
+                ["parent_id"],
+                "public",
+                "b_parent",
+                ["id"],
+                ForeignKeyDeleteAction.Restrict
+            ),
+            Edge(
+                2,
+                "fk_c_parent",
+                "public",
+                "c_child",
+                ["parent_id"],
+                "public",
+                "b_parent",
+                ["id"],
+                ForeignKeyDeleteAction.Restrict
+            ),
+        };
+
+        var graphForward = ForeignKeyGraphPlanner.Build(
+            [childA, childC, parentB, independentZ],
+            edges
+        );
+        var graphReversed = ForeignKeyGraphPlanner.Build(
+            [independentZ, parentB, childC, childA],
+            edges
+        );
+
+        graphForward.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC, _idD);
+        graphReversed.ChildFirstEntityOrder.Should().Equal(_idA, _idB, _idC, _idD);
+    }
+
     private static ColumnMetadata PkCol() => new("id", typeof(Guid), "uuid", null);
 
     private static ColumnMetadata AnchorCol() =>

@@ -6,16 +6,65 @@ using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
+using Xunit;
 
 namespace Cohort.Tests.LayerB.FkMatrix;
 
-public sealed class FkMatrixSuite : ILayerBSuite
+public sealed class FkMatrixDatabaseFixture(PostgresContainerFixture postgres) : IAsyncLifetime
+{
+    public PostgresContainerFixture Postgres => postgres;
+
+    public TestPostgresDatabase Database { get; private set; } = null!;
+
+    public TablePostStateJudge TableJudge { get; private set; } = null!;
+
+    public HoldAndSqlStateJudge HoldJudge { get; private set; } = null!;
+
+    public LedgerJudge LedgerJudge { get; private set; } = null!;
+
+    public async Task InitializeAsync()
+    {
+        Database = await postgres.CreateDatabaseAsync();
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            Database.MigratorConnectionString,
+            LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")
+        );
+
+        await using var connection = new NpgsqlConnection(Database.MigratorConnectionString);
+        await connection.OpenAsync();
+        var functionBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
+        functionBuilder.CreateCohortHoldGuard("public");
+        await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
+            connection,
+            functionBuilder.Operations
+        );
+
+        TableJudge = new TablePostStateJudge(Database.AdminConnectionString);
+        HoldJudge = new HoldAndSqlStateJudge(Database.AdminConnectionString);
+        LedgerJudge = new LedgerJudge(Database.AdminConnectionString);
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (Database is not null)
+        {
+            await Database.DisposeAsync();
+        }
+    }
+}
+
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class FkMatrixSuite(FkMatrixDatabaseFixture fixture)
+    : IClassFixture<FkMatrixDatabaseFixture>
 {
     private const string ScopeValue = "scope-a";
     private const string OriginalPii = "alice@example.test";
@@ -41,104 +90,69 @@ public sealed class FkMatrixSuite : ILayerBSuite
     private static readonly Guid _anonymiseChildEntityId = Guid.Parse(AnonymiseChildEntityIdText);
     private static readonly Guid _softDeleteChildEntityId = Guid.Parse(SoftDeleteChildEntityIdText);
 
-    public string SuiteName => "FkMatrix";
+    private static readonly IReadOnlyList<FkMatrixCell> _cells = FkMatrixExpectedOutcome
+        .EnumerateCells()
+        .Cells;
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
+    public static TheoryData<int, string> FkMatrixCells()
     {
-        ArgumentNullException.ThrowIfNull(postgres);
-
-        var enumeration = FkMatrixExpectedOutcome.EnumerateCells();
-        var results = new List<LayerBCaseResult>(enumeration.Cells.Count);
-
-        await using var database = await postgres.CreateDatabaseAsync(
-            cancellationToken: cancellationToken
-        );
-
-        await TestSqlHelpers.ExecuteSqlAsync(
-            database.MigratorConnectionString,
-            LayerBCohortTables.BuildCreateTablesAndGrantsSql("public"),
-            cancellationToken
-        );
-
-        var runContext = new FkMatrixRunContext(
-            postgres,
-            database,
-            new TablePostStateJudge(database.AdminConnectionString),
-            new HoldAndSqlStateJudge(database.AdminConnectionString),
-            new LedgerJudge(database.AdminConnectionString),
-            new DatabaseHoldGuardState()
-        );
-
-        for (var index = 0; index < enumeration.Cells.Count; index++)
+        var data = new TheoryData<int, string>();
+        for (var index = 0; index < _cells.Count; index++)
         {
-            var cell = enumeration.Cells[index];
-            var schemaName = string.Format(CultureInfo.InvariantCulture, "fk_cell_{0}", index + 1);
-
-            var caseResult = await DispatchParentAsync(
-                cell,
-                schemaName,
-                runContext,
-                cancellationToken
-            );
-            results.Add(caseResult);
+            data.Add(index, _cells[index].CaseId);
         }
 
-        var excludedCombinations = enumeration
-            .Exclusions.Select(e => $"{e.Key}: {e.Reason}")
-            .ToList();
-
-        return new LayerBSuiteResult(SuiteName, results, excludedCombinations);
+        return data;
     }
 
-    private static Task<LayerBCaseResult> DispatchParentAsync(
+    [Fact]
+    public void MatrixEnumeratesAllExpectedCells()
+    {
+        FkMatrixExpectedOutcome.EnumerateCells().Cells.Count.Should().Be(485);
+    }
+
+    [Theory]
+    [MemberData(nameof(FkMatrixCells))]
+    public Task FkMatrixCellAsync(int cellIndex, string caseId)
+    {
+        var cell = _cells[cellIndex];
+        cell.CaseId.Should().Be(caseId);
+
+        var schemaName = string.Format(CultureInfo.InvariantCulture, "fk_cell_{0}", cellIndex + 1);
+        return DispatchParentAsync(cell, schemaName, fixture);
+    }
+
+    private static Task DispatchParentAsync(
         FkMatrixCell cell,
         string schemaName,
-        FkMatrixRunContext runContext,
-        CancellationToken cancellationToken
+        FkMatrixDatabaseFixture runContext
     ) =>
         cell.ParentRole switch
         {
-            FkNodeRole.Unmarked => DispatchChildAsync<UnmarkedParent>(
-                cell,
-                schemaName,
-                runContext,
-                cancellationToken
-            ),
-            FkNodeRole.Exempt => DispatchChildAsync<ExemptParent>(
-                cell,
-                schemaName,
-                runContext,
-                cancellationToken
-            ),
+            FkNodeRole.Unmarked => DispatchChildAsync<UnmarkedParent>(cell, schemaName, runContext),
+            FkNodeRole.Exempt => DispatchChildAsync<ExemptParent>(cell, schemaName, runContext),
             FkNodeRole.RetainedPurge => DispatchChildAsync<PurgeParent>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.RetainedAnonymise => DispatchChildAsync<AnonymiseParent>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.RetainedSoftDelete => DispatchChildAsync<SoftDeleteParent>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             _ => throw new ArgumentOutOfRangeException(nameof(cell), cell.ParentRole, null),
         };
 
-    private static Task<LayerBCaseResult> DispatchChildAsync<TParent>(
+    private static Task DispatchChildAsync<TParent>(
         FkMatrixCell cell,
         string schemaName,
-        FkMatrixRunContext runContext,
-        CancellationToken cancellationToken
+        FkMatrixDatabaseFixture runContext
     )
         where TParent : class, IFkParentEntity =>
         cell.ChildRole switch
@@ -146,153 +160,101 @@ public sealed class FkMatrixSuite : ILayerBSuite
             FkNodeRole.Unmarked => RunTypedCellAsync<TParent, UnmarkedChild>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.Exempt => RunTypedCellAsync<TParent, ExemptChild>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.RetainedPurge => RunTypedCellAsync<TParent, PurgeChild>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.RetainedAnonymise => RunTypedCellAsync<TParent, AnonymiseChild>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             FkNodeRole.RetainedSoftDelete => RunTypedCellAsync<TParent, SoftDeleteChild>(
                 cell,
                 schemaName,
-                runContext,
-                cancellationToken
+                runContext
             ),
             _ => throw new ArgumentOutOfRangeException(nameof(cell), cell.ChildRole, null),
         };
 
-    private static async Task<LayerBCaseResult> RunTypedCellAsync<TParent, TChild>(
+    private static async Task RunTypedCellAsync<TParent, TChild>(
         FkMatrixCell cell,
         string schemaName,
-        FkMatrixRunContext runContext,
-        CancellationToken cancellationToken
+        FkMatrixDatabaseFixture runContext
     )
         where TParent : class, IFkParentEntity
         where TChild : class, IFkChildEntity
     {
-        ServiceProvider? provider = null;
-        AsyncServiceScope? scope = null;
+        await TestSqlHelpers.ExecuteSqlAsync(
+            runContext.Database.AdminConnectionString,
+            "DELETE FROM public.retention_holds;"
+        );
 
-        try
+        await CreateCellSchemaAndSeedAsync(
+            runContext.Database.MigratorConnectionString,
+            schemaName,
+            cell
+        );
+
+        await runContext.Postgres.GrantSchemaPrivilegesAsync(
+            runContext.Database.DatabaseName,
+            schemaName
+        );
+
+        var services = new ServiceCollection();
+        services.AddSingleton(new FkCellDescriptor(schemaName, cell.FkAction));
+        services.AddDbContext<FkCellDbContext<TParent, TChild>>(options =>
+            options
+                .UseNpgsql(runContext.Database.TenantRoleConnectionString)
+                .ReplaceService<IModelCacheKeyFactory, FkCellModelCacheKeyFactory>()
+        );
+        services.AddCohort<FkCellDbContext<TParent, TChild>>(options =>
+            options
+                .SingleTenant()
+                .SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt")
+                .Anonymise("AnonymisedAt")
+        );
+        services.AddSingleton<IRetentionRuleProvider>(BuildRuleProvider(cell));
+        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+
+        var expected = FkMatrixExpectedOutcome.Compute(
+            cell.ChildRole,
+            cell.FkAction,
+            cell.ParentRole,
+            cell.ChildState,
+            cell.Trigger
+        );
+
+        if (cell.Trigger == FkTriggerAction.CohortSweep)
         {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                cell.CaseId,
-                setupAsync: async () =>
-                {
-                    await TestSqlHelpers.ExecuteSqlAsync(
-                        runContext.Database.AdminConnectionString,
-                        "DELETE FROM public.retention_holds;",
-                        cancellationToken
-                    );
-
-                    await CreateCellSchemaAndSeedAsync(
-                        runContext.Database.MigratorConnectionString,
-                        runContext.HoldGuardState,
-                        schemaName,
-                        cell,
-                        cancellationToken
-                    );
-
-                    await runContext.Postgres.GrantSchemaPrivilegesAsync(
-                        runContext.Database.DatabaseName,
-                        schemaName,
-                        cancellationToken
-                    );
-
-                    var services = new ServiceCollection();
-                    services.AddSingleton(new FkCellDescriptor(schemaName, cell.FkAction));
-                    services.AddDbContext<FkCellSeedDbContext<TParent, TChild>>(options =>
-                        options
-                            .UseNpgsql(runContext.Database.TenantRoleConnectionString)
-                            .ReplaceService<IModelCacheKeyFactory, FkCellModelCacheKeyFactory>()
-                    );
-                    services.AddDbContext<FkCellDbContext<TParent, TChild>>(options =>
-                        options
-                            .UseNpgsql(runContext.Database.TenantRoleConnectionString)
-                            .ReplaceService<IModelCacheKeyFactory, FkCellModelCacheKeyFactory>()
-                    );
-                    services.AddCohort<FkCellDbContext<TParent, TChild>>(options =>
-                        options
-                            .SingleTenant()
-                            .SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt")
-                            .Anonymise("AnonymisedAt")
-                    );
-                    services.AddSingleton<IRetentionRuleProvider>(BuildRuleProvider(cell));
-                    services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
-
-                    provider = services.BuildServiceProvider();
-                    scope = provider.CreateAsyncScope();
-
-                    var seedDbContext = scope.Value.ServiceProvider.GetRequiredService<
-                        FkCellSeedDbContext<TParent, TChild>
-                    >();
-                    // Force host EF Core model compilation inside setupAsync so any mapping defect
-                    // fails immediately without tripping Phase 0's ConfigureCohortTables stub.
-                    _ = seedDbContext.Model;
-
-                    return scope.Value.ServiceProvider;
-                },
-                actAndJudgeAsync: async serviceProvider =>
-                {
-                    var expected = FkMatrixExpectedOutcome.Compute(
-                        cell.ChildRole,
-                        cell.FkAction,
-                        cell.ParentRole,
-                        cell.ChildState,
-                        cell.Trigger
-                    );
-
-                    if (cell.Trigger == FkTriggerAction.CohortSweep)
-                    {
-                        await ExecuteCohortSweepCellAsync<TParent, TChild>(
-                            serviceProvider,
-                            cell,
-                            schemaName,
-                            expected,
-                            runContext,
-                            cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await ExecuteHostDeleteCellAsync<TParent, TChild>(
-                            serviceProvider,
-                            cell,
-                            schemaName,
-                            expected,
-                            runContext,
-                            cancellationToken
-                        );
-                    }
-                }
+            await ExecuteCohortSweepCellAsync<TParent, TChild>(
+                scope.ServiceProvider,
+                cell,
+                schemaName,
+                expected,
+                runContext
             );
         }
-        finally
+        else
         {
-            if (scope is { } createdScope)
-            {
-                await createdScope.DisposeAsync();
-            }
-
-            if (provider is not null)
-            {
-                await provider.DisposeAsync();
-            }
+            await ExecuteHostDeleteCellAsync<TParent, TChild>(
+                scope.ServiceProvider,
+                cell,
+                schemaName,
+                expected,
+                runContext
+            );
         }
     }
 
@@ -301,8 +263,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
         FkMatrixCell cell,
         string schemaName,
         FkExpectedOutcome expected,
-        FkMatrixRunContext runContext,
-        CancellationToken cancellationToken
+        FkMatrixDatabaseFixture runContext
     )
     {
         if (cell.ChildState == FkChildState.Held)
@@ -314,8 +275,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                     Guid.NewGuid(),
                     RetainedRow.ForKey(childEntityId, null, 1),
                     "fk-matrix legal hold"
-                ),
-                cancellationToken
+                )
             );
 
             if (holdOutcome != PlaceHoldOutcome.Placed)
@@ -327,17 +287,12 @@ public sealed class FkMatrixSuite : ILayerBSuite
         }
 
         var sweep = serviceProvider.GetRequiredService<IRetentionSweep>();
-        var sweepResult = await sweep.ExecuteAsync(
-            RetentionSweepRequest.Untenanted(_sweepAt),
-            cancellationToken
-        );
+        var sweepResult = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
 
-        if (sweepResult.EntityFailures.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"Sweep for '{cell.CaseId}' reported EntityFailures: {string.Join("; ", sweepResult.EntityFailures)}"
-            );
-        }
+        LayerBExecutionHelper.EnsureNoEntityFailures(
+            sweepResult.EntityFailures,
+            $"Sweep for '{cell.CaseId}'"
+        );
 
         var parentCount = sweepResult.Counts.FirstOrDefault(c => c.EntityType == typeof(TParent));
         var expectedParentBlocked = expected.ExpectParentBlocked ? 1L : 0L;
@@ -398,8 +353,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
             schemaName,
             cell.CaseId,
             [BuildRowExpectation(1, expected.ParentPostState, isChild: false)],
-            [BuildRowExpectation(1, expected.ChildPostState, isChild: true)],
-            cancellationToken
+            [BuildRowExpectation(1, expected.ChildPostState, isChild: true)]
         );
 
         var ledgerJudgement = await runContext.LedgerJudge.VerifyRunAsync(
@@ -409,10 +363,8 @@ public sealed class FkMatrixSuite : ILayerBSuite
                 TenantId: null,
                 RunKind: "sweep",
                 Status: "completed",
-                RequireCompletedAt: true,
                 EntitySummaries: summaries
-            ),
-            cancellationToken
+            )
         );
         LayerBExecutionHelper.EnsureJudgeMatch(ledgerJudgement, $"{cell.CaseId} sweep ledger");
     }
@@ -422,8 +374,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
         FkMatrixCell cell,
         string schemaName,
         FkExpectedOutcome expected,
-        FkMatrixRunContext runContext,
-        CancellationToken cancellationToken
+        FkMatrixDatabaseFixture runContext
     )
         where TParent : class, IFkParentEntity
         where TChild : class, IFkChildEntity
@@ -442,8 +393,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                         Guid.NewGuid(),
                         RetainedRow.ForKey(childEntityId, null, rowId),
                         "fk-matrix host-delete hold"
-                    ),
-                    cancellationToken
+                    )
                 );
 
                 if (holdOutcome != PlaceHoldOutcome.Placed)
@@ -465,8 +415,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                 schemaName,
                 "parents",
                 Key(1),
-                HoldGuard.SqlState,
-                cancellationToken
+                HoldGuard.SqlState
             );
             LayerBExecutionHelper.EnsureJudgeMatch(ch001Result, $"{cell.CaseId} direct SQL CH001");
         }
@@ -479,8 +428,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                     schemaName,
                     "parents",
                     Key(1),
-                    "23503",
-                    cancellationToken
+                    "23503"
                 );
             LayerBExecutionHelper.EnsureJudgeMatch(
                 fkViolationResult,
@@ -491,8 +439,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
         {
             var successResult = await runContext.HoldJudge.AssertStatementSucceedsAsync(
                 runContext.Database.TenantRoleConnectionString,
-                directDeleteSql,
-                cancellationToken
+                directDeleteSql
             );
             LayerBExecutionHelper.EnsureJudgeMatch(
                 successResult,
@@ -555,8 +502,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
                             ct
                         );
                     }
-                },
-                cancellationToken: cancellationToken
+                }
             );
 
             var expectedOutcome = expected.ExpectHostDeleteProtected
@@ -613,33 +559,16 @@ public sealed class FkMatrixSuite : ILayerBSuite
             schemaName,
             cell.CaseId,
             parentExpectations,
-            childExpectations,
-            cancellationToken
+            childExpectations
         );
     }
 
     private static async Task InstallHoldGuardTriggersAsync(
         NpgsqlConnection connection,
-        DatabaseHoldGuardState holdGuardState,
         string schemaName,
-        FkMatrixCell cell,
-        CancellationToken cancellationToken
+        FkMatrixCell cell
     )
     {
-        if (!holdGuardState.IsInstalled)
-        {
-            var functionBuilder = new MigrationBuilder(
-                CohortMigrationTestHelper.NpgsqlProviderName
-            );
-            functionBuilder.CreateCohortHoldGuard("public");
-            await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-                connection,
-                functionBuilder.Operations,
-                cancellationToken
-            );
-            holdGuardState.IsInstalled = true;
-        }
-
         var migrationBuilder = new MigrationBuilder(CohortMigrationTestHelper.NpgsqlProviderName);
         if (FkMatrixExpectedOutcome.IsRetained(cell.ChildRole))
         {
@@ -663,18 +592,15 @@ public sealed class FkMatrixSuite : ILayerBSuite
         {
             await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
                 connection,
-                migrationBuilder.Operations,
-                cancellationToken
+                migrationBuilder.Operations
             );
         }
     }
 
     private static async Task CreateCellSchemaAndSeedAsync(
         string migratorConnectionString,
-        DatabaseHoldGuardState holdGuardState,
         string schemaName,
-        FkMatrixCell cell,
-        CancellationToken cancellationToken
+        FkMatrixCell cell
     )
     {
         var parentIdColumnDdl = cell.FkAction
@@ -725,7 +651,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
             );
             """;
 
-        await TestSqlHelpers.ExecuteSqlAsync(migratorConnectionString, ddl, cancellationToken);
+        await TestSqlHelpers.ExecuteSqlAsync(migratorConnectionString, ddl);
 
         var parentAnchor = cell.Trigger == FkTriggerAction.CohortSweep ? _dueAnchor : _notDueAnchor;
         var childAnchor = cell.ChildState is FkChildState.Due or FkChildState.Held
@@ -739,15 +665,9 @@ public sealed class FkMatrixSuite : ILayerBSuite
                 : 1;
 
         await using var connection = new NpgsqlConnection(migratorConnectionString);
-        await connection.OpenAsync(cancellationToken);
+        await connection.OpenAsync();
 
-        await InstallHoldGuardTriggersAsync(
-            connection,
-            holdGuardState,
-            schemaName,
-            cell,
-            cancellationToken
-        );
+        await InstallHoldGuardTriggersAsync(connection, schemaName, cell);
 
         for (var id = 1; id <= seedRowCount; id++)
         {
@@ -762,7 +682,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
             insertParent.Parameters.AddWithValue("scope", ScopeValue);
             insertParent.Parameters.AddWithValue("anchor", parentAnchor);
             insertParent.Parameters.AddWithValue("pii", OriginalPii);
-            await insertParent.ExecuteNonQueryAsync(cancellationToken);
+            await insertParent.ExecuteNonQueryAsync();
 
             await using var insertChild = new NpgsqlCommand(
                 $"""
@@ -776,7 +696,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
             insertChild.Parameters.AddWithValue("scope", ScopeValue);
             insertChild.Parameters.AddWithValue("anchor", childAnchor);
             insertChild.Parameters.AddWithValue("pii", OriginalPii);
-            await insertChild.ExecuteNonQueryAsync(cancellationToken);
+            await insertChild.ExecuteNonQueryAsync();
         }
     }
 
@@ -785,16 +705,14 @@ public sealed class FkMatrixSuite : ILayerBSuite
         string schemaName,
         string caseId,
         IReadOnlyList<RowExpectation> parentExpectations,
-        IReadOnlyList<RowExpectation> childExpectations,
-        CancellationToken cancellationToken
+        IReadOnlyList<RowExpectation> childExpectations
     )
     {
         var parentJudgement = await tableJudge.VerifyAsync(
             schemaName,
             "parents",
             parentExpectations,
-            strictRowCount: true,
-            cancellationToken
+            strictRowCount: true
         );
         LayerBExecutionHelper.EnsureJudgeMatch(parentJudgement, $"{caseId} parents post-state");
 
@@ -802,8 +720,7 @@ public sealed class FkMatrixSuite : ILayerBSuite
             schemaName,
             "children",
             childExpectations,
-            strictRowCount: true,
-            cancellationToken
+            strictRowCount: true
         );
         LayerBExecutionHelper.EnsureJudgeMatch(childJudgement, $"{caseId} children post-state");
     }
@@ -1155,118 +1072,11 @@ public sealed class FkMatrixSuite : ILayerBSuite
         public DateTimeOffset? DeletedAt { get; set; }
     }
 
-    private sealed record FkMatrixRunContext(
-        PostgresContainerFixture Postgres,
-        TestPostgresDatabase Database,
-        TablePostStateJudge TableJudge,
-        HoldAndSqlStateJudge HoldJudge,
-        LedgerJudge LedgerJudge,
-        DatabaseHoldGuardState HoldGuardState
-    );
-
-    private sealed class DatabaseHoldGuardState
-    {
-        public bool IsInstalled { get; set; }
-    }
-
     private sealed record FkCellDescriptor(string SchemaName, FkDeleteAction FkAction);
 
     private interface IFkCellDbContext
     {
         public FkCellDescriptor Descriptor { get; }
-    }
-
-    private static void ConfigureHostModel<TParent, TChild>(
-        ModelBuilder modelBuilder,
-        FkCellDescriptor descriptor
-    )
-        where TParent : class, IFkParentEntity
-        where TChild : class, IFkChildEntity
-    {
-        var schema = descriptor.SchemaName;
-
-        modelBuilder.Entity<TParent>(entity =>
-        {
-            entity.ToTable("parents", schema);
-            entity.HasKey(nameof(IFkParentEntity.Id));
-            entity.Property(nameof(IFkParentEntity.Id)).HasColumnName("id");
-            entity.Property(nameof(IFkParentEntity.Scope)).HasColumnName("scope").IsRequired();
-            entity.Property(nameof(IFkParentEntity.Anchor)).HasColumnName("anchor");
-            entity.Property(nameof(IFkParentEntity.PiiText)).HasColumnName("pii_text");
-            entity.Property(nameof(IFkParentEntity.AnonymisedAt)).HasColumnName("anonymised_at");
-            entity.Property(nameof(IFkParentEntity.IsDeleted)).HasColumnName("is_deleted");
-            entity.Property(nameof(IFkParentEntity.DeletedAt)).HasColumnName("deleted_at");
-        });
-
-        modelBuilder.Entity<TChild>(entity =>
-        {
-            entity.ToTable("children", schema);
-            entity.HasKey(nameof(IFkChildEntity.Id));
-            entity.Property(nameof(IFkChildEntity.Id)).HasColumnName("id");
-            entity
-                .Property(nameof(IFkChildEntity.ParentId))
-                .HasColumnName("parent_id")
-                .IsRequired(
-                    descriptor.FkAction
-                        is not (FkDeleteAction.SetNull or FkDeleteAction.SetNullCols)
-                );
-            entity
-                .Property(nameof(IFkChildEntity.ParentScope))
-                .HasColumnName("parent_scope")
-                .IsRequired(descriptor.FkAction != FkDeleteAction.SetNullCols);
-            entity.Property(nameof(IFkChildEntity.Anchor)).HasColumnName("anchor");
-            entity.Property(nameof(IFkChildEntity.PiiText)).HasColumnName("pii_text");
-            entity.Property(nameof(IFkChildEntity.AnonymisedAt)).HasColumnName("anonymised_at");
-            entity.Property(nameof(IFkChildEntity.IsDeleted)).HasColumnName("is_deleted");
-            entity.Property(nameof(IFkChildEntity.DeletedAt)).HasColumnName("deleted_at");
-
-            if (descriptor.FkAction == FkDeleteAction.SetNullCols)
-            {
-                entity
-                    .HasOne<TParent>()
-                    .WithMany()
-                    .HasForeignKey(
-                        nameof(IFkChildEntity.ParentId),
-                        nameof(IFkChildEntity.ParentScope)
-                    )
-                    .HasPrincipalKey(nameof(IFkParentEntity.Id), nameof(IFkParentEntity.Scope))
-                    .OnDelete(DeleteBehavior.SetNull)
-                    .HasConstraintName("fk_children_parent");
-            }
-            else
-            {
-                var deleteBehavior = descriptor.FkAction switch
-                {
-                    FkDeleteAction.Cascade => DeleteBehavior.Cascade,
-                    FkDeleteAction.Restrict => DeleteBehavior.Restrict,
-                    FkDeleteAction.NoAction => DeleteBehavior.NoAction,
-                    FkDeleteAction.SetNull => DeleteBehavior.SetNull,
-                    _ => throw new InvalidOperationException(
-                        $"Unexpected FK delete action '{descriptor.FkAction}'."
-                    ),
-                };
-
-                entity
-                    .HasOne<TParent>()
-                    .WithMany()
-                    .HasForeignKey(nameof(IFkChildEntity.ParentId))
-                    .OnDelete(deleteBehavior)
-                    .HasConstraintName("fk_children_parent");
-            }
-        });
-    }
-
-    private sealed class FkCellSeedDbContext<TParent, TChild>(
-        DbContextOptions<FkCellSeedDbContext<TParent, TChild>> options,
-        FkCellDescriptor descriptor
-    ) : DbContext(options), IFkCellDbContext
-        where TParent : class, IFkParentEntity
-        where TChild : class, IFkChildEntity
-    {
-        public FkCellDescriptor Descriptor { get; } = descriptor;
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel<TParent, TChild>(modelBuilder, Descriptor);
     }
 
     private sealed class FkCellDbContext<TParent, TChild>(
@@ -1280,7 +1090,80 @@ public sealed class FkMatrixSuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            ConfigureHostModel<TParent, TChild>(modelBuilder, Descriptor);
+            var schema = Descriptor.SchemaName;
+
+            modelBuilder.Entity<TParent>(entity =>
+            {
+                entity.ToTable("parents", schema);
+                entity.HasKey(nameof(IFkParentEntity.Id));
+                entity.Property(nameof(IFkParentEntity.Id)).HasColumnName("id");
+                entity.Property(nameof(IFkParentEntity.Scope)).HasColumnName("scope").IsRequired();
+                entity.Property(nameof(IFkParentEntity.Anchor)).HasColumnName("anchor");
+                entity.Property(nameof(IFkParentEntity.PiiText)).HasColumnName("pii_text");
+                entity
+                    .Property(nameof(IFkParentEntity.AnonymisedAt))
+                    .HasColumnName("anonymised_at");
+                entity.Property(nameof(IFkParentEntity.IsDeleted)).HasColumnName("is_deleted");
+                entity.Property(nameof(IFkParentEntity.DeletedAt)).HasColumnName("deleted_at");
+            });
+
+            modelBuilder.Entity<TChild>(entity =>
+            {
+                entity.ToTable("children", schema);
+                entity.HasKey(nameof(IFkChildEntity.Id));
+                entity.Property(nameof(IFkChildEntity.Id)).HasColumnName("id");
+                entity
+                    .Property(nameof(IFkChildEntity.ParentId))
+                    .HasColumnName("parent_id")
+                    .IsRequired(
+                        Descriptor.FkAction
+                            is not (FkDeleteAction.SetNull or FkDeleteAction.SetNullCols)
+                    );
+                entity
+                    .Property(nameof(IFkChildEntity.ParentScope))
+                    .HasColumnName("parent_scope")
+                    .IsRequired(Descriptor.FkAction != FkDeleteAction.SetNullCols);
+                entity.Property(nameof(IFkChildEntity.Anchor)).HasColumnName("anchor");
+                entity.Property(nameof(IFkChildEntity.PiiText)).HasColumnName("pii_text");
+                entity.Property(nameof(IFkChildEntity.AnonymisedAt)).HasColumnName("anonymised_at");
+                entity.Property(nameof(IFkChildEntity.IsDeleted)).HasColumnName("is_deleted");
+                entity.Property(nameof(IFkChildEntity.DeletedAt)).HasColumnName("deleted_at");
+
+                if (Descriptor.FkAction == FkDeleteAction.SetNullCols)
+                {
+                    entity
+                        .HasOne<TParent>()
+                        .WithMany()
+                        .HasForeignKey(
+                            nameof(IFkChildEntity.ParentId),
+                            nameof(IFkChildEntity.ParentScope)
+                        )
+                        .HasPrincipalKey(nameof(IFkParentEntity.Id), nameof(IFkParentEntity.Scope))
+                        .OnDelete(DeleteBehavior.SetNull)
+                        .HasConstraintName("fk_children_parent");
+                }
+                else
+                {
+                    var deleteBehavior = Descriptor.FkAction switch
+                    {
+                        FkDeleteAction.Cascade => DeleteBehavior.Cascade,
+                        FkDeleteAction.Restrict => DeleteBehavior.Restrict,
+                        FkDeleteAction.NoAction => DeleteBehavior.NoAction,
+                        FkDeleteAction.SetNull => DeleteBehavior.SetNull,
+                        _ => throw new InvalidOperationException(
+                            $"Unexpected FK delete action '{Descriptor.FkAction}'."
+                        ),
+                    };
+
+                    entity
+                        .HasOne<TParent>()
+                        .WithMany()
+                        .HasForeignKey(nameof(IFkChildEntity.ParentId))
+                        .OnDelete(deleteBehavior)
+                        .HasConstraintName("fk_children_parent");
+                }
+            });
+
             modelBuilder.ConfigureCohortTables();
         }
     }

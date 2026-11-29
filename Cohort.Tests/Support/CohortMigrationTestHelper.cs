@@ -20,9 +20,6 @@ public static class CohortMigrationTestHelper
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(database);
-        ArgumentNullException.ThrowIfNull(operations);
-
         await using var connection = new NpgsqlConnection(database.AdminConnectionString);
         await connection.OpenAsync(cancellationToken);
         await ApplyMigrationOperationsAsync(connection, operations, cancellationToken);
@@ -34,9 +31,6 @@ public static class CohortMigrationTestHelper
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(connection);
-        ArgumentNullException.ThrowIfNull(operations);
-
         operations.Should().NotBeEmpty("the migration extension must append migration operations");
 
         var services = new ServiceCollection();

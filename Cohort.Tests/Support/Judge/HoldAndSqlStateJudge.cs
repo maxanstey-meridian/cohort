@@ -11,7 +11,6 @@ public sealed class HoldAndSqlStateJudge
 
     public HoldAndSqlStateJudge(string adminConnectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(adminConnectionString);
         _adminConnectionString = adminConnectionString;
     }
 
@@ -27,7 +26,6 @@ public sealed class HoldAndSqlStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
         if (expectedTenantId is not null && requireNullTenantId)
         {
             throw new ArgumentException(
@@ -141,8 +139,6 @@ public sealed class HoldAndSqlStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-
         var tableDisplay = $"{schema}.retention_holds";
         var keyDisplay = $"hold_id={holdId}";
         var hold = await ReadHoldAsync(schema, holdId, cancellationToken);
@@ -190,10 +186,6 @@ public sealed class HoldAndSqlStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        ArgumentException.ThrowIfNullOrWhiteSpace(expectedSqlState);
-
         var targetDisplay =
             verificationSchema is not null && verificationTable is not null
                 ? $"{verificationSchema}.{verificationTable}"
@@ -283,9 +275,6 @@ public sealed class HoldAndSqlStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);

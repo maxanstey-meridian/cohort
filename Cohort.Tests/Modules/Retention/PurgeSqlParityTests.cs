@@ -13,6 +13,7 @@ using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
 
@@ -65,7 +66,7 @@ public sealed class PurgeSqlParityTests(
             RetentionStrategy.Purge,
             RetentionPeriod.FromDays(35)
         );
-        var clock = new FixedTimeProvider(asOf);
+        var clock = new FakeTimeProvider(asOf);
 
         var rows = new (int Id, DateTimeOffset? Anchor, HoldKind Hold)[]
         {
@@ -115,12 +116,6 @@ public sealed class PurgeSqlParityTests(
             r => RetirementDecision.Evaluate(r.Anchor, asOf, rule, IsHoldActive(r.Hold), london)
         );
 
-        var remainingIds = await ReadRemainingIdsAsync(
-            host.Database.AdminConnectionString,
-            "public",
-            "parity_timestamp_rows"
-        );
-
         var expectedRetiredIds = expectedById
             .Where(kv => kv.Value == RetirementOutcome.Retire)
             .Select(kv => kv.Key)
@@ -132,7 +127,11 @@ public sealed class PurgeSqlParityTests(
             .Order()
             .ToList();
 
-        remainingIds.Should().Equal(expectedRemainingIds);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_timestamp_rows",
+            expectedRemainingIds
+        );
 
         var expectedAffected = expectedById.Values.Count(o => o == RetirementOutcome.Retire);
         var expectedHeld = expectedById.Values.Count(o => o == RetirementOutcome.Held);
@@ -141,10 +140,7 @@ public sealed class PurgeSqlParityTests(
             o is RetirementOutcome.NotDue or RetirementOutcome.WithinLegalMin
         );
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-            .Subject;
+        var count = SingleCount<TimestampParityRow>(result);
         count.Affected.Should().Be(expectedAffected);
         count.HeldCount.Should().Be(expectedHeld);
         count.NullAnchorCount.Should().Be(expectedNullAnchor);
@@ -156,33 +152,20 @@ public sealed class PurgeSqlParityTests(
         // Two entities had null rules.
         result.EntityFailures.Should().HaveCount(2);
 
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var judgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                result.SweepId,
-                TenantId: null,
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _timestampEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-ts",
-                        "purge",
-                        Affected: expectedAffected,
-                        Held: expectedHeld,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: expectedNullAnchor,
-                        ExpectedRecordKeys: expectedRetiredIds
-                            .Select(id => id.ToString(CultureInfo.InvariantCulture))
-                            .ToList()
-                    ),
-                ]
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            result.SweepId,
+            PurgeSummary(
+                _timestampEntityId,
+                "parity-ts",
+                affected: expectedAffected,
+                held: expectedHeld,
+                nullAnchor: expectedNullAnchor,
+                expectedRecordKeys: expectedRetiredIds
+                    .Select(id => id.ToString(CultureInfo.InvariantCulture))
+                    .ToList()
             )
         );
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
     }
 
     [Fact]
@@ -232,24 +215,16 @@ public sealed class PurgeSqlParityTests(
             r => RetirementDecision.EvaluateDate(r.Anchor, asOf, rule, IsHoldActive(r.Hold), london)
         );
 
-        var remainingIds = await ReadRemainingIdsAsync(
+        await AssertRemainingIdsAsync(
             host.Database.AdminConnectionString,
-            "public",
-            "parity_dateonly_rows"
+            "parity_dateonly_rows",
+            expectedById
+                .Where(kv => kv.Value != RetirementOutcome.Retire)
+                .Select(kv => kv.Key)
+                .Order()
         );
-        remainingIds
-            .Should()
-            .Equal(
-                expectedById
-                    .Where(kv => kv.Value != RetirementOutcome.Retire)
-                    .Select(kv => kv.Key)
-                    .Order()
-            );
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(DateOnlyParityRow))
-            .Subject;
+        var count = SingleCount<DateOnlyParityRow>(result);
         count.Affected.Should().Be(expectedById.Values.Count(o => o == RetirementOutcome.Retire));
         count.HeldCount.Should().Be(expectedById.Values.Count(o => o == RetirementOutcome.Held));
         count
@@ -297,17 +272,14 @@ public sealed class PurgeSqlParityTests(
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var remainingIds = await ReadRemainingIdsAsync(
+        await AssertRemainingIdsAsync(
             host.Database.AdminConnectionString,
-            "public",
-            "parity_unspecified_ts_rows"
+            "parity_unspecified_ts_rows",
+            2,
+            3
         );
-        remainingIds.Should().Equal(2, 3);
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(UnspecifiedTimestampParityRow))
-            .Subject;
+        var count = SingleCount<UnspecifiedTimestampParityRow>(result);
         count.Affected.Should().Be(1);
         count.RetainedCount.Should().Be(1);
         count.NullAnchorCount.Should().Be(1);
@@ -374,40 +346,20 @@ public sealed class PurgeSqlParityTests(
                 && c.RetainedCount == 1
             );
 
-        (await ReadRemainingIdsAsync(host.Database.AdminConnectionString, "public", "mt_items"))
-            .Should()
-            .Equal(2, 3);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "mt_tenantless_audit"
-            )
-        )
-            .Should()
-            .Equal(10, 11);
-
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var tenantedJudgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                tenantedResult.SweepId,
-                TenantId: tenantA.ToString("D", CultureInfo.InvariantCulture),
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _tenantedEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "mt-tenanted",
-                        "purge",
-                        Affected: 1,
-                        ExpectedRecordKeys: ["1"]
-                    ),
-                ]
-            )
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "mt_items", 2, 3);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "mt_tenantless_audit",
+            10,
+            11
         );
-        tenantedJudgement.IsMatch.Should().BeTrue(tenantedJudgement.FormatDiagnostics());
+
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            tenantedResult.SweepId,
+            tenantA,
+            PurgeSummary(_tenantedEntityId, "mt-tenanted", affected: 1, expectedRecordKeys: ["1"])
+        );
 
         // 2. Untenanted pass in MultiTenant mode sweeps only tenantless entities.
         var untenantedResult = await host.Sweep.ExecuteAsync(
@@ -426,18 +378,12 @@ public sealed class PurgeSqlParityTests(
                 && c.RetainedCount == 1
             );
 
-        (await ReadRemainingIdsAsync(host.Database.AdminConnectionString, "public", "mt_items"))
-            .Should()
-            .Equal(2, 3);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "mt_tenantless_audit"
-            )
-        )
-            .Should()
-            .Equal(11);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "mt_items", 2, 3);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "mt_tenantless_audit",
+            11
+        );
     }
 
     [Fact]
@@ -502,7 +448,7 @@ public sealed class PurgeSqlParityTests(
             var fkHost = await CreateHostAsync<IncomingFkParityDbContext>(
                 new StaticRuleProvider(("parity-fk-parent", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -512,47 +458,25 @@ public sealed class PurgeSqlParityTests(
 
             var first = await fkHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
             first.EntityFailures.Should().BeEmpty();
-            var firstCount = first
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(FkParentRow))
-                .Subject;
+            var firstCount = SingleCount<FkParentRow>(first);
             firstCount.BlockedCount.Should().Be(1);
             firstCount.Affected.Should().Be(0);
-            (
-                await ReadRemainingIdsAsync(
-                    fkHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_fk_parents"
-                )
-            )
-                .Should()
-                .Equal(1);
+            await AssertRemainingIdsAsync(
+                fkHost.Database.AdminConnectionString,
+                "parity_fk_parents",
+                1
+            );
 
-            var ledgerJudge = new LedgerJudge(fkHost.Database.AdminConnectionString);
-            var judgement = await ledgerJudge.VerifyRunAsync(
-                "public",
-                new ExpectedRetentionRun(
-                    first.SweepId,
-                    TenantId: null,
-                    "sweep",
-                    "completed",
-                    RequireCompletedAt: true,
-                    [
-                        new ExpectedEntitySummary(
-                            "d5000000-0000-0000-0000-000000000007",
-                            "parity-fk-parent",
-                            "purge",
-                            Affected: 0,
-                            Held: 0,
-                            Blocked: 1,
-                            Deferred: 0,
-                            NullAnchor: 0,
-                            ExpectedRecordKeys: []
-                        ),
-                    ]
+            await VerifyCompletedLedgerRunAsync(
+                fkHost.Database.AdminConnectionString,
+                first.SweepId,
+                PurgeSummary(
+                    "d5000000-0000-0000-0000-000000000007",
+                    "parity-fk-parent",
+                    affected: 0,
+                    blocked: 1
                 )
             );
-            judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
 
             await ExecuteSqlAsync(
                 fkHost.Database.AdminConnectionString,
@@ -561,21 +485,13 @@ public sealed class PurgeSqlParityTests(
 
             var second = await fkHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
             second.EntityFailures.Should().BeEmpty();
-            var secondCount = second
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(FkParentRow))
-                .Subject;
+            var secondCount = SingleCount<FkParentRow>(second);
             secondCount.Affected.Should().Be(1);
             secondCount.BlockedCount.Should().Be(0);
-            (
-                await ReadRemainingIdsAsync(
-                    fkHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_fk_parents"
-                )
-            )
-                .Should()
-                .BeEmpty();
+            await AssertRemainingIdsAsync(
+                fkHost.Database.AdminConnectionString,
+                "parity_fk_parents"
+            );
         }
 
         // 2. TPT table with external RESTRICT FKs targeting both the base table and an owned
@@ -584,7 +500,7 @@ public sealed class PurgeSqlParityTests(
             var tptExternalHost = await CreateHostAsync<TptExternalFkParityDbContext>(
                 new StaticRuleProvider(("parity-tpt-ext-base", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -611,38 +527,20 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             first.EntityFailures.Should().BeEmpty();
-            var firstCount = first
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptExtFkBase))
-                .Subject;
+            var firstCount = SingleCount<TptExtFkBase>(first);
             firstCount.BlockedCount.Should().Be(2);
             firstCount.Affected.Should().Be(0);
 
-            var ledgerJudge = new LedgerJudge(tptExternalHost.Database.AdminConnectionString);
-            var judgement = await ledgerJudge.VerifyRunAsync(
-                "public",
-                new ExpectedRetentionRun(
-                    first.SweepId,
-                    TenantId: null,
-                    "sweep",
-                    "completed",
-                    RequireCompletedAt: true,
-                    [
-                        new ExpectedEntitySummary(
-                            "d5000000-0000-0000-0000-000000000014",
-                            "parity-tpt-ext-base",
-                            "purge",
-                            Affected: 0,
-                            Held: 0,
-                            Blocked: 2,
-                            Deferred: 0,
-                            NullAnchor: 0,
-                            ExpectedRecordKeys: []
-                        ),
-                    ]
+            await VerifyCompletedLedgerRunAsync(
+                tptExternalHost.Database.AdminConnectionString,
+                first.SweepId,
+                PurgeSummary(
+                    "d5000000-0000-0000-0000-000000000014",
+                    "parity-tpt-ext-base",
+                    affected: 0,
+                    blocked: 2
                 )
             );
-            judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
 
             await ExecuteSqlAsync(
                 tptExternalHost.Database.AdminConnectionString,
@@ -656,21 +554,13 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             second.EntityFailures.Should().BeEmpty();
-            var secondCount = second
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptExtFkBase))
-                .Subject;
+            var secondCount = SingleCount<TptExtFkBase>(second);
             secondCount.Affected.Should().Be(2);
             secondCount.BlockedCount.Should().Be(0);
-            (
-                await ReadRemainingIdsAsync(
-                    tptExternalHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_tpt_ext_bases"
-                )
-            )
-                .Should()
-                .BeEmpty();
+            await AssertRemainingIdsAsync(
+                tptExternalHost.Database.AdminConnectionString,
+                "parity_tpt_ext_bases"
+            );
         }
 
         // 3. TPT table with a non-inheritance self-referencing association FK: a due row
@@ -681,7 +571,7 @@ public sealed class PurgeSqlParityTests(
             var tptAssocHost = await CreateHostAsync<TptAssociationFkParityDbContext>(
                 new StaticRuleProvider(("parity-tpt-assoc-base", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -709,22 +599,16 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             first.EntityFailures.Should().BeEmpty();
-            var firstCount = first
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptAssocFkBase))
-                .Subject;
+            var firstCount = SingleCount<TptAssocFkBase>(first);
             firstCount.BlockedCount.Should().Be(1);
             firstCount.Affected.Should().Be(1);
             firstCount.RetainedCount.Should().Be(1);
-            (
-                await ReadRemainingIdsAsync(
-                    tptAssocHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_tpt_assoc_bases"
-                )
-            )
-                .Should()
-                .Equal(1, 2);
+            await AssertRemainingIdsAsync(
+                tptAssocHost.Database.AdminConnectionString,
+                "parity_tpt_assoc_bases",
+                1,
+                2
+            );
 
             await ExecuteSqlAsync(
                 tptAssocHost.Database.AdminConnectionString,
@@ -740,10 +624,7 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             second.EntityFailures.Should().BeEmpty();
-            var secondCount = second
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptAssocFkBase))
-                .Subject;
+            var secondCount = SingleCount<TptAssocFkBase>(second);
             secondCount.Affected.Should().Be(1);
             secondCount.BlockedCount.Should().Be(1);
 
@@ -752,10 +633,7 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             third.EntityFailures.Should().BeEmpty();
-            var thirdCount = third
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptAssocFkBase))
-                .Subject;
+            var thirdCount = SingleCount<TptAssocFkBase>(third);
             thirdCount.Affected.Should().Be(1);
             thirdCount.BlockedCount.Should().Be(0);
         }
@@ -765,7 +643,7 @@ public sealed class PurgeSqlParityTests(
             var partLeafFkHost = await CreateHostAsync<PartitionedParityDbContext>(
                 new StaticRuleProvider(("parity-part", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -799,38 +677,15 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             first.EntityFailures.Should().BeEmpty();
-            var firstCount = first
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(PartitionedParityRow))
-                .Subject;
+            var firstCount = SingleCount<PartitionedParityRow>(first);
             firstCount.BlockedCount.Should().Be(1);
             firstCount.Affected.Should().Be(0);
 
-            var ledgerJudge = new LedgerJudge(partLeafFkHost.Database.AdminConnectionString);
-            var judgement = await ledgerJudge.VerifyRunAsync(
-                "public",
-                new ExpectedRetentionRun(
-                    first.SweepId,
-                    TenantId: null,
-                    "sweep",
-                    "completed",
-                    RequireCompletedAt: true,
-                    [
-                        new ExpectedEntitySummary(
-                            _partitionedEntityId.ToString("D", CultureInfo.InvariantCulture),
-                            "parity-part",
-                            "purge",
-                            Affected: 0,
-                            Held: 0,
-                            Blocked: 1,
-                            Deferred: 0,
-                            NullAnchor: 0,
-                            ExpectedRecordKeys: []
-                        ),
-                    ]
-                )
+            await VerifyCompletedLedgerRunAsync(
+                partLeafFkHost.Database.AdminConnectionString,
+                first.SweepId,
+                PurgeSummary(_partitionedEntityId, "parity-part", affected: 0, blocked: 1)
             );
-            judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
 
             await ExecuteSqlAsync(
                 partLeafFkHost.Database.AdminConnectionString,
@@ -841,10 +696,7 @@ public sealed class PurgeSqlParityTests(
                 RetentionSweepRequest.Untenanted(asOf)
             );
             second.EntityFailures.Should().BeEmpty();
-            var secondCount = second
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(PartitionedParityRow))
-                .Subject;
+            var secondCount = SingleCount<PartitionedParityRow>(second);
             secondCount.Affected.Should().Be(1);
             secondCount.BlockedCount.Should().Be(0);
         }
@@ -861,7 +713,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TransitiveCascadeParityDbContext>(
             new StaticRuleProvider(("parity-tc-parent", rule), ("parity-tc-leaf", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TransitiveParent>()
@@ -896,47 +748,17 @@ public sealed class PurgeSqlParityTests(
 
         // Leaf 200 purges first -> parent 2 purges and unmarked middle 20 cascades away.
         // Not-due leaf 100 blocks parent 1 so parent 1 and middle 10 survive untouched.
-        var leafCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TransitiveRetainedLeaf))
-            .Subject;
+        var leafCount = SingleCount<TransitiveRetainedLeaf>(result);
         leafCount.Affected.Should().Be(1);
         leafCount.RetainedCount.Should().Be(1);
 
-        var parentCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TransitiveParent))
-            .Subject;
+        var parentCount = SingleCount<TransitiveParent>(result);
         parentCount.Affected.Should().Be(1);
         parentCount.BlockedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_parents"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_middles"
-            )
-        )
-            .Should()
-            .Equal(10);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_leaves"
-            )
-        )
-            .Should()
-            .Equal(100);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_parents", 1);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_middles", 10);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_leaves", 100);
     }
 
     [Fact]
@@ -949,7 +771,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<IncomingFkParityDbContext>(
             new StaticRuleProvider(("parity-fk-parent", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<FkParentRow>().Add(new FkParentRow { Id = 1, Anchor = dueAnchor });
@@ -959,10 +781,7 @@ public sealed class PurgeSqlParityTests(
         // Run 1: RESTRICT from unmarked child blocks parent.
         var first = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         first.EntityFailures.Should().BeEmpty();
-        var firstCount = first
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(FkParentRow))
-            .Subject;
+        var firstCount = SingleCount<FkParentRow>(first);
         firstCount.BlockedCount.Should().Be(1);
         firstCount.Affected.Should().Be(0);
 
@@ -983,31 +802,12 @@ public sealed class PurgeSqlParityTests(
         // Run 2 immediately observes CASCADE and purges both parent and unmarked child.
         var second = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         second.EntityFailures.Should().BeEmpty();
-        var secondCount = second
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(FkParentRow))
-            .Subject;
+        var secondCount = SingleCount<FkParentRow>(second);
         secondCount.Affected.Should().Be(1);
         secondCount.BlockedCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_fk_parents"
-            )
-        )
-            .Should()
-            .BeEmpty();
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_fk_children"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_fk_parents");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_fk_children");
     }
 
     [Fact]
@@ -1020,7 +820,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<CompositeUniqueFkParityDbContext>(
             new StaticRuleProvider(("parity-uk-parent", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<UniqueKeyParent>()
@@ -1062,22 +862,11 @@ public sealed class PurgeSqlParityTests(
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         result.EntityFailures.Should().BeEmpty();
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(UniqueKeyParent))
-            .Subject;
+        var count = SingleCount<UniqueKeyParent>(result);
         count.Affected.Should().Be(1);
         count.BlockedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_uk_parents"
-            )
-        )
-            .Should()
-            .Equal(2);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_uk_parents", 2);
     }
 
     [Fact]
@@ -1095,7 +884,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-ptph-retained-sub", rule)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<PartialTphParent>()
@@ -1125,31 +914,20 @@ public sealed class PurgeSqlParityTests(
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         result.EntityFailures.Should().BeEmpty();
 
-        var parentCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(PartialTphParent))
-            .Subject;
+        var parentCount = SingleCount<PartialTphParent>(result);
         parentCount.Affected.Should().Be(1);
         parentCount.BlockedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_ptph_parents"
-            )
-        )
-            .Should()
-            .Equal(2);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_ptph_children"
-            )
-        )
-            .Should()
-            .Equal(20);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_ptph_parents",
+            2
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_ptph_children",
+            20
+        );
     }
 
     [Fact]
@@ -1164,7 +942,7 @@ public sealed class PurgeSqlParityTests(
             var plainHost = await CreateHostAsync<IncomingFkParityDbContext>(
                 new StaticRuleProvider(("parity-fk-parent", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -1174,22 +952,17 @@ public sealed class PurgeSqlParityTests(
             plainHost.Context.Set<FkChildRow>().Add(new FkChildRow { Id = 10, ParentId = 1 });
             await plainHost.Context.SaveChangesAsync();
 
-            var holdOutcome = await plainHost.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(Guid.Parse("d5000000-0000-0000-0000-000000000007"), null, 1),
-                    "held and blocked plain"
-                )
+            await PlaceHoldAsync(
+                plainHost.Holds,
+                Guid.Parse("d5000000-0000-0000-0000-000000000007"),
+                1,
+                "held and blocked plain"
             );
-            holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
 
             var result = await plainHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
             result.EntityFailures.Should().BeEmpty();
 
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(FkParentRow))
-                .Subject;
+            var count = SingleCount<FkParentRow>(result);
             count.HeldCount.Should().Be(1);
             count.BlockedCount.Should().Be(0);
             count.Affected.Should().Be(0);
@@ -1200,7 +973,7 @@ public sealed class PurgeSqlParityTests(
             var tptHost = await CreateHostAsync<TptExternalFkParityDbContext>(
                 new StaticRuleProvider(("parity-tpt-ext-base", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -1212,22 +985,17 @@ public sealed class PurgeSqlParityTests(
                 .Add(new TptExternalReferrer { Id = 10, TargetId = 1 });
             await tptHost.Context.SaveChangesAsync();
 
-            var holdOutcome = await tptHost.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(Guid.Parse("d5000000-0000-0000-0000-000000000014"), null, 1),
-                    "held and blocked tpt"
-                )
+            await PlaceHoldAsync(
+                tptHost.Holds,
+                Guid.Parse("d5000000-0000-0000-0000-000000000014"),
+                1,
+                "held and blocked tpt"
             );
-            holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
 
             var result = await tptHost.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
             result.EntityFailures.Should().BeEmpty();
 
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptExtFkBase))
-                .Subject;
+            var count = SingleCount<TptExtFkBase>(result);
             count.HeldCount.Should().Be(1);
             count.BlockedCount.Should().Be(0);
             count.Affected.Should().Be(0);
@@ -1243,7 +1011,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<ConcurrentFkParityDbContext>(
             new StaticRuleProvider(("parity-conc-parent", rule), ("parity-conc-child", rule)),
             options => options.SingleTenant().BatchSize(1),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         // Prime readiness before driving deterministic interleavings.
@@ -1262,57 +1030,38 @@ public sealed class PurgeSqlParityTests(
             """
         );
 
-        await using (var insertConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await insertConn.OpenAsync();
-            await using var insertTx = await insertConn.BeginTransactionAsync();
-            await using (
-                var insertCmd = new NpgsqlCommand(
-                    """
-                    INSERT INTO public.parity_conc_children ("Id", "ParentId", "Anchor")
-                    VALUES (101, 1, '2026-06-28T00:00:00Z');
-                    """,
-                    insertConn,
-                    insertTx
-                )
+        await using (
+            var insertTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                """
+                INSERT INTO public.parity_conc_children ("Id", "ParentId", "Anchor")
+                VALUES (101, 1, '2026-06-28T00:00:00Z');
+                """
             )
-            {
-                await insertCmd.ExecuteNonQueryAsync();
-            }
-
+        )
+        {
             await using var sweepScope = host.Provider.CreateAsyncScope();
             var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
             var phase1Result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
             phase1Result.EntityFailures.Should().BeEmpty();
 
-            var phase1ParentCount = phase1Result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(ConcurrentFkParent))
-                .Subject;
+            var phase1ParentCount = SingleCount<ConcurrentFkParent>(phase1Result);
             phase1ParentCount.Affected.Should().Be(0);
             phase1ParentCount.SkippedCount.Should().Be(1);
 
             await insertTx.CommitAsync();
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_conc_parents"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_conc_children"
-            )
-        )
-            .Should()
-            .Equal(101);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_conc_parents",
+            1
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_conc_children",
+            101
+        );
 
         // Phase 2: Gate Statement 2 after Statement 1 locks the parent FOR UPDATE, wait via
         // pg_locks until the concurrent child INSERT blocks on that parent lock, then release
@@ -1328,170 +1077,58 @@ public sealed class PurgeSqlParityTests(
         );
 
         const long advisoryLockKey = 99887771;
-        await ExecuteSqlAsync(
+        await InstallRlsAdvisoryGateAsync(
             host.Database.AdminConnectionString,
-            $"""
-            CREATE OR REPLACE FUNCTION public.parity_conc_stmt2_gate()
-            RETURNS boolean
-            LANGUAGE plpgsql
-            AS $$
-            BEGIN
-                IF current_query() LIKE '%__cohort_is_blocked%'
-                   AND COALESCE(current_setting('cohort_test.conc_stmt2_gated', true), '') <> '1' THEN
-                    PERFORM set_config('cohort_test.conc_stmt2_gated', '1', true);
-                    PERFORM pg_advisory_lock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                    PERFORM pg_advisory_unlock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                END IF;
-                RETURN true;
-            END;
-            $$;
+            "parity_conc_parents",
+            "parity_conc_stmt2_gate",
+            "cohort_test.conc_stmt2_gated",
+            "%__cohort_is_blocked%",
+            "parity_conc",
+            advisoryLockKey
+        );
 
-            ALTER TABLE public.parity_conc_parents ENABLE ROW LEVEL SECURITY;
-            ALTER TABLE public.parity_conc_parents FORCE ROW LEVEL SECURITY;
-            CREATE POLICY parity_conc_all ON public.parity_conc_parents
-                FOR ALL USING (true) WITH CHECK (true);
-            CREATE POLICY parity_conc_select ON public.parity_conc_parents
-                AS RESTRICTIVE FOR SELECT USING (public.parity_conc_stmt2_gate());
+        await using var gateTx = await OpenLockTransactionAsync(
+            host.Database.AdminConnectionString,
+            $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});"
+        );
+
+        var purgeTask = StartSweepInNewScope(host, asOf);
+
+        await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
+            host.Database.AdminConnectionString,
+            advisoryLockKey
+        );
+        purgeTask.IsCompleted.Should().BeFalse("Statement 2 must pause on the advisory gate");
+
+        var insertTask = StartConcurrentInsertAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_conc_children ("Id", "ParentId", "Anchor")
+            VALUES (201, 2, '2026-06-28T00:00:00Z');
             """
         );
 
-        await using var gateConn = new NpgsqlConnection(host.Database.AdminConnectionString);
-        await gateConn.OpenAsync();
-        await using var gateTx = await gateConn.BeginTransactionAsync();
-        await using (
-            var holdGateCmd = new NpgsqlCommand(
-                $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});",
-                gateConn,
-                gateTx
-            )
-        )
-        {
-            await holdGateCmd.ExecuteNonQueryAsync();
-        }
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            host.Database.AdminConnectionString,
+            querySubstring: "parity_conc_children"
+        );
+        insertTask
+            .IsCompleted.Should()
+            .BeFalse("concurrent child INSERT must block on Statement 1's FOR UPDATE lock");
 
-        var purgeTask = Task.Run(async () =>
-        {
-            await using var sweepScope = host.Provider.CreateAsyncScope();
-            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-        });
+        await gateTx.CommitAsync();
 
-        await using (var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await monitorConn.OpenAsync();
-            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (!purgeTask.IsCompleted)
-            {
-                await using var checkCmd = new NpgsqlCommand(
-                    $"""
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks
-                        WHERE locktype = 'advisory'
-                          AND objid = {advisoryLockKey.ToString(CultureInfo.InvariantCulture)}
-                          AND NOT granted
-                    );
-                    """,
-                    monitorConn
-                );
-                var isWaiting = (bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!;
-                if (isWaiting)
-                {
-                    break;
-                }
+        var phase2Result = await purgeTask;
+        var insertOutcome = await insertTask;
 
-                await Task.Yield();
-            }
+        phase2Result.EntityFailures.Should().BeEmpty();
+        var phase2ParentCount = SingleCount<ConcurrentFkParent>(phase2Result);
+        phase2ParentCount.Affected.Should().Be(1);
+        insertOutcome.Inserted.Should().BeFalse();
+        insertOutcome.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
 
-            purgeTask.IsCompleted.Should().BeFalse("Statement 2 must pause on the advisory gate");
-
-            var insertTask = Task.Run(async () =>
-            {
-                await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
-                await conn.OpenAsync();
-                try
-                {
-                    await using var cmd = new NpgsqlCommand(
-                        """
-                        INSERT INTO public.parity_conc_children ("Id", "ParentId", "Anchor")
-                        VALUES (201, 2, '2026-06-28T00:00:00Z');
-                        """,
-                        conn
-                    );
-                    await cmd.ExecuteNonQueryAsync();
-                    return (Inserted: true, SqlState: (string?)null);
-                }
-                catch (PostgresException ex)
-                {
-                    return (Inserted: false, SqlState: (string?)ex.SqlState);
-                }
-            });
-
-            var insertBlockedOnParent = false;
-            while (!insertTask.IsCompleted)
-            {
-                await using var checkInsertCmd = new NpgsqlCommand(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks l
-                        JOIN pg_stat_activity a ON a.pid = l.pid
-                        WHERE NOT l.granted
-                          AND a.query LIKE '%parity_conc_children%'
-                    );
-                    """,
-                    monitorConn
-                );
-                if ((bool)(await checkInsertCmd.ExecuteScalarAsync(waitCts.Token))!)
-                {
-                    insertBlockedOnParent = true;
-                    break;
-                }
-
-                await Task.Yield();
-            }
-
-            insertBlockedOnParent
-                .Should()
-                .BeTrue("concurrent child INSERT must block on Statement 1's FOR UPDATE lock");
-
-            await gateTx.CommitAsync();
-
-            var phase2Result = await purgeTask;
-            var insertOutcome = await insertTask;
-
-            phase2Result.EntityFailures.Should().BeEmpty();
-            var phase2ParentCount = phase2Result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(ConcurrentFkParent))
-                .Subject;
-            phase2ParentCount.Affected.Should().Be(1);
-            insertOutcome.Inserted.Should().BeFalse();
-            insertOutcome.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
-        }
-
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_conc_parents"
-            )
-        )
-            .Should()
-            .BeEmpty();
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_conc_children"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_conc_parents");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_conc_children");
     }
 
     [Fact]
@@ -1503,7 +1140,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TpcParityDbContext>(
             new StaticRuleProvider(("parity-tpc-base", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         await ExecuteSqlAsync(
@@ -1529,58 +1166,25 @@ public sealed class PurgeSqlParityTests(
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
         result.EntityFailures.Should().BeEmpty();
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TpcParityBase))
-            .Subject;
+        var count = SingleCount<TpcParityBase>(result);
         count.Affected.Should().Be(2);
         count.BlockedCount.Should().Be(2);
         count.HeldCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_alpha"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_beta"
-            )
-        )
-            .Should()
-            .Equal(10);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpc_alpha", 1);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpc_beta", 10);
 
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var judgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                result.SweepId,
-                TenantId: null,
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _tpcBaseEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tpc-base",
-                        "purge",
-                        Affected: 2,
-                        Held: 0,
-                        Blocked: 2,
-                        Deferred: 0,
-                        NullAnchor: 0,
-                        ExpectedRecordKeys: ["2", "11"]
-                    ),
-                ]
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            result.SweepId,
+            PurgeSummary(
+                _tpcBaseEntityId,
+                "parity-tpc-base",
+                affected: 2,
+                blocked: 2,
+                expectedRecordKeys: ["2", "11"]
             )
         );
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
     }
 
     [Fact]
@@ -1592,7 +1196,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
             new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         await ExecuteSqlAsync(
@@ -1613,68 +1217,29 @@ public sealed class PurgeSqlParityTests(
         var run1 = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
         run1.EntityFailures.Should().BeEmpty();
-        var count1 = run1
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
-            .Subject;
+        var count1 = SingleCount<TptParityMarkedChild>(run1);
         count1.Affected.Should().Be(1);
         count1.BlockedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_marked_children"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_bases"
-            )
-        )
-            .Should()
-            .Equal(1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_marked_children",
+            1
+        );
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpt_bases", 1);
 
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var judgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                run1.SweepId,
-                TenantId: null,
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _tptBaseEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tpt-base",
-                        "purge",
-                        Affected: 0,
-                        Held: 0,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 0,
-                        ExpectedRecordKeys: []
-                    ),
-                    new ExpectedEntitySummary(
-                        _tptMarkedChildEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tpt-marked-child",
-                        "purge",
-                        Affected: 1,
-                        Held: 0,
-                        Blocked: 1,
-                        Deferred: 0,
-                        NullAnchor: 0,
-                        ExpectedRecordKeys: ["2"]
-                    ),
-                ]
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            run1.SweepId,
+            PurgeSummary(_tptBaseEntityId, "parity-tpt-base", affected: 0),
+            PurgeSummary(
+                _tptMarkedChildEntityId,
+                "parity-tpt-marked-child",
+                affected: 1,
+                blocked: 1,
+                expectedRecordKeys: ["2"]
             )
         );
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
 
         // Remove the external referrer on the ancestor table; row 1 now purges cleanly.
         await ExecuteSqlAsync(
@@ -1684,30 +1249,14 @@ public sealed class PurgeSqlParityTests(
 
         var run2 = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         run2.EntityFailures.Should().BeEmpty();
-        var count2 = run2
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
-            .Subject;
+        var count2 = SingleCount<TptParityMarkedChild>(run2);
         count2.Affected.Should().Be(1);
         count2.BlockedCount.Should().Be(0);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_marked_children"
-            )
-        )
-            .Should()
-            .BeEmpty();
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_bases"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_marked_children"
+        );
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpt_bases");
     }
 
     [Fact]
@@ -1724,7 +1273,7 @@ public sealed class PurgeSqlParityTests(
             var host = await CreateHostAsync<TransitiveCascadeParityDbContext>(
                 new StaticRuleProvider(("parity-tc-parent", rule), ("parity-tc-leaf", rule)),
                 options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(150)),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -1739,45 +1288,15 @@ public sealed class PurgeSqlParityTests(
                 """
             );
 
-            await using (var lockConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-            {
-                await lockConn.OpenAsync();
-                await using var lockTx = await lockConn.BeginTransactionAsync();
-                await using (
-                    var lockCmd = new NpgsqlCommand(
-                        "SELECT 1 FROM public.parity_tc_middles WHERE \"Id\" = 10 FOR KEY SHARE;",
-                        lockConn,
-                        lockTx
-                    )
-                )
-                {
-                    await lockCmd.ExecuteScalarAsync();
-                }
-
-                var lockedRun = await host.Sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(asOf)
-                );
-                lockedRun.EntityFailures.Should().BeEmpty();
-                var lockedParent = lockedRun
-                    .Counts.Should()
-                    .ContainSingle(c => c.EntityType == typeof(TransitiveParent))
-                    .Subject;
-                lockedParent.DeferredCount.Should().Be(1);
-                lockedParent.BlockedCount.Should().Be(0);
-                lockedParent.Affected.Should().Be(0);
-
-                await lockTx.RollbackAsync();
-            }
-
-            var unlockedRun = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            unlockedRun.EntityFailures.Should().BeEmpty();
-            var unlockedParent = unlockedRun
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TransitiveParent))
-                .Subject;
-            unlockedParent.DeferredCount.Should().Be(0);
-            unlockedParent.BlockedCount.Should().Be(1);
-            unlockedParent.Affected.Should().Be(0);
+            await AssertPreStatement2LockDeferralAsync<
+                TransitiveCascadeParityDbContext,
+                TransitiveParent
+            >(
+                host,
+                asOf,
+                "SELECT 1 FROM public.parity_tc_middles WHERE \"Id\" = 10 FOR KEY SHARE;",
+                assertAffectedZero: true
+            );
         }
 
         // 2. TPT OwnedDescendantTables lock (ExecuteTptBatchAsync):
@@ -1787,7 +1306,7 @@ public sealed class PurgeSqlParityTests(
             var host = await CreateHostAsync<TptExternalFkParityDbContext>(
                 new StaticRuleProvider(("parity-tpt-ext-base", rule)),
                 options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(150)),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -1802,45 +1321,12 @@ public sealed class PurgeSqlParityTests(
                 """
             );
 
-            await using (var lockConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-            {
-                await lockConn.OpenAsync();
-                await using var lockTx = await lockConn.BeginTransactionAsync();
-                await using (
-                    var lockCmd = new NpgsqlCommand(
-                        "SELECT 1 FROM public.parity_tpt_ext_derived WHERE \"Id\" = 1 FOR KEY SHARE;",
-                        lockConn,
-                        lockTx
-                    )
-                )
-                {
-                    await lockCmd.ExecuteScalarAsync();
-                }
-
-                var lockedRun = await host.Sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(asOf)
-                );
-                lockedRun.EntityFailures.Should().BeEmpty();
-                var lockedCount = lockedRun
-                    .Counts.Should()
-                    .ContainSingle(c => c.EntityType == typeof(TptExtFkBase))
-                    .Subject;
-                lockedCount.DeferredCount.Should().Be(1);
-                lockedCount.BlockedCount.Should().Be(0);
-                lockedCount.Affected.Should().Be(0);
-
-                await lockTx.RollbackAsync();
-            }
-
-            var unlockedRun = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            unlockedRun.EntityFailures.Should().BeEmpty();
-            var unlockedCount = unlockedRun
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptExtFkBase))
-                .Subject;
-            unlockedCount.DeferredCount.Should().Be(0);
-            unlockedCount.BlockedCount.Should().Be(1);
-            unlockedCount.Affected.Should().Be(0);
+            await AssertPreStatement2LockDeferralAsync<TptExternalFkParityDbContext, TptExtFkBase>(
+                host,
+                asOf,
+                "SELECT 1 FROM public.parity_tpt_ext_derived WHERE \"Id\" = 1 FOR KEY SHARE;",
+                assertAffectedZero: true
+            );
         }
 
         // 3. TPT multi-hop intermediate locks across owning, ancestor, and owned descendant
@@ -1852,7 +1338,7 @@ public sealed class PurgeSqlParityTests(
                     ("parity-tpt-marked-child", rule)
                 ),
                 options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(150)),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -1889,46 +1375,11 @@ public sealed class PurgeSqlParityTests(
                 """
             );
 
-            await using (
-                var lockConn = new NpgsqlConnection(baseHost.Database.AdminConnectionString)
-            )
-            {
-                await lockConn.OpenAsync();
-                await using var lockTx = await lockConn.BeginTransactionAsync();
-                await using (
-                    var lockCmd = new NpgsqlCommand(
-                        "SELECT 1 FROM public.parity_tpt_own_mid WHERE \"Id\" = 10 FOR KEY SHARE;",
-                        lockConn,
-                        lockTx
-                    )
-                )
-                {
-                    await lockCmd.ExecuteScalarAsync();
-                }
-
-                var lockedRun = await baseHost.Sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(asOf)
-                );
-                lockedRun.EntityFailures.Should().BeEmpty();
-                var lockedCount = lockedRun
-                    .Counts.Should()
-                    .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                    .Subject;
-                lockedCount.DeferredCount.Should().Be(1);
-                lockedCount.BlockedCount.Should().Be(0);
-
-                await lockTx.RollbackAsync();
-            }
-
-            var ownUnlocked = await baseHost.Sweep.ExecuteAsync(
-                RetentionSweepRequest.Untenanted(asOf)
+            await AssertPreStatement2LockDeferralAsync<TptDualMarkedParityDbContext, TptParityBase>(
+                baseHost,
+                asOf,
+                "SELECT 1 FROM public.parity_tpt_own_mid WHERE \"Id\" = 10 FOR KEY SHARE;"
             );
-            var ownCount = ownUnlocked
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                .Subject;
-            ownCount.DeferredCount.Should().Be(0);
-            ownCount.BlockedCount.Should().Be(1);
 
             // 3b. Multi-hop path targeting TPT owned descendant table
             //     (parity_tpt_unmarked_children).
@@ -1946,46 +1397,11 @@ public sealed class PurgeSqlParityTests(
                 """
             );
 
-            await using (
-                var lockConn = new NpgsqlConnection(baseHost.Database.AdminConnectionString)
-            )
-            {
-                await lockConn.OpenAsync();
-                await using var lockTx = await lockConn.BeginTransactionAsync();
-                await using (
-                    var lockCmd = new NpgsqlCommand(
-                        "SELECT 1 FROM public.parity_tpt_desc_mid WHERE \"Id\" = 30 FOR KEY SHARE;",
-                        lockConn,
-                        lockTx
-                    )
-                )
-                {
-                    await lockCmd.ExecuteScalarAsync();
-                }
-
-                var lockedRun = await baseHost.Sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(asOf)
-                );
-                lockedRun.EntityFailures.Should().BeEmpty();
-                var lockedCount = lockedRun
-                    .Counts.Should()
-                    .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                    .Subject;
-                lockedCount.DeferredCount.Should().Be(1);
-                lockedCount.BlockedCount.Should().Be(0);
-
-                await lockTx.RollbackAsync();
-            }
-
-            var descUnlocked = await baseHost.Sweep.ExecuteAsync(
-                RetentionSweepRequest.Untenanted(asOf)
+            await AssertPreStatement2LockDeferralAsync<TptDualMarkedParityDbContext, TptParityBase>(
+                baseHost,
+                asOf,
+                "SELECT 1 FROM public.parity_tpt_desc_mid WHERE \"Id\" = 30 FOR KEY SHARE;"
             );
-            var descCount = descUnlocked
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                .Subject;
-            descCount.DeferredCount.Should().Be(0);
-            descCount.BlockedCount.Should().Be(1);
         }
 
         // 3c. Multi-hop path targeting TPT ancestor table (parity_tpt_bases when sweeping
@@ -1997,7 +1413,7 @@ public sealed class PurgeSqlParityTests(
                     ("parity-tpt-marked-child", rule)
                 ),
                 options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(150)),
-                clock: new FixedTimeProvider(asOf)
+                clock: new FakeTimeProvider(asOf)
             )
         )
         {
@@ -2020,46 +1436,14 @@ public sealed class PurgeSqlParityTests(
                 """
             );
 
-            await using (
-                var lockConn = new NpgsqlConnection(childHost.Database.AdminConnectionString)
-            )
-            {
-                await lockConn.OpenAsync();
-                await using var lockTx = await lockConn.BeginTransactionAsync();
-                await using (
-                    var lockCmd = new NpgsqlCommand(
-                        "SELECT 1 FROM public.parity_tpt_anc_mid WHERE \"Id\" = 20 FOR KEY SHARE;",
-                        lockConn,
-                        lockTx
-                    )
-                )
-                {
-                    await lockCmd.ExecuteScalarAsync();
-                }
-
-                var lockedRun = await childHost.Sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(asOf)
-                );
-                lockedRun.EntityFailures.Should().BeEmpty();
-                var lockedCount = lockedRun
-                    .Counts.Should()
-                    .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
-                    .Subject;
-                lockedCount.DeferredCount.Should().Be(1);
-                lockedCount.BlockedCount.Should().Be(0);
-
-                await lockTx.RollbackAsync();
-            }
-
-            var ancUnlocked = await childHost.Sweep.ExecuteAsync(
-                RetentionSweepRequest.Untenanted(asOf)
+            await AssertPreStatement2LockDeferralAsync<
+                TptDualMarkedParityDbContext,
+                TptParityMarkedChild
+            >(
+                childHost,
+                asOf,
+                "SELECT 1 FROM public.parity_tpt_anc_mid WHERE \"Id\" = 20 FOR KEY SHARE;"
             );
-            var ancCount = ancUnlocked
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
-                .Subject;
-            ancCount.DeferredCount.Should().Be(0);
-            ancCount.BlockedCount.Should().Be(1);
         }
     }
 
@@ -2072,7 +1456,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TransitiveCascadeParityDbContext>(
             new StaticRuleProvider(("parity-tc-parent", rule), ("parity-tc-leaf", rule)),
             options => options.SingleTenant().BatchSize(1),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         // Prime readiness before driving deterministic interleavings.
@@ -2095,105 +1479,38 @@ public sealed class PurgeSqlParityTests(
             """
         );
 
-        await using (var insertConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        await using (
+            var insertTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                """
+                INSERT INTO public.parity_tc_leaves ("Id", "MiddleId", "Anchor")
+                VALUES (100, 10, '2026-06-28T00:00:00Z');
+                """
+            )
+        )
         {
-            await insertConn.OpenAsync();
-            await using var insertTx = await insertConn.BeginTransactionAsync();
-            await using (
-                var insertCmd = new NpgsqlCommand(
-                    """
-                    INSERT INTO public.parity_tc_leaves ("Id", "MiddleId", "Anchor")
-                    VALUES (100, 10, '2026-06-28T00:00:00Z');
-                    """,
-                    insertConn,
-                    insertTx
-                )
-            )
-            {
-                await insertCmd.ExecuteNonQueryAsync();
-            }
+            var phase1PurgeTask = StartSweepInNewScope(host, asOf);
 
-            var phase1PurgeTask = Task.Run(async () =>
-            {
-                await using var sweepScope = host.Provider.CreateAsyncScope();
-                var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            });
-
-            var waitedOnIntermediateLock = false;
-            await using (
-                var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString)
-            )
-            {
-                await monitorConn.OpenAsync();
-                using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                while (!phase1PurgeTask.IsCompleted)
-                {
-                    await using var checkCmd = new NpgsqlCommand(
-                        """
-                        SELECT EXISTS (
-                            SELECT 1
-                            FROM pg_locks l
-                            JOIN pg_stat_activity a ON a.pid = l.pid
-                            WHERE NOT l.granted
-                              AND a.query LIKE '%FOR UPDATE OF h0%'
-                        );
-                        """,
-                        monitorConn
-                    );
-                    if ((bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!)
-                    {
-                        waitedOnIntermediateLock = true;
-                        break;
-                    }
-
-                    await Task.Yield();
-                }
-            }
-
-            waitedOnIntermediateLock
-                .Should()
-                .BeTrue("purge must block on BuildIntermediateLockStatements's FOR UPDATE OF h0");
+            await PgLockWaiter.WaitForBlockedBackendAsync(
+                host.Database.AdminConnectionString,
+                querySubstring: "FOR UPDATE OF h0"
+            );
+            phase1PurgeTask
+                .IsCompleted.Should()
+                .BeFalse("purge must block on BuildIntermediateLockStatements's FOR UPDATE OF h0");
 
             await insertTx.CommitAsync();
 
             var phase1Result = await phase1PurgeTask;
             phase1Result.EntityFailures.Should().BeEmpty();
-            var phase1ParentCount = phase1Result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TransitiveParent))
-                .Subject;
+            var phase1ParentCount = SingleCount<TransitiveParent>(phase1Result);
             phase1ParentCount.Affected.Should().Be(0);
             phase1ParentCount.BlockedCount.Should().Be(1);
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_parents"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_middles"
-            )
-        )
-            .Should()
-            .Equal(10);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_leaves"
-            )
-        )
-            .Should()
-            .Equal(100);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_parents", 1);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_middles", 10);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_leaves", 100);
 
         // Phase 2: Gate Statement 2 after Statement 1 and BuildIntermediateLockStatements have
         // locked both parent and middle FOR UPDATE; wait until grandchild INSERT blocks on
@@ -2213,180 +1530,59 @@ public sealed class PurgeSqlParityTests(
         );
 
         const long advisoryLockKey = 99887772;
-        await ExecuteSqlAsync(
+        await InstallRlsAdvisoryGateAsync(
             host.Database.AdminConnectionString,
-            $"""
-            CREATE OR REPLACE FUNCTION public.parity_tc_stmt2_gate()
-            RETURNS boolean
-            LANGUAGE plpgsql
-            AS $$
-            BEGIN
-                IF current_query() LIKE '%__cohort_is_blocked%'
-                   AND COALESCE(current_setting('cohort_test.tc_stmt2_gated', true), '') <> '1' THEN
-                    PERFORM set_config('cohort_test.tc_stmt2_gated', '1', true);
-                    PERFORM pg_advisory_lock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                    PERFORM pg_advisory_unlock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                END IF;
-                RETURN true;
-            END;
-            $$;
+            "parity_tc_parents",
+            "parity_tc_stmt2_gate",
+            "cohort_test.tc_stmt2_gated",
+            "%__cohort_is_blocked%",
+            "parity_tc",
+            advisoryLockKey
+        );
 
-            ALTER TABLE public.parity_tc_parents ENABLE ROW LEVEL SECURITY;
-            ALTER TABLE public.parity_tc_parents FORCE ROW LEVEL SECURITY;
-            CREATE POLICY parity_tc_all ON public.parity_tc_parents
-                FOR ALL USING (true) WITH CHECK (true);
-            CREATE POLICY parity_tc_select ON public.parity_tc_parents
-                AS RESTRICTIVE FOR SELECT USING (public.parity_tc_stmt2_gate());
+        await using var gateTx = await OpenLockTransactionAsync(
+            host.Database.AdminConnectionString,
+            $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});"
+        );
+
+        var phase2PurgeTask = StartSweepInNewScope(host, asOf);
+
+        await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
+            host.Database.AdminConnectionString,
+            advisoryLockKey
+        );
+        phase2PurgeTask.IsCompleted.Should().BeFalse("Statement 2 must pause on the advisory gate");
+
+        var insertTask = StartConcurrentInsertAsync(
+            host.Database.AdminConnectionString,
+            """
+            INSERT INTO public.parity_tc_leaves ("Id", "MiddleId", "Anchor")
+            VALUES (200, 20, '2026-06-28T00:00:00Z');
             """
         );
 
-        await using var gateConn = new NpgsqlConnection(host.Database.AdminConnectionString);
-        await gateConn.OpenAsync();
-        await using var gateTx = await gateConn.BeginTransactionAsync();
-        await using (
-            var holdGateCmd = new NpgsqlCommand(
-                $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});",
-                gateConn,
-                gateTx
-            )
-        )
-        {
-            await holdGateCmd.ExecuteNonQueryAsync();
-        }
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            host.Database.AdminConnectionString,
+            querySubstring: "parity_tc_leaves"
+        );
+        insertTask
+            .IsCompleted.Should()
+            .BeFalse("grandchild INSERT must block on middle's FOR UPDATE lock");
 
-        var phase2PurgeTask = Task.Run(async () =>
-        {
-            await using var sweepScope = host.Provider.CreateAsyncScope();
-            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-        });
+        await gateTx.CommitAsync();
 
-        await using (var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await monitorConn.OpenAsync();
-            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (!phase2PurgeTask.IsCompleted)
-            {
-                await using var checkCmd = new NpgsqlCommand(
-                    $"""
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks
-                        WHERE locktype = 'advisory'
-                          AND objid = {advisoryLockKey.ToString(CultureInfo.InvariantCulture)}
-                          AND NOT granted
-                    );
-                    """,
-                    monitorConn
-                );
-                if ((bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!)
-                {
-                    break;
-                }
+        var phase2Result = await phase2PurgeTask;
+        var insertOutcome = await insertTask;
 
-                await Task.Yield();
-            }
+        phase2Result.EntityFailures.Should().BeEmpty();
+        var phase2ParentCount = SingleCount<TransitiveParent>(phase2Result);
+        phase2ParentCount.Affected.Should().Be(1);
+        insertOutcome.Inserted.Should().BeFalse();
+        insertOutcome.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
 
-            phase2PurgeTask
-                .IsCompleted.Should()
-                .BeFalse("Statement 2 must pause on the advisory gate");
-
-            var insertTask = Task.Run(async () =>
-            {
-                await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
-                await conn.OpenAsync();
-                try
-                {
-                    await using var cmd = new NpgsqlCommand(
-                        """
-                        INSERT INTO public.parity_tc_leaves ("Id", "MiddleId", "Anchor")
-                        VALUES (200, 20, '2026-06-28T00:00:00Z');
-                        """,
-                        conn
-                    );
-                    await cmd.ExecuteNonQueryAsync();
-                    return (Inserted: true, SqlState: (string?)null);
-                }
-                catch (PostgresException ex)
-                {
-                    return (Inserted: false, SqlState: (string?)ex.SqlState);
-                }
-            });
-
-            var insertBlockedOnMiddle = false;
-            while (!insertTask.IsCompleted)
-            {
-                await using var checkInsertCmd = new NpgsqlCommand(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks l
-                        JOIN pg_stat_activity a ON a.pid = l.pid
-                        WHERE NOT l.granted
-                          AND a.query LIKE '%parity_tc_leaves%'
-                    );
-                    """,
-                    monitorConn
-                );
-                if ((bool)(await checkInsertCmd.ExecuteScalarAsync(waitCts.Token))!)
-                {
-                    insertBlockedOnMiddle = true;
-                    break;
-                }
-
-                await Task.Yield();
-            }
-
-            insertBlockedOnMiddle
-                .Should()
-                .BeTrue("grandchild INSERT must block on middle's FOR UPDATE lock");
-
-            await gateTx.CommitAsync();
-
-            var phase2Result = await phase2PurgeTask;
-            var insertOutcome = await insertTask;
-
-            phase2Result.EntityFailures.Should().BeEmpty();
-            var phase2ParentCount = phase2Result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TransitiveParent))
-                .Subject;
-            phase2ParentCount.Affected.Should().Be(1);
-            insertOutcome.Inserted.Should().BeFalse();
-            insertOutcome.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
-        }
-
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_parents"
-            )
-        )
-            .Should()
-            .BeEmpty();
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_middles"
-            )
-        )
-            .Should()
-            .BeEmpty();
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tc_leaves"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_parents");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_middles");
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tc_leaves");
     }
 
     [Fact]
@@ -2398,7 +1594,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TptTwoLevelDescendantParityDbContext>(
             new StaticRuleProvider(("parity-tpt-2lvl-base", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         await ExecuteSqlAsync(
@@ -2423,79 +1619,37 @@ public sealed class PurgeSqlParityTests(
         // parity_tpt_2lvl_mids while leaving parity_tpt_2lvl_bases unlocked) plus an external
         // RESTRICT referrer on the leaf. The sweep must lock parity_tpt_2lvl_mids FOR UPDATE
         // before parity_tpt_2lvl_leaves, block on this tx, and after commit observe the referrer.
-        await using (var insertConn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        await using (
+            var insertTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                """
+                INSERT INTO public.parity_tpt_2lvl_leaves ("Id", "LeafTag")
+                VALUES (1, 'leaf');
+                INSERT INTO public.parity_tpt_2lvl_leaf_refs ("Id", "LeafId")
+                VALUES (10, 1);
+                """
+            )
+        )
         {
-            await insertConn.OpenAsync();
-            await using var insertTx = await insertConn.BeginTransactionAsync();
-            await using (
-                var insertCmd = new NpgsqlCommand(
-                    """
-                    INSERT INTO public.parity_tpt_2lvl_leaves ("Id", "LeafTag")
-                    VALUES (1, 'leaf');
-                    INSERT INTO public.parity_tpt_2lvl_leaf_refs ("Id", "LeafId")
-                    VALUES (10, 1);
-                    """,
-                    insertConn,
-                    insertTx
-                )
-            )
-            {
-                await insertCmd.ExecuteNonQueryAsync();
-            }
+            var purgeTask = StartSweepInNewScope(host, asOf);
 
-            var purgeTask = Task.Run(async () =>
-            {
-                await using var sweepScope = host.Provider.CreateAsyncScope();
-                var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-                return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            });
-
-            var waitedOnIntermediateDescendant = false;
-            await using (
-                var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString)
-            )
-            {
-                await monitorConn.OpenAsync();
-                using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                while (!purgeTask.IsCompleted)
-                {
-                    await using var checkCmd = new NpgsqlCommand(
-                        """
-                        SELECT EXISTS (
-                            SELECT 1
-                            FROM pg_locks l
-                            JOIN pg_stat_activity a ON a.pid = l.pid
-                            WHERE NOT l.granted
-                              AND a.query LIKE '%parity_tpt_2lvl_mids%'
-                              AND a.query LIKE '%FOR UPDATE OF d%'
-                        );
-                        """,
-                        monitorConn
-                    );
-                    if ((bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!)
-                    {
-                        waitedOnIntermediateDescendant = true;
-                        break;
-                    }
-
-                    await Task.Yield();
-                }
-            }
-
-            waitedOnIntermediateDescendant
+            var blockedQuery = await PgLockWaiter.WaitForBlockedQueryAsync(
+                host.Database.AdminConnectionString
+            );
+            blockedQuery
                 .Should()
-                .BeTrue(
+                .Contain(
+                    "parity_tpt_2lvl_mids",
                     "TPT pre-classify locking must lock intermediate owned descendant mids first"
-                );
+                )
+                .And.Contain("FOR UPDATE OF d");
+            purgeTask.IsCompleted.Should().BeFalse();
 
             await insertTx.CommitAsync();
 
             var blockedResult = await purgeTask;
             blockedResult.EntityFailures.Should().BeEmpty();
-            var blockedCount = blockedResult
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptTwoLevelBase))
-                .Subject;
+            var blockedCount = SingleCount<TptTwoLevelBase>(blockedResult);
             blockedCount.Affected.Should().Be(0);
             blockedCount.BlockedCount.Should().Be(1);
         }
@@ -2507,10 +1661,7 @@ public sealed class PurgeSqlParityTests(
 
         var purgeResult = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
         purgeResult.EntityFailures.Should().BeEmpty();
-        var purgeCount = purgeResult
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TptTwoLevelBase))
-            .Subject;
+        var purgeCount = SingleCount<TptTwoLevelBase>(purgeResult);
         purgeCount.Affected.Should().Be(1);
         purgeCount.BlockedCount.Should().Be(0);
     }
@@ -2524,7 +1675,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<PartitionedParityDbContext>(
             new StaticRuleProvider(("parity-part", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         await ExecuteSqlAsync(
@@ -2561,31 +1712,19 @@ public sealed class PurgeSqlParityTests(
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
         result.EntityFailures.Should().BeEmpty();
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(PartitionedParityRow))
-            .Subject;
+        var count = SingleCount<PartitionedParityRow>(result);
         count.BlockedCount.Should().Be(1);
         count.Affected.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_partitioned_rows_2025"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_partitioned_rows_2026"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_partitioned_rows_2025",
+            1
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_partitioned_rows_2026"
+        );
     }
 
     [Fact]
@@ -2597,7 +1736,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<PartitionedParityDbContext>(
             new StaticRuleProvider(("parity-part", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         await ExecuteSqlAsync(
@@ -2667,22 +1806,19 @@ public sealed class PurgeSqlParityTests(
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(PartitionedParityRow))
-            .Subject;
+        var count = SingleCount<PartitionedParityRow>(result);
         count.Affected.Should().Be(2);
         count.HeldCount.Should().Be(1);
         count.RetainedCount.Should().Be(1);
         count.SkippedCount.Should().Be(0);
         count.DeferredCount.Should().Be(0);
 
-        var remainingIds = await ReadRemainingIdsAsync(
+        await AssertRemainingIdsAsync(
             host.Database.AdminConnectionString,
-            "public",
-            "parity_partitioned_rows"
+            "parity_partitioned_rows",
+            2,
+            4
         );
-        remainingIds.Should().Equal(2, 4);
     }
 
     [Fact]
@@ -2696,7 +1832,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TpcParityDbContext>(
             new StaticRuleProvider(("parity-tpc-base", rule)),
             options => options.SingleTenant().BatchSize(2),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TpcParityAlpha>()
@@ -2755,35 +1891,12 @@ public sealed class PurgeSqlParityTests(
             ]);
         await host.Context.SaveChangesAsync();
 
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tpcBaseEntityId, null, 2),
-                    "hold alpha row"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tpcBaseEntityId, null, 12),
-                    "hold beta row"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
+        await PlaceHoldAsync(host.Holds, _tpcBaseEntityId, 2, "hold alpha row");
+        await PlaceHoldAsync(host.Holds, _tpcBaseEntityId, 12, "hold beta row");
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TpcParityBase))
-            .Subject;
+        var count = SingleCount<TpcParityBase>(result);
         count.Affected.Should().Be(2);
         count.HeldCount.Should().Be(2);
         count.NullAnchorCount.Should().Be(2);
@@ -2791,50 +1904,33 @@ public sealed class PurgeSqlParityTests(
         count.SkippedCount.Should().Be(0);
         count.DeferredCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_alpha"
-            )
-        )
-            .Should()
-            .Equal(2, 3, 4);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_beta"
-            )
-        )
-            .Should()
-            .Equal(12, 13, 14);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpc_alpha",
+            2,
+            3,
+            4
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpc_beta",
+            12,
+            13,
+            14
+        );
 
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var judgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                result.SweepId,
-                TenantId: null,
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _tpcBaseEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tpc-base",
-                        "purge",
-                        Affected: 2,
-                        Held: 2,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 2,
-                        ExpectedRecordKeys: ["1", "11"]
-                    ),
-                ]
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            result.SweepId,
+            PurgeSummary(
+                _tpcBaseEntityId,
+                "parity-tpc-base",
+                affected: 2,
+                held: 2,
+                nullAnchor: 2,
+                expectedRecordKeys: ["1", "11"]
             )
         );
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
     }
 
     [Fact]
@@ -2847,7 +1943,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TpcParityDbContext>(
             new StaticRuleProvider(("parity-tpc-base", rule)),
             options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TpcParityAlpha>()
@@ -2873,50 +1969,23 @@ public sealed class PurgeSqlParityTests(
         // Prime readiness before locking parity_tpc_alpha.
         await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
 
-        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await blockerConn.OpenAsync();
-            await using var blockerTx = await blockerConn.BeginTransactionAsync();
-            await using (
-                var lockCmd = new NpgsqlCommand(
-                    "LOCK TABLE public.parity_tpc_alpha IN ACCESS EXCLUSIVE MODE;",
-                    blockerConn,
-                    blockerTx
-                )
+        await using (
+            var blockerTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                "LOCK TABLE public.parity_tpc_alpha IN ACCESS EXCLUSIVE MODE;"
             )
-            {
-                await lockCmd.ExecuteNonQueryAsync();
-            }
-
+        )
+        {
             var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TpcParityBase))
-                .Subject;
+            var count = SingleCount<TpcParityBase>(result);
             count.DeferredCount.Should().Be(1);
             count.Affected.Should().Be(1);
 
             await blockerTx.RollbackAsync();
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_alpha"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_beta"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpc_alpha", 1);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpc_beta");
     }
 
     [Fact]
@@ -2930,7 +1999,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
             new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", rule)),
             options => options.SingleTenant().BatchSize(2),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         // Enforce RESTRICT on both TPT inheritance FKs so deleting parent before child fails with
@@ -2995,89 +2064,54 @@ public sealed class PurgeSqlParityTests(
         await host.Context.SaveChangesAsync();
 
         // Place holds under each row's owning entity id.
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tptBaseEntityId, null, 2),
-                    "hold base row"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tptBaseEntityId, null, 5),
-                    "hold unmarked child under base"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tptMarkedChildEntityId, null, 11),
-                    "hold marked child under subtype"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
+        await PlaceHoldAsync(host.Holds, _tptBaseEntityId, 2, "hold base row");
+        await PlaceHoldAsync(host.Holds, _tptBaseEntityId, 5, "hold unmarked child under base");
+        await PlaceHoldAsync(
+            host.Holds,
+            _tptMarkedChildEntityId,
+            11,
+            "hold marked child under subtype"
+        );
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-            .Subject;
+        var baseCount = SingleCount<TptParityBase>(result);
         baseCount.Affected.Should().Be(2);
         baseCount.HeldCount.Should().Be(2);
         baseCount.NullAnchorCount.Should().Be(1);
         baseCount.RetainedCount.Should().Be(1);
         baseCount.DeferredCount.Should().Be(0);
 
-        var markedCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TptParityMarkedChild))
-            .Subject;
+        var markedCount = SingleCount<TptParityMarkedChild>(result);
         markedCount.Affected.Should().Be(1);
         markedCount.HeldCount.Should().Be(1);
         markedCount.NullAnchorCount.Should().Be(1);
         markedCount.RetainedCount.Should().Be(1);
         markedCount.DeferredCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_bases"
-            )
-        )
-            .Should()
-            .Equal(2, 3, 5, 6, 11, 12, 13);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_unmarked_children"
-            )
-        )
-            .Should()
-            .Equal(5);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_marked_children"
-            )
-        )
-            .Should()
-            .Equal(11, 12, 13);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_bases",
+            2,
+            3,
+            5,
+            6,
+            11,
+            12,
+            13
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_unmarked_children",
+            5
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_marked_children",
+            11,
+            12,
+            13
+        );
     }
 
     [Fact]
@@ -3091,7 +2125,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TphDualMarkedParityDbContext>(
             new StaticRuleProvider(("parity-tph-dual-base", rule), ("parity-tph-dual-child", rule)),
             options => options.SingleTenant().BatchSize(2),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TphDualParityBase>()
@@ -3138,35 +2172,12 @@ public sealed class PurgeSqlParityTests(
             ]);
         await host.Context.SaveChangesAsync();
 
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tphDualBaseEntityId, null, 2),
-                    "hold base row"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
-        (
-            await host.Holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_tphDualChildEntityId, null, 11),
-                    "hold marked child row"
-                )
-            )
-        )
-            .Should()
-            .Be(PlaceHoldOutcome.Placed);
+        await PlaceHoldAsync(host.Holds, _tphDualBaseEntityId, 2, "hold base row");
+        await PlaceHoldAsync(host.Holds, _tphDualChildEntityId, 11, "hold marked child row");
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphDualParityBase))
-            .Subject;
+        var baseCount = SingleCount<TphDualParityBase>(result);
         baseCount.Affected.Should().Be(2);
         baseCount.HeldCount.Should().Be(1);
         baseCount.NullAnchorCount.Should().Be(1);
@@ -3174,10 +2185,7 @@ public sealed class PurgeSqlParityTests(
         baseCount.SkippedCount.Should().Be(0);
         baseCount.DeferredCount.Should().Be(0);
 
-        var childCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphDualParityMarkedChild))
-            .Subject;
+        var childCount = SingleCount<TphDualParityMarkedChild>(result);
         childCount.Affected.Should().Be(1);
         childCount.HeldCount.Should().Be(1);
         childCount.NullAnchorCount.Should().Be(1);
@@ -3185,52 +2193,37 @@ public sealed class PurgeSqlParityTests(
         childCount.SkippedCount.Should().Be(0);
         childCount.DeferredCount.Should().Be(0);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tph_dual_rows"
-            )
-        )
-            .Should()
-            .Equal(2, 3, 5, 11, 12, 13);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tph_dual_rows",
+            2,
+            3,
+            5,
+            11,
+            12,
+            13
+        );
 
-        var ledgerJudge = new LedgerJudge(host.Database.AdminConnectionString);
-        var judgement = await ledgerJudge.VerifyRunAsync(
-            "public",
-            new ExpectedRetentionRun(
-                result.SweepId,
-                TenantId: null,
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                [
-                    new ExpectedEntitySummary(
-                        _tphDualBaseEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tph-dual-base",
-                        "purge",
-                        Affected: 2,
-                        Held: 1,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 1,
-                        ExpectedRecordKeys: ["1", "4"]
-                    ),
-                    new ExpectedEntitySummary(
-                        _tphDualChildEntityId.ToString("D", CultureInfo.InvariantCulture),
-                        "parity-tph-dual-child",
-                        "purge",
-                        Affected: 1,
-                        Held: 1,
-                        Blocked: 0,
-                        Deferred: 0,
-                        NullAnchor: 1,
-                        ExpectedRecordKeys: ["10"]
-                    ),
-                ]
+        await VerifyCompletedLedgerRunAsync(
+            host.Database.AdminConnectionString,
+            result.SweepId,
+            PurgeSummary(
+                _tphDualBaseEntityId,
+                "parity-tph-dual-base",
+                affected: 2,
+                held: 1,
+                nullAnchor: 1,
+                expectedRecordKeys: ["1", "4"]
+            ),
+            PurgeSummary(
+                _tphDualChildEntityId,
+                "parity-tph-dual-child",
+                affected: 1,
+                held: 1,
+                nullAnchor: 1,
+                expectedRecordKeys: ["10"]
             )
         );
-        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
     }
 
     [Fact]
@@ -3247,7 +2240,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-tph-nodisc-child", rule)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TphNoDiscEmptyChild>()
@@ -3259,32 +2252,22 @@ public sealed class PurgeSqlParityTests(
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphNoDiscEmptyBase))
-            .Subject;
+        var baseCount = SingleCount<TphNoDiscEmptyBase>(result);
         baseCount.Affected.Should().Be(0);
         baseCount.HeldCount.Should().Be(0);
         baseCount.NullAnchorCount.Should().Be(0);
         baseCount.RetainedCount.Should().Be(0);
         baseCount.DeferredCount.Should().Be(0);
 
-        var childCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphNoDiscEmptyChild))
-            .Subject;
+        var childCount = SingleCount<TphNoDiscEmptyChild>(result);
         childCount.Affected.Should().Be(1);
         childCount.RetainedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tph_nodisc_rows"
-            )
-        )
-            .Should()
-            .Equal(2);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tph_nodisc_rows",
+            2
+        );
     }
 
     [Fact]
@@ -3298,7 +2281,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TphEmptyOwnerParityDbContext>(
             new StaticRuleProvider(("parity-tph-base", rule), ("parity-tph-derived", rule)),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TphParityDerived>()
@@ -3320,30 +2303,16 @@ public sealed class PurgeSqlParityTests(
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphParityBase))
-            .Subject;
+        var baseCount = SingleCount<TphParityBase>(result);
         baseCount.Affected.Should().Be(0);
         baseCount.HeldCount.Should().Be(0);
         baseCount.RetainedCount.Should().Be(0);
 
-        var derivedCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TphParityDerived))
-            .Subject;
+        var derivedCount = SingleCount<TphParityDerived>(result);
         derivedCount.Affected.Should().Be(1);
         derivedCount.RetainedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tph_rows"
-            )
-        )
-            .Should()
-            .Equal(2);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tph_rows", 2);
     }
 
     [Fact]
@@ -3360,7 +2329,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-tpc-empty-derived", rule)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TpcEmptyOwnerDerived>()
@@ -3382,31 +2351,21 @@ public sealed class PurgeSqlParityTests(
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TpcEmptyOwnerBase))
-            .Subject;
+        var baseCount = SingleCount<TpcEmptyOwnerBase>(result);
         baseCount.Affected.Should().Be(0);
         baseCount.HeldCount.Should().Be(0);
         baseCount.RetainedCount.Should().Be(0);
         baseCount.DeferredCount.Should().Be(0);
 
-        var derivedCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TpcEmptyOwnerDerived))
-            .Subject;
+        var derivedCount = SingleCount<TpcEmptyOwnerDerived>(result);
         derivedCount.Affected.Should().Be(1);
         derivedCount.RetainedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpc_empty_derived"
-            )
-        )
-            .Should()
-            .Equal(2);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpc_empty_derived",
+            2
+        );
     }
 
     [Fact]
@@ -3418,7 +2377,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
             new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", null)),
             options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TptParityBase>()
@@ -3428,42 +2387,23 @@ public sealed class PurgeSqlParityTests(
         // Prime readiness before holding an ACCESS EXCLUSIVE lock on parity_tpt_bases.
         await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
 
-        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await blockerConn.OpenAsync();
-            await using var blockerTx = await blockerConn.BeginTransactionAsync();
-            await using (
-                var lockCmd = new NpgsqlCommand(
-                    "LOCK TABLE public.parity_tpt_bases IN ACCESS EXCLUSIVE MODE;",
-                    blockerConn,
-                    blockerTx
-                )
+        await using (
+            var blockerTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                "LOCK TABLE public.parity_tpt_bases IN ACCESS EXCLUSIVE MODE;"
             )
-            {
-                await lockCmd.ExecuteNonQueryAsync();
-            }
-
+        )
+        {
             var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                .Subject;
+            var count = SingleCount<TptParityBase>(result);
             count.DeferredCount.Should().Be(1);
             count.Affected.Should().Be(0);
 
             await blockerTx.RollbackAsync();
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_bases"
-            )
-        )
-            .Should()
-            .Equal(1);
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_tpt_bases", 1);
     }
 
     [Fact]
@@ -3475,7 +2415,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<TptDualMarkedParityDbContext>(
             new StaticRuleProvider(("parity-tpt-base", rule), ("parity-tpt-marked-child", null)),
             options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TptParityBase>()
@@ -3495,27 +2435,16 @@ public sealed class PurgeSqlParityTests(
         // fires inside ExecuteTptBatchAsync during leaf-to-root deletion.
         await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
 
-        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await blockerConn.OpenAsync();
-            await using var blockerTx = await blockerConn.BeginTransactionAsync();
-            await using (
-                var lockCmd = new NpgsqlCommand(
-                    "LOCK TABLE public.parity_tpt_unmarked_children IN ACCESS EXCLUSIVE MODE;",
-                    blockerConn,
-                    blockerTx
-                )
+        await using (
+            var blockerTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                "LOCK TABLE public.parity_tpt_unmarked_children IN ACCESS EXCLUSIVE MODE;"
             )
-            {
-                await lockCmd.ExecuteNonQueryAsync();
-            }
-
+        )
+        {
             var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TptParityBase))
-                .Subject;
+            var count = SingleCount<TptParityBase>(result);
             count.DeferredCount.Should().Be(1);
             count.Affected.Should().Be(0);
             count.RetainedCount.Should().Be(1);
@@ -3523,24 +2452,17 @@ public sealed class PurgeSqlParityTests(
             await blockerTx.RollbackAsync();
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_bases"
-            )
-        )
-            .Should()
-            .Equal(1, 2);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_tpt_unmarked_children"
-            )
-        )
-            .Should()
-            .Equal(1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_bases",
+            1,
+            2
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_tpt_unmarked_children",
+            1
+        );
     }
 
     [Fact]
@@ -3556,7 +2478,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<MultiTenantTptParityDbContext>(
             new StaticRuleProvider(("parity-mt-tpt-base", rule), ("parity-mt-tpt-child", rule)),
             options => options.MultiTenant("TenantId"),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<MultiTenantTptBase>()
@@ -3620,40 +2542,33 @@ public sealed class PurgeSqlParityTests(
             RetentionSweepRequest.Tenanted(new TenantContext(tenantA), asOf)
         );
 
-        var baseCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(MultiTenantTptBase))
-            .Subject;
+        var baseCount = SingleCount<MultiTenantTptBase>(result);
         baseCount.TenantId.Should().Be(tenantA);
         baseCount.Affected.Should().Be(1);
         baseCount.RetainedCount.Should().Be(1);
 
-        var childCount = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(MultiTenantTptMarkedChild))
-            .Subject;
+        var childCount = SingleCount<MultiTenantTptMarkedChild>(result);
         childCount.TenantId.Should().Be(tenantA);
         childCount.Affected.Should().Be(1);
         childCount.RetainedCount.Should().Be(1);
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_mt_tpt_bases"
-            )
-        )
-            .Should()
-            .Equal(2, 3, 4, 11, 12, 13);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_mt_tpt_children"
-            )
-        )
-            .Should()
-            .Equal(11, 12, 13);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_mt_tpt_bases",
+            2,
+            3,
+            4,
+            11,
+            12,
+            13
+        );
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_mt_tpt_children",
+            11,
+            12,
+            13
+        );
     }
 
     [Fact]
@@ -3671,40 +2586,34 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(futureAsOf)
+            clock: new FakeTimeProvider(futureAsOf)
         );
 
         host.Context.Set<TimestampParityRow>()
             .Add(new TimestampParityRow { Id = 1, Anchor = now.AddDays(-60) });
         await host.Context.SaveChangesAsync();
 
-        var placeOutcome = await host.Holds.PlaceAsync(
-            new PlaceHoldRequest(
-                Guid.NewGuid(),
-                RetainedRow.ForKey(_timestampEntityId, null, 1),
-                "expires between clock_timestamp() and future asOf",
-                holdExpiresAt
-            )
+        await PlaceHoldAsync(
+            host.Holds,
+            _timestampEntityId,
+            1,
+            "expires between clock_timestamp() and future asOf",
+            expiresAt: holdExpiresAt
         );
-        placeOutcome.Should().Be(PlaceHoldOutcome.Placed);
 
         var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(futureAsOf));
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-            .Subject;
+        var count = SingleCount<TimestampParityRow>(result);
         count.HeldCount.Should().Be(1);
         count.Affected.Should().Be(0);
         count.SkippedCount.Should().Be(0);
         count.DeferredCount.Should().Be(0);
 
-        var remainingIds = await ReadRemainingIdsAsync(
+        await AssertRemainingIdsAsync(
             host.Database.AdminConnectionString,
-            "public",
-            "parity_timestamp_rows"
+            "parity_timestamp_rows",
+            1
         );
-        remainingIds.Should().Equal(1);
     }
 
     [Fact]
@@ -3722,7 +2631,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TimestampParityRow>()
@@ -3737,86 +2646,27 @@ public sealed class PurgeSqlParityTests(
         await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
 
         const long advisoryLockKey = 99887766;
-        await ExecuteSqlAsync(
+        await InstallRlsAdvisoryGateAsync(
             host.Database.AdminConnectionString,
-            $"""
-            CREATE OR REPLACE FUNCTION public.parity_epq_gate()
-            RETURNS boolean
-            LANGUAGE plpgsql
-            AS $$
-            BEGIN
-                IF current_query() LIKE '%FOR UPDATE OF t SKIP LOCKED%'
-                   AND COALESCE(current_setting('cohort_test.epq_gated', true), '') <> '1' THEN
-                    PERFORM set_config('cohort_test.epq_gated', '1', true);
-                    PERFORM pg_advisory_lock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                    PERFORM pg_advisory_unlock_shared({advisoryLockKey.ToString(
-                CultureInfo.InvariantCulture
-            )});
-                END IF;
-                RETURN true;
-            END;
-            $$;
-
-            ALTER TABLE public.parity_timestamp_rows ENABLE ROW LEVEL SECURITY;
-            ALTER TABLE public.parity_timestamp_rows FORCE ROW LEVEL SECURITY;
-            CREATE POLICY parity_epq_all ON public.parity_timestamp_rows
-                FOR ALL USING (true) WITH CHECK (true);
-            CREATE POLICY parity_epq_select ON public.parity_timestamp_rows
-                AS RESTRICTIVE FOR SELECT USING (public.parity_epq_gate());
-            """
+            "parity_timestamp_rows",
+            "parity_epq_gate",
+            "cohort_test.epq_gated",
+            "%FOR UPDATE OF t SKIP LOCKED%",
+            "parity_epq",
+            advisoryLockKey
         );
 
-        await using var updaterConn = new NpgsqlConnection(host.Database.AdminConnectionString);
-        await updaterConn.OpenAsync();
-        await using var updaterTx = await updaterConn.BeginTransactionAsync();
+        await using var updaterTx = await OpenLockTransactionAsync(
+            host.Database.AdminConnectionString,
+            $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});"
+        );
 
-        await using (
-            var holdGateCmd = new NpgsqlCommand(
-                $"SELECT pg_advisory_xact_lock({advisoryLockKey.ToString(CultureInfo.InvariantCulture)});",
-                updaterConn,
-                updaterTx
-            )
-        )
-        {
-            await holdGateCmd.ExecuteNonQueryAsync();
-        }
+        var sweepTask = StartSweepInNewScope(host, asOf);
 
-        var sweepTask = Task.Run(async () =>
-        {
-            await using var sweepScope = host.Provider.CreateAsyncScope();
-            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-        });
-
-        await using (var monitorConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await monitorConn.OpenAsync();
-            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (true)
-            {
-                await using var checkCmd = new NpgsqlCommand(
-                    $"""
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks
-                        WHERE locktype = 'advisory'
-                          AND objid = {advisoryLockKey.ToString(CultureInfo.InvariantCulture)}
-                          AND NOT granted
-                    );
-                    """,
-                    monitorConn
-                );
-                var isWaiting = (bool)(await checkCmd.ExecuteScalarAsync(waitCts.Token))!;
-                if (isWaiting)
-                {
-                    break;
-                }
-
-                await Task.Yield();
-            }
-        }
+        await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
+            host.Database.AdminConnectionString,
+            advisoryLockKey
+        );
 
         // Commit the non-due update after Statement 1 has taken its snapshot, releasing the gate
         // so FOR UPDATE OF t evaluates the updated tuple under EvalPlanQual.
@@ -3827,8 +2677,8 @@ public sealed class PurgeSqlParityTests(
                 SET "Anchor" = @nonDue
                 WHERE "Id" = 1;
                 """,
-                updaterConn,
-                updaterTx
+                updaterTx.Connection,
+                updaterTx.Transaction
             )
         )
         {
@@ -3840,25 +2690,18 @@ public sealed class PurgeSqlParityTests(
 
         var result = await sweepTask;
 
-        var count = result
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-            .Subject;
-        count.Affected.Should().Be(1);
-
-        var remaining = await ReadRemainingIdsAsync(
+        SingleCount<TimestampParityRow>(result).Affected.Should().Be(1);
+        await AssertRemainingIdsAsync(
             host.Database.AdminConnectionString,
-            "public",
-            "parity_timestamp_rows"
+            "parity_timestamp_rows",
+            1
         );
-        remaining.Should().Equal(1);
     }
 
     [Fact]
     public async Task Concurrent_PlaceHold_and_Purge_under_read_committed_never_raises_CH001_and_preserves_durable_invariant()
     {
         var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
-        var dueAnchor = asOf.AddDays(-30);
         var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
 
         await using var host = await CreateHostAsync<ParityDbContext>(
@@ -3868,7 +2711,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant().BatchSize(1),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         // Prime readiness before racing PlaceHold and Purge across separate scopes.
@@ -3914,10 +2757,7 @@ public sealed class PurgeSqlParityTests(
             var sweepResult = await purgeTask;
             var placeOutcome = await placeTask;
 
-            var count = sweepResult
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-                .Subject;
+            var count = SingleCount<TimestampParityRow>(sweepResult);
             var remainingIds = await ReadRemainingIdsAsync(
                 host.Database.AdminConnectionString,
                 "public",
@@ -3950,7 +2790,7 @@ public sealed class PurgeSqlParityTests(
         await using var host = await CreateHostAsync<CompositeParityDbContext>(
             new StaticRuleProvider(("parity-composite", rule)),
             options => options.SingleTenant().BatchSize(2),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<CompositeParityRow>()
@@ -4029,10 +2869,7 @@ public sealed class PurgeSqlParityTests(
             }
 
             var firstSweep = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-            var firstCount = firstSweep
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(CompositeParityRow))
-                .Subject;
+            var firstCount = SingleCount<CompositeParityRow>(firstSweep);
             firstCount.Affected.Should().Be(3);
             firstCount.SkippedCount.Should().Be(3);
             firstCount.DeferredCount.Should().Be(0);
@@ -4047,10 +2884,7 @@ public sealed class PurgeSqlParityTests(
 
         // After lock release, a follow-up sweep retires the 3 previously skipped rows.
         var secondSweep = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-        var secondCount = secondSweep
-            .Counts.Should()
-            .ContainSingle(c => c.EntityType == typeof(CompositeParityRow))
-            .Subject;
+        var secondCount = SingleCount<CompositeParityRow>(secondSweep);
         secondCount.Affected.Should().Be(3);
         secondCount.SkippedCount.Should().Be(0);
         secondCount.DeferredCount.Should().Be(0);
@@ -4073,7 +2907,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant().LockTimeout(TimeSpan.FromMilliseconds(100)),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TimestampParityRow>()
@@ -4085,58 +2919,32 @@ public sealed class PurgeSqlParityTests(
         // Prime readiness before holding an ACCESS EXCLUSIVE lock on parity_timestamp_rows.
         await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf.AddYears(-1)));
 
-        await using (var blockerConn = new NpgsqlConnection(host.Database.AdminConnectionString))
-        {
-            await blockerConn.OpenAsync();
-            await using var blockerTx = await blockerConn.BeginTransactionAsync();
-            await using (
-                var lockCmd = new NpgsqlCommand(
-                    "LOCK TABLE public.parity_timestamp_rows IN ACCESS EXCLUSIVE MODE;",
-                    blockerConn,
-                    blockerTx
-                )
+        await using (
+            var blockerTx = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                "LOCK TABLE public.parity_timestamp_rows IN ACCESS EXCLUSIVE MODE;"
             )
-            {
-                await lockCmd.ExecuteNonQueryAsync();
-            }
-
+        )
+        {
             var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-            var blockedCount = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-                .Subject;
+            var blockedCount = SingleCount<TimestampParityRow>(result);
             blockedCount.DeferredCount.Should().Be(1);
             blockedCount.Affected.Should().Be(0);
 
-            var unrelatedCount = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(DateOnlyParityRow))
-                .Subject;
+            var unrelatedCount = SingleCount<DateOnlyParityRow>(result);
             unrelatedCount.Affected.Should().Be(1);
             unrelatedCount.DeferredCount.Should().Be(0);
 
             await blockerTx.RollbackAsync();
         }
 
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_timestamp_rows"
-            )
-        )
-            .Should()
-            .Equal(1);
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_dateonly_rows"
-            )
-        )
-            .Should()
-            .BeEmpty();
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_timestamp_rows",
+            1
+        );
+        await AssertRemainingIdsAsync(host.Database.AdminConnectionString, "parity_dateonly_rows");
     }
 
     [Fact]
@@ -4152,7 +2960,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TimestampParityRow>()
@@ -4241,7 +3049,7 @@ public sealed class PurgeSqlParityTests(
                 ("parity-uns", null)
             ),
             options => options.SingleTenant(),
-            clock: new FixedTimeProvider(asOf)
+            clock: new FakeTimeProvider(asOf)
         );
 
         host.Context.Set<TimestampParityRow>()
@@ -4272,15 +3080,11 @@ public sealed class PurgeSqlParityTests(
         thrown.Which.SqlState.Should().Be("P0001");
 
         // The batch rolled back so the row remains intact.
-        (
-            await ReadRemainingIdsAsync(
-                host.Database.AdminConnectionString,
-                "public",
-                "parity_timestamp_rows"
-            )
-        )
-            .Should()
-            .Equal(1);
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_timestamp_rows",
+            1
+        );
 
         // The retention_runs row was marked failed with a non-null completed_at.
         await using var conn = new NpgsqlConnection(host.Database.AdminConnectionString);
@@ -4332,7 +3136,7 @@ public sealed class PurgeSqlParityTests(
 
             var services = new ServiceCollection();
             services.AddDbContext<ParityDbContext>(options => options.UseNpgsql(pgbouncerConnStr));
-            services.AddSingleton<TimeProvider>(new FixedTimeProvider(asOf));
+            services.AddSingleton<TimeProvider>(new FakeTimeProvider(asOf));
             services.AddSingleton<IRetentionRuleProvider>(
                 new StaticRuleProvider(
                     ("parity-ts", rule),
@@ -4347,56 +3151,30 @@ public sealed class PurgeSqlParityTests(
             var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
             var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
 
-            var holdOutcome = await holds.PlaceAsync(
-                new PlaceHoldRequest(
-                    Guid.NewGuid(),
-                    RetainedRow.ForKey(_timestampEntityId, null, 6),
-                    "held through pgbouncer"
-                )
-            );
-            holdOutcome.Should().Be(PlaceHoldOutcome.Placed);
+            await PlaceHoldAsync(holds, _timestampEntityId, 6, "held through pgbouncer");
 
             var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
 
-            var count = result
-                .Counts.Should()
-                .ContainSingle(c => c.EntityType == typeof(TimestampParityRow))
-                .Subject;
+            var count = SingleCount<TimestampParityRow>(result);
             count.Affected.Should().Be(5);
             count.HeldCount.Should().Be(1);
             count.RetainedCount.Should().Be(1);
             count.SkippedCount.Should().Be(0);
             count.DeferredCount.Should().Be(0);
 
-            (await ReadRemainingIdsAsync(adminConnStr, "public", "parity_timestamp_rows"))
-                .Should()
-                .Equal(6, 7);
+            await AssertRemainingIdsAsync(adminConnStr, "parity_timestamp_rows", 6, 7);
 
-            var ledgerJudge = new LedgerJudge(adminConnStr);
-            var judgement = await ledgerJudge.VerifyRunAsync(
-                "public",
-                new ExpectedRetentionRun(
-                    result.SweepId,
-                    TenantId: null,
-                    "sweep",
-                    "completed",
-                    RequireCompletedAt: true,
-                    [
-                        new ExpectedEntitySummary(
-                            _timestampEntityId.ToString("D", CultureInfo.InvariantCulture),
-                            "parity-ts",
-                            "purge",
-                            Affected: 5,
-                            Held: 1,
-                            Blocked: 0,
-                            Deferred: 0,
-                            NullAnchor: 0,
-                            ExpectedRecordKeys: ["1", "2", "3", "4", "5"]
-                        ),
-                    ]
+            await VerifyCompletedLedgerRunAsync(
+                adminConnStr,
+                result.SweepId,
+                PurgeSummary(
+                    _timestampEntityId,
+                    "parity-ts",
+                    affected: 5,
+                    held: 1,
+                    expectedRecordKeys: ["1", "2", "3", "4", "5"]
                 )
             );
-            judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
         }
         finally
         {
@@ -4421,7 +3199,7 @@ public sealed class PurgeSqlParityTests(
             var singleHost = await CreateHostAsync<ParityDbContext>(
                 new StaticRuleProvider(("parity-ts", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf.ToUniversalTime()),
+                clock: new FakeTimeProvider(asOf.ToUniversalTime()),
                 configureServices: services =>
                 {
                     services.AddSingleton(singleTableObserved);
@@ -4482,15 +3260,11 @@ public sealed class PurgeSqlParityTests(
 
             count.Affected.Should().Be(1);
 
-            (
-                await ReadRemainingIdsAsync(
-                    singleHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_timestamp_rows"
-                )
-            )
-                .Should()
-                .Equal(2);
+            await AssertRemainingIdsAsync(
+                singleHost.Database.AdminConnectionString,
+                "parity_timestamp_rows",
+                2
+            );
 
             (
                 await ReadRunRowKeysAsync(
@@ -4518,7 +3292,7 @@ public sealed class PurgeSqlParityTests(
             var tptHost = await CreateHostAsync<TptDualMarkedParityDbContext>(
                 new StaticRuleProvider(("parity-tpt-base", rule)),
                 options => options.SingleTenant(),
-                clock: new FixedTimeProvider(asOf.ToUniversalTime()),
+                clock: new FakeTimeProvider(asOf.ToUniversalTime()),
                 configureServices: services =>
                 {
                     services.AddSingleton(tptObserved);
@@ -4612,25 +3386,18 @@ public sealed class PurgeSqlParityTests(
 
             count.Affected.Should().Be(2);
 
-            (
-                await ReadRemainingIdsAsync(
-                    tptHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_tpt_bases"
-                )
-            )
-                .Should()
-                .Equal(2, 4);
-
-            (
-                await ReadRemainingIdsAsync(
-                    tptHost.Database.AdminConnectionString,
-                    "public",
-                    "parity_tpt_unmarked_children"
-                )
-            )
-                .Should()
-                .Equal(2, 4);
+            await AssertRemainingIdsAsync(
+                tptHost.Database.AdminConnectionString,
+                "parity_tpt_bases",
+                2,
+                4
+            );
+            await AssertRemainingIdsAsync(
+                tptHost.Database.AdminConnectionString,
+                "parity_tpt_unmarked_children",
+                2,
+                4
+            );
 
             (
                 await ReadRunRowKeysAsync(
@@ -4781,45 +3548,25 @@ public sealed class PurgeSqlParityTests(
                 case HoldKind.None:
                     break;
                 case HoldKind.ActiveIndefinite:
-                    (
-                        await holds.PlaceAsync(
-                            new PlaceHoldRequest(
-                                Guid.NewGuid(),
-                                RetainedRow.ForKey(entityId, null, id),
-                                "active indefinite"
-                            )
-                        )
-                    )
-                        .Should()
-                        .Be(PlaceHoldOutcome.Placed);
+                    await PlaceHoldAsync(holds, entityId, id, "active indefinite");
                     break;
                 case HoldKind.ActiveFuture:
-                    (
-                        await holds.PlaceAsync(
-                            new PlaceHoldRequest(
-                                Guid.NewGuid(),
-                                RetainedRow.ForKey(entityId, null, id),
-                                "active future",
-                                DateTimeOffset.UtcNow.AddDays(30)
-                            )
-                        )
-                    )
-                        .Should()
-                        .Be(PlaceHoldOutcome.Placed);
+                    await PlaceHoldAsync(
+                        holds,
+                        entityId,
+                        id,
+                        "active future",
+                        expiresAt: DateTimeOffset.UtcNow.AddDays(30)
+                    );
                     break;
                 case HoldKind.Expired:
-                    (
-                        await holds.PlaceAsync(
-                            new PlaceHoldRequest(
-                                Guid.NewGuid(),
-                                RetainedRow.ForKey(entityId, null, id),
-                                "expired",
-                                asOf.AddMinutes(-1)
-                            )
-                        )
-                    )
-                        .Should()
-                        .Be(PlaceHoldOutcome.Placed);
+                    await PlaceHoldAsync(
+                        holds,
+                        entityId,
+                        id,
+                        "expired",
+                        expiresAt: asOf.AddMinutes(-1)
+                    );
                     break;
                 case HoldKind.Removed:
                     var holdId = Guid.NewGuid();
@@ -4837,6 +3584,277 @@ public sealed class PurgeSqlParityTests(
                     await holds.RemoveAsync(holdId);
                     break;
             }
+        }
+    }
+
+    private static EntitySweepCount SingleCount<TEntity>(RetentionSweepResult result) =>
+        result.Counts.Should().ContainSingle(c => c.EntityType == typeof(TEntity)).Subject;
+
+    private static async Task AssertRemainingIdsAsync(
+        string connectionString,
+        string table,
+        params int[] expectedIds
+    )
+    {
+        var remaining = await ReadRemainingIdsAsync(connectionString, "public", table);
+        if (expectedIds.Length == 0)
+        {
+            remaining.Should().BeEmpty();
+        }
+        else
+        {
+            remaining.Should().Equal(expectedIds);
+        }
+    }
+
+    private static async Task AssertRemainingIdsAsync(
+        string connectionString,
+        string table,
+        IEnumerable<int> expectedIds
+    )
+    {
+        var remaining = await ReadRemainingIdsAsync(connectionString, "public", table);
+        remaining.Should().Equal(expectedIds);
+    }
+
+    private static Task VerifyCompletedLedgerRunAsync(
+        string connectionString,
+        Guid sweepId,
+        params ExpectedEntitySummary[] summaries
+    ) => VerifyCompletedLedgerRunAsync(connectionString, sweepId, tenantId: null, summaries);
+
+    private static async Task VerifyCompletedLedgerRunAsync(
+        string connectionString,
+        Guid sweepId,
+        Guid? tenantId,
+        params ExpectedEntitySummary[] summaries
+    )
+    {
+        var ledgerJudge = new LedgerJudge(connectionString);
+        var judgement = await ledgerJudge.VerifyRunAsync(
+            "public",
+            new ExpectedRetentionRun(
+                sweepId,
+                TenantId: tenantId?.ToString("D", CultureInfo.InvariantCulture),
+                "sweep",
+                "completed",
+                summaries
+            )
+        );
+        judgement.IsMatch.Should().BeTrue(judgement.FormatDiagnostics());
+    }
+
+    private static ExpectedEntitySummary PurgeSummary(
+        Guid entityId,
+        string category,
+        long affected,
+        long held = 0,
+        long blocked = 0,
+        long deferred = 0,
+        long nullAnchor = 0,
+        IReadOnlyCollection<string>? expectedRecordKeys = null
+    ) =>
+        PurgeSummary(
+            entityId.ToString("D", CultureInfo.InvariantCulture),
+            category,
+            affected,
+            held,
+            blocked,
+            deferred,
+            nullAnchor,
+            expectedRecordKeys
+        );
+
+    private static ExpectedEntitySummary PurgeSummary(
+        string entityId,
+        string category,
+        long affected,
+        long held = 0,
+        long blocked = 0,
+        long deferred = 0,
+        long nullAnchor = 0,
+        IReadOnlyCollection<string>? expectedRecordKeys = null
+    ) =>
+        new(
+            entityId,
+            category,
+            "purge",
+            Affected: affected,
+            Held: held,
+            Blocked: blocked,
+            Deferred: deferred,
+            NullAnchor: nullAnchor,
+            ExpectedRecordKeys: expectedRecordKeys ?? []
+        );
+
+    private static async Task PlaceHoldAsync(
+        IRetentionHolds holds,
+        Guid entityId,
+        object recordKey,
+        string reason,
+        Guid? tenantId = null,
+        DateTimeOffset? expiresAt = null
+    )
+    {
+        var outcome = await holds.PlaceAsync(
+            new PlaceHoldRequest(
+                Guid.NewGuid(),
+                RetainedRow.ForKey(entityId, tenantId, recordKey),
+                reason,
+                expiresAt
+            )
+        );
+        outcome.Should().Be(PlaceHoldOutcome.Placed);
+    }
+
+    private static async Task<HeldTransaction> OpenLockTransactionAsync(
+        string connectionString,
+        string sql,
+        bool scalar = false
+    )
+    {
+        var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var transaction = await connection.BeginTransactionAsync();
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        if (scalar)
+        {
+            await command.ExecuteScalarAsync();
+        }
+        else
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        return new HeldTransaction(connection, transaction);
+    }
+
+    private static Task InstallRlsAdvisoryGateAsync(
+        string connectionString,
+        string table,
+        string functionName,
+        string settingName,
+        string queryPattern,
+        string policyPrefix,
+        long advisoryLockKey
+    )
+    {
+        var keyLiteral = advisoryLockKey.ToString(CultureInfo.InvariantCulture);
+        return ExecuteSqlAsync(
+            connectionString,
+            $"""
+            CREATE OR REPLACE FUNCTION public.{functionName}()
+            RETURNS boolean
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+                IF current_query() LIKE '{queryPattern}'
+                   AND COALESCE(current_setting('{settingName}', true), '') <> '1' THEN
+                    PERFORM set_config('{settingName}', '1', true);
+                    PERFORM pg_advisory_lock_shared({keyLiteral});
+                    PERFORM pg_advisory_unlock_shared({keyLiteral});
+                END IF;
+                RETURN true;
+            END;
+            $$;
+
+            ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;
+            CREATE POLICY {policyPrefix}_all ON public.{table}
+                FOR ALL USING (true) WITH CHECK (true);
+            CREATE POLICY {policyPrefix}_select ON public.{table}
+                AS RESTRICTIVE FOR SELECT USING (public.{functionName}());
+            """
+        );
+    }
+
+    private static Task<RetentionSweepResult> StartSweepInNewScope<TContext>(
+        ParityTestHost<TContext> host,
+        DateTimeOffset asOf
+    )
+        where TContext : DbContext =>
+        Task.Run(async () =>
+        {
+            await using var sweepScope = host.Provider.CreateAsyncScope();
+            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            return await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        });
+
+    private static Task<(bool Inserted, string? SqlState)> StartConcurrentInsertAsync(
+        string connectionString,
+        string insertSql
+    ) =>
+        Task.Run(async () =>
+        {
+            await using var conn = new NpgsqlConnection(connectionString);
+            await conn.OpenAsync();
+            try
+            {
+                await using var cmd = new NpgsqlCommand(insertSql, conn);
+                await cmd.ExecuteNonQueryAsync();
+                return (Inserted: true, SqlState: (string?)null);
+            }
+            catch (PostgresException ex)
+            {
+                return (Inserted: false, SqlState: (string?)ex.SqlState);
+            }
+        });
+
+    private static async Task AssertPreStatement2LockDeferralAsync<TContext, TEntity>(
+        ParityTestHost<TContext> host,
+        DateTimeOffset asOf,
+        string lockSql,
+        bool assertAffectedZero = false
+    )
+        where TContext : DbContext
+    {
+        await using (
+            var heldLock = await OpenLockTransactionAsync(
+                host.Database.AdminConnectionString,
+                lockSql,
+                scalar: true
+            )
+        )
+        {
+            var lockedRun = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+            lockedRun.EntityFailures.Should().BeEmpty();
+            var lockedCount = SingleCount<TEntity>(lockedRun);
+            lockedCount.DeferredCount.Should().Be(1);
+            lockedCount.BlockedCount.Should().Be(0);
+            if (assertAffectedZero)
+            {
+                lockedCount.Affected.Should().Be(0);
+            }
+
+            await heldLock.RollbackAsync();
+        }
+
+        var unlockedRun = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        unlockedRun.EntityFailures.Should().BeEmpty();
+        var unlockedCount = SingleCount<TEntity>(unlockedRun);
+        unlockedCount.DeferredCount.Should().Be(0);
+        unlockedCount.BlockedCount.Should().Be(1);
+        if (assertAffectedZero)
+        {
+            unlockedCount.Affected.Should().Be(0);
+        }
+    }
+
+    private sealed class HeldTransaction(NpgsqlConnection connection, NpgsqlTransaction transaction)
+        : IAsyncDisposable
+    {
+        public NpgsqlConnection Connection { get; } = connection;
+
+        public NpgsqlTransaction Transaction { get; } = transaction;
+
+        public Task CommitAsync() => Transaction.CommitAsync();
+
+        public Task RollbackAsync() => Transaction.RollbackAsync();
+
+        public async ValueTask DisposeAsync()
+        {
+            await Transaction.DisposeAsync();
+            await Connection.DisposeAsync();
         }
     }
 
@@ -5028,11 +4046,6 @@ public sealed class PurgeSqlParityTests(
             observed.Add((entity.Id, context.At));
             return Task.CompletedTask;
         }
-    }
-
-    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 
     private sealed class StaticRuleProvider(params (string Category, RetentionRule? Rule)[] rules)

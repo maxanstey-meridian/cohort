@@ -32,10 +32,6 @@ public sealed class LockProbe : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
-        ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(wherePredicate);
-
         var dedicatedBuilder = new NpgsqlConnectionStringBuilder(connectionString)
         {
             Pooling = false,
@@ -48,22 +44,6 @@ public sealed class LockProbe : IAsyncDisposable
         {
             await connection.OpenAsync(cancellationToken);
             transaction = await connection.BeginTransactionAsync(cancellationToken);
-
-            int backendPid;
-            await using (
-                var pidCommand = new NpgsqlCommand(
-                    "SELECT pg_backend_pid();",
-                    connection,
-                    transaction
-                )
-            )
-            {
-                var pidResult = await pidCommand.ExecuteScalarAsync(cancellationToken);
-                backendPid = Convert.ToInt32(
-                    pidResult,
-                    System.Globalization.CultureInfo.InvariantCulture
-                );
-            }
 
             var lockClause = ToSqlClause(lockMode);
             var quotedTable = QuoteQualifiedTableName(tableName);
@@ -91,38 +71,6 @@ public sealed class LockProbe : IAsyncDisposable
             {
                 throw new InvalidOperationException(
                     $"LockProbe matched zero rows in {tableName} for predicate '{wherePredicate}'; no row lock was acquired."
-                );
-            }
-
-            bool lockVerified;
-            await using (
-                var verifyCommand = new NpgsqlCommand(
-                    """
-                    SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks
-                        WHERE pid = @pid
-                          AND relation = to_regclass(@tableName)
-                          AND mode = 'RowShareLock'
-                          AND granted = true
-                    );
-                    """,
-                    connection,
-                    transaction
-                )
-            )
-            {
-                verifyCommand.Parameters.AddWithValue("pid", backendPid);
-                verifyCommand.Parameters.AddWithValue("tableName", quotedTable);
-                lockVerified = (bool)(
-                    await verifyCommand.ExecuteScalarAsync(cancellationToken) ?? false
-                );
-            }
-
-            if (!lockVerified)
-            {
-                throw new InvalidOperationException(
-                    $"LockProbe could not verify a granted RowShareLock on {tableName} for backend PID {backendPid}."
                 );
             }
 

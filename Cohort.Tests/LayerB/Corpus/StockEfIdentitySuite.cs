@@ -1,29 +1,24 @@
 using Cohort.Application;
 using Cohort.Domain;
-using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Time.Testing;
-using Npgsql;
+using Xunit;
 using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class StockEfIdentitySuite : ILayerBSuite
+public sealed class StockEfIdentityTemplateFixture(PostgresContainerFixture postgres)
+    : LayerBTemplateFixture(postgres)
 {
-    private const string UserEntityIdText = "b1000000-0000-0000-0000-000000000001";
-    private const string ClaimEntityIdText = "b1000000-0000-0000-0000-000000000002";
-    private const string TokenEntityIdText = "b1000000-0000-0000-0000-000000000003";
+    internal const string UserEntityIdText = "b1000000-0000-0000-0000-000000000001";
+    internal const string ClaimEntityIdText = "b1000000-0000-0000-0000-000000000002";
+    internal const string TokenEntityIdText = "b1000000-0000-0000-0000-000000000003";
 
-    private static readonly Guid _claimEntityId = Guid.Parse(ClaimEntityIdText);
-    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
-
-    private static readonly string _templateDdl = $"""
+    protected override string TemplateDdl { get; } = $"""
         CREATE TABLE public."AspNetRoles" (
             "Id" text NOT NULL,
             "Name" character varying(256) NULL,
@@ -89,821 +84,663 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
         {LayerBCohortTables.BuildCreateTablesAndGrantsSql("public")}
         """;
 
-    public string SuiteName => "StockEfIdentity";
+    protected override IReadOnlyList<(string TableName, Guid EntityId)> GuardedTables { get; } =
+    [
+        ("AspNetUsers", Guid.Parse(UserEntityIdText)),
+        ("AspNetUserClaims", Guid.Parse(ClaimEntityIdText)),
+        ("AspNetUserTokens", Guid.Parse(TokenEntityIdText)),
+    ];
+}
 
-    public async Task<LayerBSuiteResult> RunAsync(
-        PostgresContainerFixture postgres,
-        CancellationToken cancellationToken = default
-    )
-    {
-        ArgumentNullException.ThrowIfNull(postgres);
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "LayerB")]
+public sealed class StockEfIdentitySuite(StockEfIdentityTemplateFixture fixture)
+    : IClassFixture<StockEfIdentityTemplateFixture>
+{
+    private const string UserEntityIdText = StockEfIdentityTemplateFixture.UserEntityIdText;
+    private const string ClaimEntityIdText = StockEfIdentityTemplateFixture.ClaimEntityIdText;
+    private const string TokenEntityIdText = StockEfIdentityTemplateFixture.TokenEntityIdText;
 
-        var templateName = await postgres.CreateTemplateDatabaseAsync(
-            async connection =>
+    private static readonly Guid _claimEntityId = Guid.Parse(ClaimEntityIdText);
+    private static readonly DateTimeOffset _sweepAt = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public Task SweepDueUsersCascadeAsync() =>
+        LayerBExecutionHelper.RunScenarioAsync<StockEfIdentityDbContext>(
+            fixture,
+            db =>
+                BuildServices(
+                    db.TenantRoleConnectionString,
+                    DefaultRules(RetentionPeriod.FromDays(30))
+                ),
+            context =>
             {
-                await using var command = new NpgsqlCommand(_templateDdl, connection);
-                await command.ExecuteNonQueryAsync(cancellationToken);
+                context.Roles.Add(
+                    new StockIdentityRole
+                    {
+                        Id = "role-admin",
+                        Name = "Admin",
+                        NormalizedName = "ADMIN",
+                        ConcurrencyStamp = "stamp-role-1",
+                    }
+                );
 
-                var migrationBuilder = new MigrationBuilder(
-                    CohortMigrationTestHelper.NpgsqlProviderName
+                context.Users.AddRange(
+                    new StockIdentityUser
+                    {
+                        Id = "user-due",
+                        UserName = "due@example.com",
+                        NormalizedUserName = "DUE@EXAMPLE.COM",
+                        Email = "due@example.com",
+                        NormalizedEmail = "DUE@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-user-due",
+                        CreatedAt = _sweepAt.AddDays(-60),
+                    },
+                    new StockIdentityUser
+                    {
+                        Id = "user-fresh",
+                        UserName = "fresh@example.com",
+                        NormalizedUserName = "FRESH@EXAMPLE.COM",
+                        Email = "fresh@example.com",
+                        NormalizedEmail = "FRESH@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-user-fresh",
+                        CreatedAt = _sweepAt.AddDays(-5),
+                    }
                 );
-                migrationBuilder.CreateCohortHoldGuard("public");
-                migrationBuilder.GuardHeldRows(
-                    "AspNetUsers",
-                    Guid.Parse(UserEntityIdText),
-                    schema: "public"
+
+                context.UserRoles.AddRange(
+                    new StockIdentityUserRole { UserId = "user-due", RoleId = "role-admin" },
+                    new StockIdentityUserRole { UserId = "user-fresh", RoleId = "role-admin" }
                 );
-                migrationBuilder.GuardHeldRows(
-                    "AspNetUserClaims",
-                    _claimEntityId,
-                    schema: "public"
+
+                context.UserClaims.AddRange(
+                    new StockIdentityUserClaim
+                    {
+                        Id = 1,
+                        UserId = "user-due",
+                        ClaimType = "department",
+                        ClaimValue = "legacy",
+                        CreatedAt = _sweepAt.AddDays(-60),
+                    },
+                    new StockIdentityUserClaim
+                    {
+                        Id = 2,
+                        UserId = "user-fresh",
+                        ClaimType = "department",
+                        ClaimValue = "active",
+                        CreatedAt = _sweepAt.AddDays(-5),
+                    }
                 );
-                migrationBuilder.GuardHeldRows(
-                    "AspNetUserTokens",
-                    Guid.Parse(TokenEntityIdText),
-                    schema: "public"
+
+                context.UserLogins.AddRange(
+                    new StockIdentityUserLogin
+                    {
+                        LoginProvider = "Google",
+                        ProviderKey = "g-due",
+                        ProviderDisplayName = "Google",
+                        UserId = "user-due",
+                    },
+                    new StockIdentityUserLogin
+                    {
+                        LoginProvider = "Google",
+                        ProviderKey = "g-fresh",
+                        ProviderDisplayName = "Google",
+                        UserId = "user-fresh",
+                    }
                 );
-                await CohortMigrationTestHelper.ApplyMigrationOperationsAsync(
-                    connection,
-                    migrationBuilder.Operations,
-                    cancellationToken
+
+                context.UserTokens.AddRange(
+                    new StockIdentityUserToken
+                    {
+                        UserId = "user-due",
+                        LoginProvider = "Auth",
+                        Name = "Refresh",
+                        Value = "tok-due",
+                        CreatedAt = _sweepAt.AddDays(-60),
+                    },
+                    new StockIdentityUserToken
+                    {
+                        UserId = "user-fresh",
+                        LoginProvider = "Auth",
+                        Name = "Refresh",
+                        Value = "tok-fresh",
+                        CreatedAt = _sweepAt.AddDays(-5),
+                    }
                 );
             },
-            cancellationToken
+            async (db, services) =>
+            {
+                var sweep = services.GetRequiredService<IRetentionSweep>();
+                var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "StockEfIdentity due-users sweep"
+                );
+
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUsers",
+                        [
+                            RowExpectation.Purged(Columns(("Id", "user-due"))),
+                            RowExpectation.Present(
+                                Columns(("Id", "user-fresh")),
+                                Columns(("Email", "fresh@example.com"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUsers post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetRoles",
+                        [
+                            RowExpectation.Present(
+                                Columns(("Id", "role-admin")),
+                                Columns(("Name", "Admin"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetRoles post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserRoles",
+                        [
+                            RowExpectation.Purged(
+                                Columns(("UserId", "user-due"), ("RoleId", "role-admin"))
+                            ),
+                            RowExpectation.Present(
+                                Columns(("UserId", "user-fresh"), ("RoleId", "role-admin")),
+                                Columns()
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserRoles post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserClaims",
+                        [
+                            RowExpectation.Purged(Columns(("Id", 1))),
+                            RowExpectation.Present(
+                                Columns(("Id", 2)),
+                                Columns(("ClaimValue", "active"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserClaims post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserLogins",
+                        [
+                            RowExpectation.Purged(
+                                Columns(("LoginProvider", "Google"), ("ProviderKey", "g-due"))
+                            ),
+                            RowExpectation.Present(
+                                Columns(("LoginProvider", "Google"), ("ProviderKey", "g-fresh")),
+                                Columns(("UserId", "user-fresh"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserLogins post-state"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserTokens",
+                        [
+                            RowExpectation.Purged(
+                                Columns(
+                                    ("UserId", "user-due"),
+                                    ("LoginProvider", "Auth"),
+                                    ("Name", "Refresh")
+                                )
+                            ),
+                            RowExpectation.Present(
+                                Columns(
+                                    ("UserId", "user-fresh"),
+                                    ("LoginProvider", "Auth"),
+                                    ("Name", "Refresh")
+                                ),
+                                Columns(("Value", "tok-fresh"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserTokens post-state"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(
+                                usersAffected: 1,
+                                claimsAffected: 1,
+                                tokensAffected: 1
+                            )
+                        )
+                    ),
+                    "Sweep ledger"
+                );
+            }
         );
 
-        var cases = new List<LayerBCaseResult>
-        {
-            await RunSweepDueUsersCascadeAsync(postgres, templateName, cancellationToken),
-            await RunHeldChildBlocksParentPurgeAsync(postgres, templateName, cancellationToken),
-            await RunErasureUserSubjectAsync(postgres, templateName, cancellationToken),
-        };
-
-        return new LayerBSuiteResult(SuiteName, cases, []);
-    }
-
-    private static async Task<LayerBCaseResult> RunSweepDueUsersCascadeAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
-
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/stock-ef-identity/sweep-due-users-cascade",
-                setupAsync: async () =>
-                {
-                    services = BuildServices(
-                        db.TenantRoleConnectionString,
-                        DefaultRules(RetentionPeriod.FromDays(30))
-                    );
-
-                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
-
-                    context.Roles.Add(
-                        new StockIdentityRole
-                        {
-                            Id = "role-admin",
-                            Name = "Admin",
-                            NormalizedName = "ADMIN",
-                            ConcurrencyStamp = "stamp-role-1",
-                        }
-                    );
-
-                    context.Users.AddRange(
-                        new StockIdentityUser
-                        {
-                            Id = "user-due",
-                            UserName = "due@example.com",
-                            NormalizedUserName = "DUE@EXAMPLE.COM",
-                            Email = "due@example.com",
-                            NormalizedEmail = "DUE@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-user-due",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        },
-                        new StockIdentityUser
-                        {
-                            Id = "user-fresh",
-                            UserName = "fresh@example.com",
-                            NormalizedUserName = "FRESH@EXAMPLE.COM",
-                            Email = "fresh@example.com",
-                            NormalizedEmail = "FRESH@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-user-fresh",
-                            CreatedAt = _sweepAt.AddDays(-5),
-                        }
-                    );
-
-                    context.UserRoles.AddRange(
-                        new StockIdentityUserRole { UserId = "user-due", RoleId = "role-admin" },
-                        new StockIdentityUserRole { UserId = "user-fresh", RoleId = "role-admin" }
-                    );
-
-                    context.UserClaims.AddRange(
-                        new StockIdentityUserClaim
-                        {
-                            Id = 1,
-                            UserId = "user-due",
-                            ClaimType = "department",
-                            ClaimValue = "legacy",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        },
-                        new StockIdentityUserClaim
-                        {
-                            Id = 2,
-                            UserId = "user-fresh",
-                            ClaimType = "department",
-                            ClaimValue = "active",
-                            CreatedAt = _sweepAt.AddDays(-5),
-                        }
-                    );
-
-                    context.UserLogins.AddRange(
-                        new StockIdentityUserLogin
-                        {
-                            LoginProvider = "Google",
-                            ProviderKey = "g-due",
-                            ProviderDisplayName = "Google",
-                            UserId = "user-due",
-                        },
-                        new StockIdentityUserLogin
-                        {
-                            LoginProvider = "Google",
-                            ProviderKey = "g-fresh",
-                            ProviderDisplayName = "Google",
-                            UserId = "user-fresh",
-                        }
-                    );
-
-                    context.UserTokens.AddRange(
-                        new StockIdentityUserToken
-                        {
-                            UserId = "user-due",
-                            LoginProvider = "Auth",
-                            Name = "Refresh",
-                            Value = "tok-due",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        },
-                        new StockIdentityUserToken
-                        {
-                            UserId = "user-fresh",
-                            LoginProvider = "Auth",
-                            Name = "Refresh",
-                            Value = "tok-fresh",
-                            CreatedAt = _sweepAt.AddDays(-5),
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-
-                    var result = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Untenanted(_sweepAt),
-                        cancellationToken
-                    );
-
-                    if (result.EntityFailures.Count > 0)
+    [Fact]
+    public Task HeldChildBlocksParentPurgeAsync() =>
+        LayerBExecutionHelper.RunScenarioAsync<StockEfIdentityDbContext>(
+            fixture,
+            db =>
+                BuildServices(
+                    db.TenantRoleConnectionString,
+                    DefaultRules(RetentionPeriod.FromDays(30))
+                ),
+            context =>
+            {
+                context.Users.AddRange(
+                    new StockIdentityUser
                     {
-                        throw new InvalidOperationException(
-                            $"Sweep reported entity failures: {string.Join("; ", result.EntityFailures)}"
-                        );
+                        Id = "user-blocked",
+                        UserName = "blocked@example.com",
+                        NormalizedUserName = "BLOCKED@EXAMPLE.COM",
+                        Email = "blocked@example.com",
+                        NormalizedEmail = "BLOCKED@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-blocked",
+                        CreatedAt = _sweepAt.AddDays(-60),
+                    },
+                    new StockIdentityUser
+                    {
+                        Id = "user-free",
+                        UserName = "free@example.com",
+                        NormalizedUserName = "FREE@EXAMPLE.COM",
+                        Email = "free@example.com",
+                        NormalizedEmail = "FREE@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-free",
+                        CreatedAt = _sweepAt.AddDays(-60),
                     }
+                );
 
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUsers",
-                            [
-                                RowExpectation.Purged(Columns(("Id", "user-due"))),
-                                RowExpectation.Present(
-                                    Columns(("Id", "user-fresh")),
-                                    Columns(("Email", "fresh@example.com"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUsers post-state"
-                    );
+                context.UserClaims.Add(
+                    new StockIdentityUserClaim
+                    {
+                        Id = 10,
+                        UserId = "user-blocked",
+                        ClaimType = "legal",
+                        ClaimValue = "litigation-hold",
+                        CreatedAt = _sweepAt.AddDays(-60),
+                    }
+                );
+            },
+            async (db, services) =>
+            {
+                var holds = services.GetRequiredService<IRetentionHolds>();
+                var sweep = services.GetRequiredService<IRetentionSweep>();
 
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetRoles",
-                            [
-                                RowExpectation.Present(
-                                    Columns(("Id", "role-admin")),
-                                    Columns(("Name", "Admin"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetRoles post-state"
-                    );
+                var holdId = Guid.Parse("b1111111-0000-0000-0000-000000000010");
+                var holdOutcome = await holds.PlaceAsync(
+                    new PlaceHoldRequest(
+                        holdId,
+                        RetainedRow.ForKey(_claimEntityId, null, 10),
+                        "Litigation hold on user claim"
+                    )
+                );
 
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserRoles",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(("UserId", "user-due"), ("RoleId", "role-admin"))
-                                ),
-                                RowExpectation.Present(
-                                    Columns(("UserId", "user-fresh"), ("RoleId", "role-admin")),
-                                    Columns()
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserRoles post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserClaims",
-                            [
-                                RowExpectation.Purged(Columns(("Id", 1))),
-                                RowExpectation.Present(
-                                    Columns(("Id", 2)),
-                                    Columns(("ClaimValue", "active"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserClaims post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserLogins",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(("LoginProvider", "Google"), ("ProviderKey", "g-due"))
-                                ),
-                                RowExpectation.Present(
-                                    Columns(
-                                        ("LoginProvider", "Google"),
-                                        ("ProviderKey", "g-fresh")
-                                    ),
-                                    Columns(("UserId", "user-fresh"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserLogins post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserTokens",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(
-                                        ("UserId", "user-due"),
-                                        ("LoginProvider", "Auth"),
-                                        ("Name", "Refresh")
-                                    )
-                                ),
-                                RowExpectation.Present(
-                                    Columns(
-                                        ("UserId", "user-fresh"),
-                                        ("LoginProvider", "Auth"),
-                                        ("Name", "Refresh")
-                                    ),
-                                    Columns(("Value", "tok-fresh"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserTokens post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: null,
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(
-                                    usersAffected: 1,
-                                    claimsAffected: 1,
-                                    tokensAffected: 1
-                                )
-                            ),
-                            cancellationToken
-                        ),
-                        "Sweep ledger"
+                if (holdOutcome != PlaceHoldOutcome.Placed)
+                {
+                    throw new InvalidOperationException(
+                        $"Expected PlaceHoldOutcome.Placed, got {holdOutcome}."
                     );
                 }
-            );
-        }
-        finally
-        {
-            if (services is not null)
-            {
-                await services.DisposeAsync();
-            }
-        }
-    }
 
-    private static async Task<LayerBCaseResult> RunHeldChildBlocksParentPurgeAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
+                var holdJudge = new HoldAndSqlStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await holdJudge.VerifyActiveHoldAsync(
+                        "public",
+                        holdId,
+                        expectedEntityId: ClaimEntityIdText,
+                        expectedRecordKey: "10",
+                        expectedReason: "Litigation hold on user claim",
+                        asOf: _sweepAt,
+                        requireNullTenantId: true
+                    ),
+                    "Active hold on AspNetUserClaims"
+                );
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/stock-ef-identity/held-child-blocks-parent-purge",
-                setupAsync: async () =>
-                {
-                    services = BuildServices(
-                        db.TenantRoleConnectionString,
-                        DefaultRules(RetentionPeriod.FromDays(30))
-                    );
+                var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+                LayerBExecutionHelper.EnsureNoEntityFailures(
+                    result.EntityFailures,
+                    "StockEfIdentity held-child sweep"
+                );
 
-                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
-
-                    context.Users.AddRange(
-                        new StockIdentityUser
-                        {
-                            Id = "user-blocked",
-                            UserName = "blocked@example.com",
-                            NormalizedUserName = "BLOCKED@EXAMPLE.COM",
-                            Email = "blocked@example.com",
-                            NormalizedEmail = "BLOCKED@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-blocked",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        },
-                        new StockIdentityUser
-                        {
-                            Id = "user-free",
-                            UserName = "free@example.com",
-                            NormalizedUserName = "FREE@EXAMPLE.COM",
-                            Email = "free@example.com",
-                            NormalizedEmail = "FREE@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-free",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        }
-                    );
-
-                    context.UserClaims.Add(
-                        new StockIdentityUserClaim
-                        {
-                            Id = 10,
-                            UserId = "user-blocked",
-                            ClaimType = "legal",
-                            ClaimValue = "litigation-hold",
-                            CreatedAt = _sweepAt.AddDays(-60),
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
-                    var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-
-                    var holdId = Guid.Parse("b1111111-0000-0000-0000-000000000010");
-                    var holdOutcome = await holds.PlaceAsync(
-                        new PlaceHoldRequest(
-                            holdId,
-                            RetainedRow.ForKey(_claimEntityId, null, 10),
-                            "Litigation hold on user claim"
-                        ),
-                        cancellationToken
-                    );
-
-                    if (holdOutcome != PlaceHoldOutcome.Placed)
-                    {
-                        throw new InvalidOperationException(
-                            $"Expected PlaceHoldOutcome.Placed, got {holdOutcome}."
-                        );
-                    }
-
-                    var holdJudge = new HoldAndSqlStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await holdJudge.VerifyActiveHoldAsync(
-                            "public",
-                            holdId,
-                            expectedEntityId: ClaimEntityIdText,
-                            expectedRecordKey: "10",
-                            expectedReason: "Litigation hold on user claim",
-                            asOf: _sweepAt,
-                            requireNullTenantId: true,
-                            cancellationToken: cancellationToken
-                        ),
-                        "Active hold on AspNetUserClaims"
-                    );
-
-                    var result = await sweep.ExecuteAsync(
-                        RetentionSweepRequest.Untenanted(_sweepAt),
-                        cancellationToken
-                    );
-
-                    if (result.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Sweep reported entity failures: {string.Join("; ", result.EntityFailures)}"
-                        );
-                    }
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUsers",
-                            [
-                                RowExpectation.Present(
-                                    Columns(("Id", "user-blocked")),
-                                    Columns(("Email", "blocked@example.com"))
-                                ),
-                                RowExpectation.Purged(Columns(("Id", "user-free"))),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUsers post-state with held child"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserClaims",
-                            [
-                                RowExpectation.Present(
-                                    Columns(("Id", 10)),
-                                    Columns(("ClaimValue", "litigation-hold"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserClaims post-state with held child"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: null,
-                                RunKind: "sweep",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(
-                                    usersAffected: 1,
-                                    claimsAffected: 0,
-                                    tokensAffected: 0,
-                                    usersBlocked: 1,
-                                    claimsHeld: 1
-                                )
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUsers",
+                        [
+                            RowExpectation.Present(
+                                Columns(("Id", "user-blocked")),
+                                Columns(("Email", "blocked@example.com"))
                             ),
-                            cancellationToken
-                        ),
-                        "Held-child sweep ledger"
+                            RowExpectation.Purged(Columns(("Id", "user-free"))),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUsers post-state with held child"
+                );
+
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserClaims",
+                        [
+                            RowExpectation.Present(
+                                Columns(("Id", 10)),
+                                Columns(("ClaimValue", "litigation-hold"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserClaims post-state with held child"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "sweep",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(
+                                usersAffected: 1,
+                                claimsAffected: 0,
+                                tokensAffected: 0,
+                                usersBlocked: 1,
+                                claimsHeld: 1
+                            )
+                        )
+                    ),
+                    "Held-child sweep ledger"
+                );
+            }
+        );
+
+    [Fact]
+    public Task ErasureUserSubjectAsync() =>
+        LayerBExecutionHelper.RunScenarioAsync<StockEfIdentityDbContext>(
+            fixture,
+            db =>
+                BuildServices(
+                    db.TenantRoleConnectionString,
+                    DefaultRules(RetentionPeriod.FromDays(365))
+                ),
+            context =>
+            {
+                context.Roles.Add(
+                    new StockIdentityRole
+                    {
+                        Id = "role-member",
+                        Name = "Member",
+                        NormalizedName = "MEMBER",
+                        ConcurrencyStamp = "stamp-role-member",
+                    }
+                );
+
+                context.Users.AddRange(
+                    new StockIdentityUser
+                    {
+                        Id = "user-erase",
+                        UserName = "erase@example.com",
+                        NormalizedUserName = "ERASE@EXAMPLE.COM",
+                        Email = "erase@example.com",
+                        NormalizedEmail = "ERASE@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-erase",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    },
+                    new StockIdentityUser
+                    {
+                        Id = "user-keep",
+                        UserName = "keep@example.com",
+                        NormalizedUserName = "KEEP@EXAMPLE.COM",
+                        Email = "keep@example.com",
+                        NormalizedEmail = "KEEP@EXAMPLE.COM",
+                        EmailConfirmed = true,
+                        ConcurrencyStamp = "stamp-keep",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    }
+                );
+
+                context.UserRoles.AddRange(
+                    new StockIdentityUserRole { UserId = "user-erase", RoleId = "role-member" },
+                    new StockIdentityUserRole { UserId = "user-keep", RoleId = "role-member" }
+                );
+
+                context.UserClaims.AddRange(
+                    new StockIdentityUserClaim
+                    {
+                        Id = 20,
+                        UserId = "user-erase",
+                        ClaimType = "tier",
+                        ClaimValue = "pro",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    },
+                    new StockIdentityUserClaim
+                    {
+                        Id = 21,
+                        UserId = "user-keep",
+                        ClaimType = "tier",
+                        ClaimValue = "pro",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    }
+                );
+
+                context.UserLogins.AddRange(
+                    new StockIdentityUserLogin
+                    {
+                        LoginProvider = "GitHub",
+                        ProviderKey = "gh-erase",
+                        ProviderDisplayName = "GitHub",
+                        UserId = "user-erase",
+                    },
+                    new StockIdentityUserLogin
+                    {
+                        LoginProvider = "GitHub",
+                        ProviderKey = "gh-keep",
+                        ProviderDisplayName = "GitHub",
+                        UserId = "user-keep",
+                    }
+                );
+
+                context.UserTokens.AddRange(
+                    new StockIdentityUserToken
+                    {
+                        UserId = "user-erase",
+                        LoginProvider = "Auth",
+                        Name = "Refresh",
+                        Value = "tok-erase",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    },
+                    new StockIdentityUserToken
+                    {
+                        UserId = "user-keep",
+                        LoginProvider = "Auth",
+                        Name = "Refresh",
+                        Value = "tok-keep",
+                        CreatedAt = _sweepAt.AddDays(-2),
+                    }
+                );
+            },
+            async (db, services) =>
+            {
+                var erasure = services.GetRequiredService<IRetentionErasure>();
+                var result = await erasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("user", "user-erase"),
+                        _sweepAt
+                    )
+                );
+
+                if (!result.Complete || result.EntityFailures.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Erasure incomplete (Complete={result.Complete}): {string.Join("; ", result.EntityFailures)}"
                     );
                 }
-            );
-        }
-        finally
-        {
-            if (services is not null)
-            {
-                await services.DisposeAsync();
-            }
-        }
-    }
 
-    private static async Task<LayerBCaseResult> RunErasureUserSubjectAsync(
-        PostgresContainerFixture postgres,
-        string templateName,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await postgres.CreateDatabaseAsync(templateName, cancellationToken);
-        ServiceProvider? services = null;
+                var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUsers",
+                        [
+                            RowExpectation.Purged(Columns(("Id", "user-erase"))),
+                            RowExpectation.Present(
+                                Columns(("Id", "user-keep")),
+                                Columns(("Email", "keep@example.com"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUsers erasure post-state"
+                );
 
-        try
-        {
-            return await LayerBExecutionHelper.RunCaseAsync(
-                "corpus/stock-ef-identity/erasure-user-subject",
-                setupAsync: async () =>
-                {
-                    services = BuildServices(
-                        db.TenantRoleConnectionString,
-                        DefaultRules(RetentionPeriod.FromDays(365))
-                    );
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserRoles",
+                        [
+                            RowExpectation.Purged(
+                                Columns(("UserId", "user-erase"), ("RoleId", "role-member"))
+                            ),
+                            RowExpectation.Present(
+                                Columns(("UserId", "user-keep"), ("RoleId", "role-member")),
+                                Columns()
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserRoles erasure post-state"
+                );
 
-                    await using var context = CreateSeedContext(db.TenantRoleConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserClaims",
+                        [
+                            RowExpectation.Purged(Columns(("Id", 20))),
+                            RowExpectation.Present(
+                                Columns(("Id", 21)),
+                                Columns(("UserId", "user-keep"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserClaims erasure post-state"
+                );
 
-                    context.Roles.Add(
-                        new StockIdentityRole
-                        {
-                            Id = "role-member",
-                            Name = "Member",
-                            NormalizedName = "MEMBER",
-                            ConcurrencyStamp = "stamp-role-member",
-                        }
-                    );
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserLogins",
+                        [
+                            RowExpectation.Purged(
+                                Columns(("LoginProvider", "GitHub"), ("ProviderKey", "gh-erase"))
+                            ),
+                            RowExpectation.Present(
+                                Columns(("LoginProvider", "GitHub"), ("ProviderKey", "gh-keep")),
+                                Columns(("UserId", "user-keep"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserLogins erasure post-state"
+                );
 
-                    context.Users.AddRange(
-                        new StockIdentityUser
-                        {
-                            Id = "user-erase",
-                            UserName = "erase@example.com",
-                            NormalizedUserName = "ERASE@EXAMPLE.COM",
-                            Email = "erase@example.com",
-                            NormalizedEmail = "ERASE@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-erase",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        },
-                        new StockIdentityUser
-                        {
-                            Id = "user-keep",
-                            UserName = "keep@example.com",
-                            NormalizedUserName = "KEEP@EXAMPLE.COM",
-                            Email = "keep@example.com",
-                            NormalizedEmail = "KEEP@EXAMPLE.COM",
-                            EmailConfirmed = true,
-                            ConcurrencyStamp = "stamp-keep",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        }
-                    );
-
-                    context.UserRoles.AddRange(
-                        new StockIdentityUserRole { UserId = "user-erase", RoleId = "role-member" },
-                        new StockIdentityUserRole { UserId = "user-keep", RoleId = "role-member" }
-                    );
-
-                    context.UserClaims.AddRange(
-                        new StockIdentityUserClaim
-                        {
-                            Id = 20,
-                            UserId = "user-erase",
-                            ClaimType = "tier",
-                            ClaimValue = "pro",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        },
-                        new StockIdentityUserClaim
-                        {
-                            Id = 21,
-                            UserId = "user-keep",
-                            ClaimType = "tier",
-                            ClaimValue = "pro",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        }
-                    );
-
-                    context.UserLogins.AddRange(
-                        new StockIdentityUserLogin
-                        {
-                            LoginProvider = "GitHub",
-                            ProviderKey = "gh-erase",
-                            ProviderDisplayName = "GitHub",
-                            UserId = "user-erase",
-                        },
-                        new StockIdentityUserLogin
-                        {
-                            LoginProvider = "GitHub",
-                            ProviderKey = "gh-keep",
-                            ProviderDisplayName = "GitHub",
-                            UserId = "user-keep",
-                        }
-                    );
-
-                    context.UserTokens.AddRange(
-                        new StockIdentityUserToken
-                        {
-                            UserId = "user-erase",
-                            LoginProvider = "Auth",
-                            Name = "Refresh",
-                            Value = "tok-erase",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        },
-                        new StockIdentityUserToken
-                        {
-                            UserId = "user-keep",
-                            LoginProvider = "Auth",
-                            Name = "Refresh",
-                            Value = "tok-keep",
-                            CreatedAt = _sweepAt.AddDays(-2),
-                        }
-                    );
-
-                    await context.SaveChangesAsync(cancellationToken);
-                },
-                actAndJudgeAsync: async () =>
-                {
-                    await using var scope = services!.CreateAsyncScope();
-                    var erasure = scope.ServiceProvider.GetRequiredService<IRetentionErasure>();
-
-                    var result = await erasure.ExecuteAsync(
-                        RetentionErasureRequest.Untenanted(
-                            ErasureScope.For("user", "user-erase"),
-                            _sweepAt
-                        ),
-                        cancellationToken
-                    );
-
-                    if (!result.Complete || result.EntityFailures.Count > 0)
-                    {
-                        throw new InvalidOperationException(
-                            $"Erasure incomplete (Complete={result.Complete}): {string.Join("; ", result.EntityFailures)}"
-                        );
-                    }
-
-                    var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUsers",
-                            [
-                                RowExpectation.Purged(Columns(("Id", "user-erase"))),
-                                RowExpectation.Present(
-                                    Columns(("Id", "user-keep")),
-                                    Columns(("Email", "keep@example.com"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUsers erasure post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserRoles",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(("UserId", "user-erase"), ("RoleId", "role-member"))
-                                ),
-                                RowExpectation.Present(
-                                    Columns(("UserId", "user-keep"), ("RoleId", "role-member")),
-                                    Columns()
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserRoles erasure post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserClaims",
-                            [
-                                RowExpectation.Purged(Columns(("Id", 20))),
-                                RowExpectation.Present(
-                                    Columns(("Id", 21)),
-                                    Columns(("UserId", "user-keep"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserClaims erasure post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserLogins",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(
-                                        ("LoginProvider", "GitHub"),
-                                        ("ProviderKey", "gh-erase")
-                                    )
-                                ),
-                                RowExpectation.Present(
-                                    Columns(
-                                        ("LoginProvider", "GitHub"),
-                                        ("ProviderKey", "gh-keep")
-                                    ),
-                                    Columns(("UserId", "user-keep"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserLogins erasure post-state"
-                    );
-
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await tableJudge.VerifyAsync(
-                            "public",
-                            "AspNetUserTokens",
-                            [
-                                RowExpectation.Purged(
-                                    Columns(
-                                        ("UserId", "user-erase"),
-                                        ("LoginProvider", "Auth"),
-                                        ("Name", "Refresh")
-                                    )
-                                ),
-                                RowExpectation.Present(
-                                    Columns(
-                                        ("UserId", "user-keep"),
-                                        ("LoginProvider", "Auth"),
-                                        ("Name", "Refresh")
-                                    ),
-                                    Columns(("Value", "tok-keep"))
-                                ),
-                            ],
-                            strictRowCount: true,
-                            cancellationToken
-                        ),
-                        "AspNetUserTokens erasure post-state"
-                    );
-
-                    var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
-                    LayerBExecutionHelper.EnsureJudgeMatch(
-                        await ledgerJudge.VerifyRunAsync(
-                            "public",
-                            new ExpectedRetentionRun(
-                                result.SweepId,
-                                TenantId: null,
-                                RunKind: "erasure",
-                                Status: "completed",
-                                RequireCompletedAt: true,
-                                EntitySummaries: BuildSummaries(
-                                    usersAffected: 1,
-                                    claimsAffected: 1,
-                                    tokensAffected: 1
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await tableJudge.VerifyAsync(
+                        "public",
+                        "AspNetUserTokens",
+                        [
+                            RowExpectation.Purged(
+                                Columns(
+                                    ("UserId", "user-erase"),
+                                    ("LoginProvider", "Auth"),
+                                    ("Name", "Refresh")
                                 )
                             ),
-                            cancellationToken
-                        ),
-                        "Erasure ledger"
-                    );
-                }
-            );
-        }
-        finally
-        {
-            if (services is not null)
-            {
-                await services.DisposeAsync();
+                            RowExpectation.Present(
+                                Columns(
+                                    ("UserId", "user-keep"),
+                                    ("LoginProvider", "Auth"),
+                                    ("Name", "Refresh")
+                                ),
+                                Columns(("Value", "tok-keep"))
+                            ),
+                        ],
+                        strictRowCount: true
+                    ),
+                    "AspNetUserTokens erasure post-state"
+                );
+
+                var ledgerJudge = new LedgerJudge(db.AdminConnectionString);
+                LayerBExecutionHelper.EnsureJudgeMatch(
+                    await ledgerJudge.VerifyRunAsync(
+                        "public",
+                        new ExpectedRetentionRun(
+                            result.SweepId,
+                            TenantId: null,
+                            RunKind: "erasure",
+                            Status: "completed",
+                            EntitySummaries: BuildSummaries(
+                                usersAffected: 1,
+                                claimsAffected: 1,
+                                tokensAffected: 1
+                            )
+                        )
+                    ),
+                    "Erasure ledger"
+                );
             }
-        }
-    }
+        );
 
     private static ServiceProvider BuildServices(
         string connectionString,
         IRetentionRuleProvider ruleProvider
-    )
-    {
-        var services = new ServiceCollection();
-        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
-        services.AddSingleton(ruleProvider);
-        services.AddDbContext<StockEfIdentityDbContext>(options =>
-            options.UseNpgsql(connectionString)
-        );
-        services.AddCohort<StockEfIdentityDbContext>(options => options.SingleTenant());
-        return services.BuildServiceProvider();
-    }
-
-    private static StockEfIdentitySeedDbContext CreateSeedContext(string connectionString) =>
-        new(
-            new DbContextOptionsBuilder<StockEfIdentitySeedDbContext>()
-                .UseNpgsql(connectionString)
-                .Options
+    ) =>
+        LayerBExecutionHelper.BuildServiceProvider<StockEfIdentityDbContext>(
+            connectionString,
+            ruleProvider,
+            options => options.SingleTenant(),
+            _sweepAt
         );
 
     private static StaticRuleProvider DefaultRules(RetentionPeriod period) =>
@@ -943,107 +780,6 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
             ),
         ];
 
-    private static void ConfigureHostModel(ModelBuilder modelBuilder)
-    {
-        modelBuilder.Entity<StockIdentityRole>(entity =>
-        {
-            entity.ToTable("AspNetRoles", "public");
-            entity.HasKey(r => r.Id);
-            entity.Property(r => r.Name).HasMaxLength(256);
-            entity.Property(r => r.NormalizedName).HasMaxLength(256);
-            entity.Property(r => r.ConcurrencyStamp).IsConcurrencyToken();
-        });
-
-        modelBuilder.Entity<StockIdentityUser>(entity =>
-        {
-            entity.ToTable("AspNetUsers", "public");
-            entity.HasKey(u => u.Id);
-            entity.Property(u => u.UserName).HasMaxLength(256);
-            entity.Property(u => u.NormalizedUserName).HasMaxLength(256);
-            entity.Property(u => u.Email).HasMaxLength(256);
-            entity.Property(u => u.NormalizedEmail).HasMaxLength(256);
-            entity.Property(u => u.ConcurrencyStamp).IsConcurrencyToken();
-        });
-
-        modelBuilder.Entity<StockIdentityUserRole>(entity =>
-        {
-            entity.ToTable("AspNetUserRoles", "public");
-            entity.HasKey(ur => new { ur.UserId, ur.RoleId });
-            entity
-                .HasOne<StockIdentityUser>()
-                .WithMany()
-                .HasForeignKey(ur => ur.UserId)
-                .OnDelete(DeleteBehavior.Cascade);
-            entity
-                .HasOne<StockIdentityRole>()
-                .WithMany()
-                .HasForeignKey(ur => ur.RoleId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-
-        modelBuilder.Entity<StockIdentityUserClaim>(entity =>
-        {
-            entity.ToTable("AspNetUserClaims", "public");
-            entity.HasKey(uc => uc.Id);
-            entity
-                .HasOne<StockIdentityUser>()
-                .WithMany()
-                .HasForeignKey(uc => uc.UserId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-
-        modelBuilder.Entity<StockIdentityUserLogin>(entity =>
-        {
-            entity.ToTable("AspNetUserLogins", "public");
-            entity.HasKey(ul => new { ul.LoginProvider, ul.ProviderKey });
-            entity.Property(ul => ul.LoginProvider).HasMaxLength(128);
-            entity.Property(ul => ul.ProviderKey).HasMaxLength(128);
-            entity
-                .HasOne<StockIdentityUser>()
-                .WithMany()
-                .HasForeignKey(ul => ul.UserId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-
-        modelBuilder.Entity<StockIdentityUserToken>(entity =>
-        {
-            entity.ToTable("AspNetUserTokens", "public");
-            entity.HasKey(ut => new
-            {
-                ut.UserId,
-                ut.LoginProvider,
-                ut.Name,
-            });
-            entity.Property(ut => ut.LoginProvider).HasMaxLength(128);
-            entity.Property(ut => ut.Name).HasMaxLength(128);
-            entity
-                .HasOne<StockIdentityUser>()
-                .WithMany()
-                .HasForeignKey(ut => ut.UserId)
-                .OnDelete(DeleteBehavior.Cascade);
-        });
-    }
-
-    private sealed class StockEfIdentitySeedDbContext(
-        DbContextOptions<StockEfIdentitySeedDbContext> options
-    ) : DbContext(options)
-    {
-        public DbSet<StockIdentityUser> Users => Set<StockIdentityUser>();
-
-        public DbSet<StockIdentityRole> Roles => Set<StockIdentityRole>();
-
-        public DbSet<StockIdentityUserRole> UserRoles => Set<StockIdentityUserRole>();
-
-        public DbSet<StockIdentityUserClaim> UserClaims => Set<StockIdentityUserClaim>();
-
-        public DbSet<StockIdentityUserLogin> UserLogins => Set<StockIdentityUserLogin>();
-
-        public DbSet<StockIdentityUserToken> UserTokens => Set<StockIdentityUserToken>();
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel(modelBuilder);
-    }
-
     private sealed class StockEfIdentityDbContext(
         DbContextOptions<StockEfIdentityDbContext> options
     ) : DbContext(options)
@@ -1062,7 +798,84 @@ public sealed class StockEfIdentitySuite : ILayerBSuite
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            ConfigureHostModel(modelBuilder);
+            modelBuilder.Entity<StockIdentityRole>(entity =>
+            {
+                entity.ToTable("AspNetRoles", "public");
+                entity.HasKey(r => r.Id);
+                entity.Property(r => r.Name).HasMaxLength(256);
+                entity.Property(r => r.NormalizedName).HasMaxLength(256);
+                entity.Property(r => r.ConcurrencyStamp).IsConcurrencyToken();
+            });
+
+            modelBuilder.Entity<StockIdentityUser>(entity =>
+            {
+                entity.ToTable("AspNetUsers", "public");
+                entity.HasKey(u => u.Id);
+                entity.Property(u => u.UserName).HasMaxLength(256);
+                entity.Property(u => u.NormalizedUserName).HasMaxLength(256);
+                entity.Property(u => u.Email).HasMaxLength(256);
+                entity.Property(u => u.NormalizedEmail).HasMaxLength(256);
+                entity.Property(u => u.ConcurrencyStamp).IsConcurrencyToken();
+            });
+
+            modelBuilder.Entity<StockIdentityUserRole>(entity =>
+            {
+                entity.ToTable("AspNetUserRoles", "public");
+                entity.HasKey(ur => new { ur.UserId, ur.RoleId });
+                entity
+                    .HasOne<StockIdentityUser>()
+                    .WithMany()
+                    .HasForeignKey(ur => ur.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                entity
+                    .HasOne<StockIdentityRole>()
+                    .WithMany()
+                    .HasForeignKey(ur => ur.RoleId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<StockIdentityUserClaim>(entity =>
+            {
+                entity.ToTable("AspNetUserClaims", "public");
+                entity.HasKey(uc => uc.Id);
+                entity
+                    .HasOne<StockIdentityUser>()
+                    .WithMany()
+                    .HasForeignKey(uc => uc.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<StockIdentityUserLogin>(entity =>
+            {
+                entity.ToTable("AspNetUserLogins", "public");
+                entity.HasKey(ul => new { ul.LoginProvider, ul.ProviderKey });
+                entity.Property(ul => ul.LoginProvider).HasMaxLength(128);
+                entity.Property(ul => ul.ProviderKey).HasMaxLength(128);
+                entity
+                    .HasOne<StockIdentityUser>()
+                    .WithMany()
+                    .HasForeignKey(ul => ul.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<StockIdentityUserToken>(entity =>
+            {
+                entity.ToTable("AspNetUserTokens", "public");
+                entity.HasKey(ut => new
+                {
+                    ut.UserId,
+                    ut.LoginProvider,
+                    ut.Name,
+                });
+                entity.Property(ut => ut.LoginProvider).HasMaxLength(128);
+                entity.Property(ut => ut.Name).HasMaxLength(128);
+                entity
+                    .HasOne<StockIdentityUser>()
+                    .WithMany()
+                    .HasForeignKey(ut => ut.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
             modelBuilder.ConfigureCohortTables();
         }
     }

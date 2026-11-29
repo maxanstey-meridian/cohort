@@ -113,33 +113,65 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
 
         var now = new DateTimeOffset(2026, 6, 30, 12, 0, 0, TimeSpan.Zero);
 
-        var resolved = await provider.ResolveAsync(
-            new RetentionResolutionContext("appointments", tenant, now)
+        await using var scenario = await CreateScenarioAsync<RuleProviderPortContext>(
+            provider,
+            o => o.MultiTenant("TenantId"),
+            async ctx =>
+            {
+                ctx.Set<RuleProviderAppointmentEntity>()
+                    .AddRange(
+                        new RuleProviderAppointmentEntity
+                        {
+                            Id = 1,
+                            TenantId = tenantId,
+                            Anchor = now.AddMonths(-7),
+                        },
+                        new RuleProviderAppointmentEntity
+                        {
+                            Id = 2,
+                            TenantId = tenantId,
+                            Anchor = now.AddMonths(-2),
+                        }
+                    );
+                ctx.Set<RuleProviderUnresolvedEntity>()
+                    .Add(
+                        new RuleProviderUnresolvedEntity
+                        {
+                            Id = 1,
+                            TenantId = tenantId,
+                            Anchor = now.AddYears(-5),
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
         );
-        resolved.Should().NotBeNull();
-        resolved!.Period.Should().Be(RetentionPeriod.FromMonths(6));
-        resolved.Strategy.Should().Be(RetentionStrategy.Purge);
-        resolved.LegalMin.Should().Be(RetentionPeriod.FromDays(90));
-        provider.LastContext.Should().NotBeNull();
-        provider.LastContext!.Category.Should().Be("appointments");
-        provider.LastContext.Tenant.Should().Be(equalTenant);
-        provider.LastContext.Now.Should().Be(now);
 
-        var defaultLegalMin = await provider.ResolveAsync(
-            new RetentionResolutionContext("invoices", null, now)
-        );
-        defaultLegalMin.Should().NotBeNull();
-        defaultLegalMin!.Period.Should().Be(RetentionPeriod.FromYears(7));
-        defaultLegalMin.Strategy.Should().Be(RetentionStrategy.Purge);
-        defaultLegalMin.LegalMin.Should().BeNull();
-        provider.LastContext!.Category.Should().Be("invoices");
-        provider.LastContext.Tenant.Should().BeNull();
+        var result = await scenario.SweepAsync(RetentionSweepRequest.Tenanted(tenant, at: now));
 
-        var unresolved = await provider.ResolveAsync(
-            new RetentionResolutionContext("unknown", tenant, now)
+        result
+            .EntityFailures.Should()
+            .ContainSingle(f => f.Contains("unknown", StringComparison.Ordinal));
+        provider.ReceivedContexts.Should().HaveCount(2);
+        provider
+            .ReceivedContexts.Select(c => c.Category)
+            .Should()
+            .BeEquivalentTo(["appointments", "unknown"]);
+        provider
+            .ReceivedContexts.Should()
+            .OnlyContain(c => c.Tenant == equalTenant && c.Now == now);
+
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_sweep_rule_appointments",
+            [RowExpectation.Purged(Row(1)), PresentRow(Row(2))],
+            strictRowCount: true
         );
-        unresolved.Should().BeNull();
-        provider.LastContext!.Category.Should().Be("unknown");
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_sweep_rule_unresolved",
+            [PresentRow(Row(1))],
+            strictRowCount: true
+        );
     }
 
     [Fact]
@@ -1043,7 +1075,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
                 TenantId: null,
                 "sweep",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         vehicleEntityId,
@@ -1207,7 +1238,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
                 TenantId: null,
                 "sweep",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         personEntityId,
@@ -2413,6 +2443,46 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
             modelBuilder.Entity<CalendarBoundaryEntity>(entity =>
             {
                 entity.ToTable("oracle_sweep_cal_boundary");
+                entity.HasKey(e => e.Id);
+            });
+        }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000026")]
+    [Retain("appointments", "Anchor")]
+    private sealed class RuleProviderAppointmentEntity
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000027")]
+    [Retain("unknown", "Anchor")]
+    private sealed class RuleProviderUnresolvedEntity
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class RuleProviderPortContext(DbContextOptions<RuleProviderPortContext> options)
+        : SweepDbContextBase(options)
+    {
+        protected override void MapEntities(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RuleProviderAppointmentEntity>(entity =>
+            {
+                entity.ToTable("oracle_sweep_rule_appointments");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<RuleProviderUnresolvedEntity>(entity =>
+            {
+                entity.ToTable("oracle_sweep_rule_unresolved");
                 entity.HasKey(e => e.Id);
             });
         }

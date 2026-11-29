@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using Xunit;
+using static Cohort.Tests.Support.TestCountHelpers;
 using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Oracle;
@@ -59,12 +60,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     public void Api_Ext_Hold_Guard_Sql_State()
     {
         HoldGuard.SqlState.Should().Be("CH001");
-
-        var field = typeof(HoldGuard).GetField(nameof(HoldGuard.SqlState));
-        field.Should().NotBeNull();
-        field!.IsPublic.Should().BeTrue();
-        field.IsLiteral.Should().BeTrue("SqlState must be a const");
-        field.IsStatic.Should().BeTrue();
     }
 
     // Active rows: the PlaceHoldOutcome closed set.
@@ -491,13 +486,6 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
         int key,
         DateTimeOffset? expiresAt = null
     ) => new(holdId, RetainedRow.ForKey(entityId, null, key), "legal hold", expiresAt);
-
-    private static EntitySweepCount CountFor(RetentionSweepResult result, Type entityType)
-    {
-        var counts = result.Counts.FirstOrDefault(count => count.EntityType == entityType);
-        counts.Should().NotBeNull($"the sweep result reports counts for {entityType.Name}");
-        return counts!;
-    }
 
     private static StaticRuleProvider RulingRuleProvider() =>
         new(

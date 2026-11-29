@@ -236,7 +236,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 "tenant-a",
                 "sweep",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         "invoices",
@@ -261,7 +260,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 "tenant-a",
                 "erasure",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         "profiles",
@@ -301,7 +299,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         );
 
         result.IsMatch.Should().BeFalse();
-        result.Mismatches.Should().NotBeEmpty();
         result.FormatDiagnostics().Should().Contain("purged");
     }
 
@@ -341,7 +338,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         result.IsMatch.Should().BeFalse();
         result.Mismatches.Should().Contain(m => m.Actual == "row missing");
         result.Mismatches.Should().Contain(m => m.Column == "COUNT(*)");
-        result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -393,7 +389,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 && m.Actual == "a@example.test"
             );
         result.Mismatches.Should().Contain(m => m.Key == "id=2" && m.Column == "is_deleted");
-        result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -433,7 +428,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         result.IsMatch.Should().BeFalse();
         result.Mismatches.Should().Contain(m => m.Column == "email");
         result.Mismatches.Should().Contain(m => m.Column == "anonymised_at");
-        result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -474,7 +468,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         noTriggerResult.IsMatch.Should().BeFalse();
         noTriggerResult.Mismatches.Should().Contain(m => m.Actual == "statement succeeded");
         noTriggerResult.Mismatches.Should().Contain(m => m.Actual == "row missing");
-        noTriggerResult.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
 
         var wrongCodeResult = await judge.AssertStatementBlockedWithSqlStateAsync(
             db.AdminConnectionString,
@@ -486,7 +479,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         wrongCodeResult.IsMatch.Should().BeFalse();
         wrongCodeResult.Mismatches.Should().Contain(m => m.Actual == "P0001");
-        wrongCodeResult.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -519,7 +511,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 "tenant-a",
                 "sweep",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         "invoices",
@@ -539,7 +530,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         result.IsMatch.Should().BeFalse();
         result.Mismatches.Should().Contain(m => m.Column == "affected");
         result.Mismatches.Should().Contain(m => m.Column == "record_key" && m.Expected == "inv-2");
-        result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -572,7 +562,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 "tenant-a",
                 "erasure",
                 "completed",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         "profiles",
@@ -769,7 +758,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 "tenant-a",
                 "sweep",
                 "completed",
-                RequireCompletedAt: true,
                 [new ExpectedEntitySummary("invoices", "financial", "purge", Affected: 1)]
             )
         );
@@ -884,7 +872,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 && m.Actual == "b@example.test"
             );
         result.Mismatches.Should().NotContain(m => m.Key == "id=2" && m.Column == "tenant_id");
-        result.FormatDiagnostics().Should().NotBeNullOrWhiteSpace();
     }
 
     [Fact]
@@ -961,14 +948,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var missingRunResult = await judge.VerifyRunAsync(
             "cohort",
-            new ExpectedRetentionRun(
-                Guid.NewGuid(),
-                "tenant-a",
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                []
-            )
+            new ExpectedRetentionRun(Guid.NewGuid(), "tenant-a", "sweep", "completed", [])
         );
         missingRunResult.IsMatch.Should().BeFalse();
         missingRunResult
@@ -977,14 +957,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var mismatchedRunResult = await judge.VerifyRunAsync(
             "cohort",
-            new ExpectedRetentionRun(
-                mismatchedRunId,
-                "tenant-a",
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                []
-            )
+            new ExpectedRetentionRun(mismatchedRunId, "tenant-a", "sweep", "completed", [])
         );
         mismatchedRunResult.IsMatch.Should().BeFalse();
         mismatchedRunResult.Mismatches.Should().Contain(m => m.Column == "tenant_id");
@@ -994,14 +967,7 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
 
         var invertedTimestampsResult = await judge.VerifyRunAsync(
             "cohort",
-            new ExpectedRetentionRun(
-                invertedTimestampsRunId,
-                "tenant-a",
-                "sweep",
-                "completed",
-                RequireCompletedAt: true,
-                []
-            )
+            new ExpectedRetentionRun(invertedTimestampsRunId, "tenant-a", "sweep", "completed", [])
         );
         invertedTimestampsResult.IsMatch.Should().BeFalse();
         invertedTimestampsResult
@@ -1215,7 +1181,6 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
                 tenantId.ToString("D"),
                 "sweep",
                 "succeeded",
-                RequireCompletedAt: true,
                 [
                     new ExpectedEntitySummary(
                         entityId.ToString("D"),

@@ -18,11 +18,8 @@ public sealed record JudgeResult(IReadOnlyList<JudgeMismatch> Mismatches)
 
     public bool IsMatch => Mismatches.Count == 0;
 
-    public static JudgeResult FromMismatches(IReadOnlyList<JudgeMismatch> mismatches)
-    {
-        ArgumentNullException.ThrowIfNull(mismatches);
-        return mismatches.Count == 0 ? Match : new JudgeResult(mismatches);
-    }
+    public static JudgeResult FromMismatches(IReadOnlyList<JudgeMismatch> mismatches) =>
+        mismatches.Count == 0 ? Match : new JudgeResult(mismatches);
 
     public string FormatDiagnostics()
     {

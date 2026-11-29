@@ -23,10 +23,6 @@ public static class OracleScenario
     )
         where TContext : DbContext
     {
-        ArgumentNullException.ThrowIfNull(fixture);
-        ArgumentNullException.ThrowIfNull(ruleProvider);
-        ArgumentNullException.ThrowIfNull(configureOptions);
-
         var database = await fixture.CreateDatabaseAsync(cancellationToken: cancellationToken);
         ServiceProvider? provider = null;
         AsyncServiceScope? scope = null;
@@ -94,10 +90,6 @@ public sealed class OracleScenario<TContext> : IAsyncDisposable
         TContext context
     )
     {
-        ArgumentNullException.ThrowIfNull(database);
-        ArgumentNullException.ThrowIfNull(provider);
-        ArgumentNullException.ThrowIfNull(context);
-
         Database = database;
         _provider = provider;
         Scope = scope;

@@ -13,9 +13,9 @@ tasks:
       - dotnet build Cohort.slnx --no-restore
 
   test:
-    desc: Run non-shortfall tests without rebuilding (excludes Layer B)
+    desc: Run non-shortfall tests without rebuilding
     cmds:
-      - dotnet test Cohort.slnx --no-build --filter "OracleStatus!=shortfall&Category!=LayerB"
+      - dotnet test Cohort.slnx --no-build --filter "OracleStatus!=shortfall"
 
   oracle:junit:
     desc: Run all tests unfiltered and write JUnit XML for the oracle ledger

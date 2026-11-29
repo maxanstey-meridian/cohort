@@ -7,6 +7,7 @@ using Cohort.Modules.Retention.Application;
 using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Domain;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace Cohort.Tests.Modules.Retention;
@@ -305,20 +306,11 @@ public sealed class HostDeleteCascadePlannerTests
             ["id"]
         );
 
-        var tptBase = new RetainedEntityMetadata(
-            typeof(EntityA),
-            _idA,
-            "tpt-base",
-            "tpt_base",
-            "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tpt,
-            PhysicalTables: [baseTarget, ownedDerivedTarget],
-            TphFilter: null,
-            TptHierarchy: new TptHierarchyMetadata(
+        var tptBase = PlainEntity(_idA, "tpt-base", "public", "tpt_base") with
+        {
+            MappingKind = EntityMappingKind.Tpt,
+            PhysicalTables = [baseTarget, ownedDerivedTarget],
+            TptHierarchy = new TptHierarchyMetadata(
                 AncestorTables: [],
                 OwnedDescendantTables: [ownedDerivedTarget],
                 ExcludedSubtypeTables: [separateSubTarget],
@@ -326,26 +318,19 @@ public sealed class HostDeleteCascadePlannerTests
                 AnchorTableIndex: -1,
                 TenantTableIndex: null
             ),
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
-        var tptSeparateSub = new RetainedEntityMetadata(
-            typeof(EntityB),
+        var tptSeparateSub = PlainEntity(
             _idB,
             "tpt-separate-sub",
-            "tpt_separate_sub",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tpt,
-            PhysicalTables: [separateSubTarget, baseTarget],
-            TphFilter: null,
-            TptHierarchy: new TptHierarchyMetadata(
+            "tpt_separate_sub"
+        ) with
+        {
+            EntityType = typeof(EntityB),
+            MappingKind = EntityMappingKind.Tpt,
+            PhysicalTables = [separateSubTarget, baseTarget],
+            TptHierarchy = new TptHierarchyMetadata(
                 AncestorTables: [baseTarget],
                 OwnedDescendantTables: [],
                 ExcludedSubtypeTables: [],
@@ -353,11 +338,7 @@ public sealed class HostDeleteCascadePlannerTests
                 AnchorTableIndex: 0,
                 TenantTableIndex: null
             ),
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
         var derivedChild = PlainEntity(_idC, "derived-child", "public", "owned_derived_children");
         var registry = new FakeRetentionRegistry(tptBase, tptSeparateSub, derivedChild);
@@ -1383,77 +1364,33 @@ public sealed class HostDeleteCascadePlannerTests
     [Fact]
     public async Task Service_populates_fallback_subtype_targets_for_dual_marked_tph_base_with_per_tenant_and_eager_cutoffs()
     {
-        var tphBase = new RetainedEntityMetadata(
-            typeof(HierarchyBase),
+        var tphBase = TphEntity(
             _idA,
             "tph-base-cat",
-            "tph_items",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table("public", "tph_items")],
-            TphFilter: new TphFilterMetadata(
-                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
-                MatchesAllRows: false,
-                IncludedDiscriminatorValues: ["Base"]
-            ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
+            "tph_items",
+            "Base",
+            typeof(HierarchyBase)
         );
 
         // Register derived subtypes in reverse EntityId order to verify deterministic sorting.
-        var tphDerivedTenanted = new RetainedEntityMetadata(
-            typeof(HierarchyDerivedTwo),
+        var tphDerivedTenanted = TphEntity(
             _idC,
             "tph-derived-tenanted-cat",
-            "tph_items",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table("public", "tph_items", TenantColumn())],
-            TphFilter: new TphFilterMetadata(
-                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
-                MatchesAllRows: false,
-                IncludedDiscriminatorValues: ["DerivedTwo"]
-            ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
+            "tph_items",
+            "DerivedTwo",
+            typeof(HierarchyDerivedTwo),
+            multiTenant: true
         );
 
-        var tphDerivedTenantless = new RetainedEntityMetadata(
-            typeof(HierarchyDerivedOne),
+        var tphDerivedTenantless = TphEntity(
             _idB,
             "tph-derived-tenantless-cat",
-            "tph_items",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table("public", "tph_items")],
-            TphFilter: new TphFilterMetadata(
-                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
-                MatchesAllRows: false,
-                IncludedDiscriminatorValues: ["DerivedOne"]
-            ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
+            "tph_items",
+            "DerivedOne",
+            typeof(HierarchyDerivedOne)
         );
 
         var derivedChild = PlainEntity(_idD, "derived-child-cat", "public", "derived_children");
@@ -1611,20 +1548,11 @@ public sealed class HostDeleteCascadePlannerTests
             ["id"]
         );
 
-        var tptBase = new RetainedEntityMetadata(
-            typeof(HierarchyBase),
-            _idA,
-            "tpt-base-cat",
-            "tpt_base",
-            "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Tpt,
-            PhysicalTables: [baseTarget],
-            TphFilter: null,
-            TptHierarchy: new TptHierarchyMetadata(
+        var tptBase = MultiTenantEntity(_idA, "tpt-base-cat", "public", "tpt_base") with
+        {
+            EntityType = typeof(HierarchyBase),
+            MappingKind = EntityMappingKind.Tpt,
+            TptHierarchy = new TptHierarchyMetadata(
                 AncestorTables: [],
                 OwnedDescendantTables: [],
                 ExcludedSubtypeTables: [derivedTarget],
@@ -1632,26 +1560,14 @@ public sealed class HostDeleteCascadePlannerTests
                 AnchorTableIndex: -1,
                 TenantTableIndex: -1
             ),
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
-        var tptDerived = new RetainedEntityMetadata(
-            typeof(HierarchyDerivedOne),
-            _idB,
-            "tpt-derived-cat",
-            "tpt_derived",
-            "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Tpt,
-            PhysicalTables: [derivedTarget, baseTarget],
-            TphFilter: null,
-            TptHierarchy: new TptHierarchyMetadata(
+        var tptDerived = MultiTenantEntity(_idB, "tpt-derived-cat", "public", "tpt_derived") with
+        {
+            EntityType = typeof(HierarchyDerivedOne),
+            MappingKind = EntityMappingKind.Tpt,
+            PhysicalTables = [derivedTarget, baseTarget],
+            TptHierarchy = new TptHierarchyMetadata(
                 AncestorTables: [baseTarget],
                 OwnedDescendantTables: [],
                 ExcludedSubtypeTables: [],
@@ -1659,26 +1575,18 @@ public sealed class HostDeleteCascadePlannerTests
                 AnchorTableIndex: 0,
                 TenantTableIndex: 0
             ),
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
-        var unrelatedTpt = new RetainedEntityMetadata(
-            typeof(EntityB),
+        var unrelatedTpt = MultiTenantEntity(
             _idC,
             "unrelated-tpt-cat",
-            "tpt_unrelated",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Tpt,
-            PhysicalTables: [Table("public", "tpt_unrelated", TenantColumn())],
-            TphFilter: null,
-            TptHierarchy: new TptHierarchyMetadata(
+            "tpt_unrelated"
+        ) with
+        {
+            EntityType = typeof(EntityB),
+            MappingKind = EntityMappingKind.Tpt,
+            TptHierarchy = new TptHierarchyMetadata(
                 AncestorTables: [],
                 OwnedDescendantTables: [],
                 ExcludedSubtypeTables: [],
@@ -1686,11 +1594,7 @@ public sealed class HostDeleteCascadePlannerTests
                 AnchorTableIndex: -1,
                 TenantTableIndex: -1
             ),
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
         var derivedChild = MultiTenantEntity(
             _idD,
@@ -1798,51 +1702,22 @@ public sealed class HostDeleteCascadePlannerTests
 
         var tphIdBase = Guid.Parse("51000000-0000-0000-0000-000000000005");
         var tphIdDerived = Guid.Parse("51000000-0000-0000-0000-000000000006");
-        var tphBase = new RetainedEntityMetadata(
-            typeof(HierarchyBase),
+        var tphBase = TphEntity(
             tphIdBase,
             "tph-tl-base-cat",
-            "tph_tl_items",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table("public", "tph_tl_items")],
-            TphFilter: new TphFilterMetadata(
-                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
-                MatchesAllRows: false,
-                IncludedDiscriminatorValues: ["Base"]
-            ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
+            "tph_tl_items",
+            "Base",
+            typeof(HierarchyBase)
         );
-        var tphDerived = new RetainedEntityMetadata(
-            typeof(HierarchyDerivedOne),
+        var tphDerived = TphEntity(
             tphIdDerived,
             "tph-mt-derived-cat",
-            "tph_tl_items",
             "public",
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table("public", "tph_tl_items", TenantColumn())],
-            TphFilter: new TphFilterMetadata(
-                new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
-                MatchesAllRows: false,
-                IncludedDiscriminatorValues: ["DerivedOne"]
-            ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
+            "tph_tl_items",
+            "DerivedOne",
+            typeof(HierarchyDerivedOne),
+            multiTenant: true
         );
 
         var edges = new[]
@@ -2159,56 +2034,36 @@ public sealed class HostDeleteCascadePlannerTests
         string schema,
         string tableName
     ) =>
-        new(
-            typeof(EntityA),
-            entityId,
-            category,
-            tableName,
-            schema,
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: TenantColumn(),
-            IsTenantless: false,
-            EntityMappingKind.Plain,
-            PhysicalTables: [Table(schema, tableName, TenantColumn())],
-            TphFilter: null,
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        PlainEntity(entityId, category, schema, tableName) with
+        {
+            TenantColumn = TenantColumn(),
+            IsTenantless = false,
+            PhysicalTables = [Table(schema, tableName, TenantColumn())],
+        };
 
     private static RetainedEntityMetadata TphEntity(
         Guid entityId,
         string category,
         string schema,
         string tableName,
-        string discriminatorValue
+        string discriminatorValue,
+        Type? entityType = null,
+        bool multiTenant = false
     ) =>
-        new(
-            typeof(EntityB),
-            entityId,
-            category,
-            tableName,
-            schema,
-            [IntColumn("id")],
-            AnchorColumn(),
-            TenantColumn: null,
-            IsTenantless: true,
-            EntityMappingKind.Tph,
-            PhysicalTables: [Table(schema, tableName)],
-            TphFilter: new TphFilterMetadata(
+        (
+            multiTenant
+                ? MultiTenantEntity(entityId, category, schema, tableName)
+                : PlainEntity(entityId, category, schema, tableName)
+        ) with
+        {
+            EntityType = entityType ?? typeof(EntityB),
+            MappingKind = EntityMappingKind.Tph,
+            TphFilter = new TphFilterMetadata(
                 new ColumnMetadata("discriminator", typeof(string), "text", ValueConverter: null),
                 MatchesAllRows: false,
                 IncludedDiscriminatorValues: [discriminatorValue]
             ),
-            TptHierarchy: null,
-            MappedProperties: new Dictionary<string, MappedPropertyMetadata>(),
-            AnonymiseMembers: [],
-            AnonymisedAtPropertyName: null,
-            ErasureSubjectColumns: []
-        );
+        };
 
     private static ForeignKeyEdge Edge(
         uint oid,
@@ -2364,10 +2219,5 @@ public sealed class HostDeleteCascadePlannerTests
 
             return outcome;
         }
-    }
-
-    private sealed class FakeTimeProvider(DateTimeOffset utcNow) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 }

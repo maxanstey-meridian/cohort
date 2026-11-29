@@ -18,8 +18,6 @@ public sealed partial class StatementLogCapture
 
     public StatementLogCapture(PostgresContainerFixture fixture)
     {
-        ArgumentNullException.ThrowIfNull(fixture);
-
         _fixture = fixture;
         ApplicationName = $"cohort_probe_{Guid.NewGuid():N}";
         // Subtract a small buffer so Docker's 1-second log timestamp granularity never clips lines.
@@ -30,8 +28,6 @@ public sealed partial class StatementLogCapture
 
     public string BuildCapturedConnectionString(string baseConnectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(baseConnectionString);
-
         var builder = new NpgsqlConnectionStringBuilder(baseConnectionString)
         {
             Pooling = false,

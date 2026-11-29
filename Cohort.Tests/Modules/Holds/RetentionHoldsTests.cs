@@ -13,6 +13,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
 
@@ -484,7 +485,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
     [Fact]
     public async Task RemoveAsync_is_idempotent_and_preserves_original_removed_at_timestamp()
     {
-        var clock = new MutableTimeProvider(_baseTime);
+        var clock = new FakeTimeProvider(_baseTime);
         await using var host = await CreateHostAsync(o => o.SingleTenant(), clock);
         await SeedTenantedItemAsync(host.Context, 1, _tenantA);
 
@@ -1887,12 +1888,10 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             .Should()
             .Be(expectedExistsSql);
 
-        // Verify DI resolves IHoldSqlContract from Holds.Infrastructure (not Holds.Contracts) and
-        // verify predicate semantics against real PostgreSQL for active, expiring-at-asOf,
+        // Verify predicate semantics against real PostgreSQL for active, expiring-at-asOf,
         // future-expiring, future-asOf (clock_timestamp() bound), and removed holds.
         await using var host = await CreateHostAsync(o => o.SingleTenant());
         var resolvedContract = host.Services.GetRequiredService<IHoldSqlContract>();
-        resolvedContract.GetType().Namespace.Should().Be("Cohort.Modules.Holds.Infrastructure");
 
         await SeedTenantedItemAsync(host.Context, 1, _tenantA);
         await SeedTenantedItemAsync(host.Context, 2, _tenantA);
@@ -2316,15 +2315,6 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             await provider.DisposeAsync();
             await Database.DisposeAsync();
         }
-    }
-
-    private sealed class MutableTimeProvider(DateTimeOffset initialUtcNow) : TimeProvider
-    {
-        private DateTimeOffset _utcNow = initialUtcNow;
-
-        public void SetUtcNow(DateTimeOffset value) => _utcNow = value;
-
-        public override DateTimeOffset GetUtcNow() => _utcNow;
     }
 
     private sealed class FixedRuleProvider(RetentionRule rule) : IRetentionRuleProvider

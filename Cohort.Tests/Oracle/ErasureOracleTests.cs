@@ -9,8 +9,8 @@ using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Npgsql;
 using Xunit;
+using static Cohort.Tests.Support.TestCountHelpers;
 
 namespace Cohort.Tests.Oracle;
 
@@ -144,7 +144,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                     TenantId: null,
                     RunKind: "erasure",
                     Status: "completed",
-                    RequireCompletedAt: true,
                     EntitySummaries:
                     [
                         new ExpectedEntitySummary(
@@ -233,16 +232,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         Enum.GetNames<ErasureTransaction>()
             .Should()
             .BeEquivalentTo(expectedMembers, "the locked enum exposes exactly these members");
-
-        Enum.TryParse<ErasureTransaction>(nameof(ErasureTransaction.Owned), out var owned)
-            .Should()
-            .BeTrue("Owned is a member of the public ErasureTransaction enum");
-        owned
-            .Should()
-            .Be(
-                ErasureTransaction.Owned,
-                "Owned names an erasure run where Cohort opens, commits, and rolls back its own database transaction per batch"
-            );
     }
 
     [Fact]
@@ -623,7 +612,6 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 TenantId: null,
                 RunKind: "erasure",
                 Status: "completed",
-                RequireCompletedAt: true,
                 EntitySummaries:
                 [
                     new ExpectedEntitySummary(
@@ -770,24 +758,13 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     private static async Task<bool> RetentionRunExistsAsync(
         string adminConnectionString,
         Guid runId
-    )
-    {
-        await using var connection = new NpgsqlConnection(adminConnectionString);
-        await connection.OpenAsync();
-        await using var command = new NpgsqlCommand(
-            "SELECT EXISTS (SELECT 1 FROM public.retention_runs WHERE run_id = @runId);",
-            connection
-        );
-        command.Parameters.AddWithValue("runId", runId);
-        return (bool)(await command.ExecuteScalarAsync())!;
-    }
-
-    private static EntitySweepCount CountFor(ErasureResult result, Type entityType)
-    {
-        var counts = result.Counts.FirstOrDefault(count => count.EntityType == entityType);
-        counts.Should().NotBeNull($"the erasure result reports counts for {entityType.Name}");
-        return counts!;
-    }
+    ) =>
+        await TestSqlHelpers.CountRowsAsync(
+            adminConnectionString,
+            "public.retention_runs",
+            "run_id = @runId",
+            new Dictionary<string, object?> { ["runId"] = runId }
+        ) > 0;
 
     // --- Scenario entities and contexts. ---
 

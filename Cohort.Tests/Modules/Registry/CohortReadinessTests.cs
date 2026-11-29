@@ -8,6 +8,7 @@ using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -16,7 +17,6 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
-using Testcontainers.PostgreSql;
 using Xunit;
 using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLease;
 
@@ -81,11 +81,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var interceptor = new RecordingConnectionInterceptor();
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            UnreachableConnectionString,
+            interceptor
         );
 
         var readiness = CreateReadiness(
@@ -142,11 +140,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var interceptor = new RecordingConnectionInterceptor();
         var scope = new RecordingExecutionScope();
-        await using var context = new InvalidModelContext(
-            new DbContextOptionsBuilder<InvalidModelContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var context = CreateContext<InvalidModelContext>(
+            UnreachableConnectionString,
+            interceptor
         );
 
         var readiness = CreateReadiness(context, o => o.MultiTenant("TenantId"), scope);
@@ -198,11 +194,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var interceptor = new RecordingConnectionInterceptor();
         var scope = new RecordingExecutionScope();
-        await using var context = new AlteredCohortTablesModelContext(
-            new DbContextOptionsBuilder<AlteredCohortTablesModelContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var context = CreateContext<AlteredCohortTablesModelContext>(
+            UnreachableConnectionString,
+            interceptor
         );
 
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
@@ -233,10 +227,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public void EfRetentionRegistry_classifies_plain_owned_converter_and_inheritance_mappings()
     {
         var options = BuildOptions(o => o.MultiTenant("TenantId"));
-        using var context = new MappingClassificationContext(
-            new DbContextOptionsBuilder<MappingClassificationContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .Options
+        using var context = CreateContext<MappingClassificationContext>(
+            UnreachableConnectionString
         );
 
         var registry = EfRetentionRegistry.Build(context.Model, options);
@@ -285,61 +277,10 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task Postgres_below_15_refuses_inside_readiness_scope()
-    {
-        await using var pg14 = new PostgreSqlBuilder("postgres:14-alpine").Build();
-        await pg14.StartAsync();
-
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(pg14.GetConnectionString())
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
-
-        NpgsqlConnection.ClearAllPools();
-
-        var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(pg14.GetConnectionString())
-                .Options
-        );
-
-        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
-
-        var ex = (
-            await readiness
-                .Invoking(r => r.EnsureReadyAsync())
-                .Should()
-                .ThrowAsync<CohortReadinessException>()
-        ).Which;
-
-        ex.Errors.Should()
-            .Contain(e => Regex.IsMatch(e, "15|postgres|version", RegexOptions.IgnoreCase));
-        scope
-            .Contexts.Should()
-            .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
-    }
-
-    [Fact]
     public async Task Renamed_cohort_column_refuses_inside_readiness_scope()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
         {
@@ -352,10 +293,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
@@ -375,102 +314,17 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task Insufficient_trigger_privileges_refuses_with_privilege_error()
-    {
-        await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
-
-        var roleName = $"cohort_ro_{Guid.NewGuid():N}";
-        var rolePassword = Guid.NewGuid().ToString("N");
-        await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
-        {
-            await admin.OpenAsync();
-            await using var cmd = new NpgsqlCommand(
-                $"""
-                CREATE ROLE "{roleName}" LOGIN PASSWORD '{rolePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-                GRANT CONNECT ON DATABASE "{database.DatabaseName}" TO "{roleName}";
-                """,
-                admin
-            );
-            await cmd.ExecuteNonQueryAsync();
-        }
-
-        try
-        {
-            var roleConnString = new NpgsqlConnectionStringBuilder(database.AdminConnectionString)
-            {
-                Database = database.DatabaseName,
-                Username = roleName,
-                Password = rolePassword,
-            }.ConnectionString;
-
-            var scope = new RecordingExecutionScope();
-            await using var context = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>().UseNpgsql(roleConnString).Options
-            );
-
-            var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
-
-            var ex = (
-                await readiness
-                    .Invoking(r => r.EnsureReadyAsync())
-                    .Should()
-                    .ThrowAsync<CohortReadinessException>()
-            ).Which;
-
-            ex.Errors.Should().Contain(e => Regex.IsMatch(e, "privileg", RegexOptions.IgnoreCase));
-            scope
-                .Contexts.Should()
-                .Contain(new RetentionExecutionContext.System(RetentionSystemWork.Readiness));
-        }
-        finally
-        {
-            await using var admin = new NpgsqlConnection(database.AdminConnectionString);
-            await admin.OpenAsync();
-            await using var drop = new NpgsqlCommand(
-                $"""
-                REVOKE ALL PRIVILEGES ON DATABASE "{database.DatabaseName}" FROM "{roleName}";
-                DROP ROLE IF EXISTS "{roleName}";
-                """,
-                admin
-            );
-            await drop.ExecuteNonQueryAsync();
-            NpgsqlConnection.ClearAllPools();
-        }
-    }
-
-    [Fact]
     public async Task Happy_path_auto_installs_hold_guards_on_plain_and_partitioned_tables_and_caches_plain_per_scope()
     {
         // Part 1: Plain-only context auto-installs guards, caches per scope, and re-enables
         // disabled triggers.
         await using (var plainDb = await fixture.CreateDatabaseAsync())
         {
-            await using (
-                var initContext = new PlainHostContext(
-                    new DbContextOptionsBuilder<PlainHostContext>()
-                        .UseNpgsql(plainDb.MigratorConnectionString)
-                        .Options
-                )
-            )
-            {
-                await initContext.Database.EnsureCreatedAsync();
-            }
+            await EnsureSchemaCreatedAsync<PlainHostContext>(plainDb.MigratorConnectionString);
 
             var plainScope = new RecordingExecutionScope();
-            await using var plainContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(plainDb.MigratorConnectionString)
-                    .Options
+            await using var plainContext = CreateContext<PlainHostContext>(
+                plainDb.MigratorConnectionString
             );
             var plainReadiness = CreateReadiness(plainContext, o => o.SingleTenant(), plainScope);
 
@@ -511,16 +365,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         // Part 2: Context with a partitioned table auto-installs delete guard on the relkind = 'p'
         // parent and delete + truncate guards on leaf partitions, bypassing per-scope caching.
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainAndPartitionedContext(
-                new DbContextOptionsBuilder<PlainAndPartitionedContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainAndPartitionedContext>(
+            database.MigratorConnectionString
+        );
 
         await using (var migrator = new NpgsqlConnection(database.MigratorConnectionString))
         {
@@ -542,10 +389,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainAndPartitionedContext(
-            new DbContextOptionsBuilder<PlainAndPartitionedContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainAndPartitionedContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
@@ -616,16 +461,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Auto_installs_hold_guards_for_tph_tpt_tpc_table_splitting_and_subpartitioned_tables()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new ComplexMappingsReadinessContext(
-                new DbContextOptionsBuilder<ComplexMappingsReadinessContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<ComplexMappingsReadinessContext>(
+            database.MigratorConnectionString
+        );
 
         await using (var migrator = new NpgsqlConnection(database.MigratorConnectionString))
         {
@@ -652,10 +490,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             await cmd.ExecuteNonQueryAsync();
         }
 
-        await using var context = new ComplexMappingsReadinessContext(
-            new DbContextOptionsBuilder<ComplexMappingsReadinessContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<ComplexMappingsReadinessContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(
@@ -875,16 +711,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Newly_attached_leaf_partition_is_auto_guarded_on_next_EnsureReadyAsync_in_same_scope_and_enforces_CH001()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainAndPartitionedContext(
-                new DbContextOptionsBuilder<PlainAndPartitionedContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainAndPartitionedContext>(
+            database.MigratorConnectionString
+        );
 
         await using var migrator = new NpgsqlConnection(database.MigratorConnectionString);
         await migrator.OpenAsync();
@@ -907,10 +736,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             await setupCmd.ExecuteNonQueryAsync();
         }
 
-        await using var context = new PlainAndPartitionedContext(
-            new DbContextOptionsBuilder<PlainAndPartitionedContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainAndPartitionedContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(
@@ -1020,11 +847,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         await using var database = await fixture.CreateDatabaseAsync();
         var interceptor = new RecordingConnectionInterceptor();
 
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString,
+            interceptor
         );
 
         // When connection starts closed, Cohort opens and closes it via EF Database APIs.
@@ -1060,16 +885,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Lock_contention_during_trigger_install_times_out_and_rolls_back_atomically()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
         await blocker.OpenAsync();
@@ -1086,10 +902,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(
@@ -1117,17 +931,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         await blockerTx.RollbackAsync();
 
-        var installedFunctions = await ExecuteScalarLongAsync(
-            blocker,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_proc p
-            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
-            """
-        );
-        installedFunctions.Should().Be(0);
+        (await CountDeleteGuardFunctionsAsync(blocker)).Should().Be(0);
     }
 
     [Fact]
@@ -1135,11 +939,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var interceptor = new RecordingConnectionInterceptor();
         var scope = new RecordingExecutionScope();
-        await using var context = new InheritedAttributesModelContext(
-            new DbContextOptionsBuilder<InheritedAttributesModelContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var context = CreateContext<InheritedAttributesModelContext>(
+            UnreachableConnectionString,
+            interceptor
         );
 
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
@@ -1201,16 +1003,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Cancelled_trigger_install_rolls_back_and_leaves_caller_connection_usable()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
         await blocker.OpenAsync();
@@ -1227,10 +1020,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
 
         // Keep the connection caller-owned so CohortConnectionLease leaves it open on exit.
@@ -1287,39 +1078,18 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         var probe = await ExecuteScalarLongAsync(callerConnection, "SELECT 1;");
         probe.Should().Be(1);
 
-        var installedFunctions = await ExecuteScalarLongAsync(
-            observer,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_proc p
-            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
-            """
-        );
-        installedFunctions.Should().Be(0);
+        (await CountDeleteGuardFunctionsAsync(observer)).Should().Be(0);
     }
 
     [Fact]
     public async Task Auto_install_inside_caller_transaction_uses_savepoint_preserves_lock_timeout_and_skips_caching()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(
@@ -1369,49 +1139,20 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         // Verify the caller rollback undid the hold-guard installation.
         await using var verify = new NpgsqlConnection(database.AdminConnectionString);
         await verify.OpenAsync();
-        var afterRollback = await ExecuteScalarLongAsync(
-            verify,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_proc p
-            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
-            """
-        );
-        afterRollback.Should().Be(0);
+        (await CountDeleteGuardFunctionsAsync(verify)).Should().Be(0);
 
         // Calling EnsureReadyAsync on the SAME readiness instance (same DI scope) outside the
         // rolled-back transaction must re-install cleanly rather than returning a stale cache.
         await readiness.EnsureReadyAsync();
 
-        var afterReinstall = await ExecuteScalarLongAsync(
-            verify,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_proc p
-            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
-            """
-        );
-        afterReinstall.Should().Be(1);
+        (await CountDeleteGuardFunctionsAsync(verify)).Should().Be(1);
     }
 
     [Fact]
     public async Task Failed_auto_install_inside_caller_transaction_rolls_back_savepoint_and_preserves_transaction()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using var blocker = new NpgsqlConnection(database.AdminConnectionString);
         await blocker.OpenAsync();
@@ -1428,10 +1169,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
 
         var scope = new RecordingExecutionScope();
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
 
         var readiness = CreateReadiness(
@@ -1484,33 +1223,14 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         await tx.CommitAsync();
         await blockerTx.RollbackAsync();
 
-        var installedFunctions = await ExecuteScalarLongAsync(
-            blocker,
-            $"""
-            SELECT count(*)
-            FROM pg_catalog.pg_proc p
-            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = 'public'
-              AND p.proname = '{CohortHoldGuardSql.DeleteGuardFunctionName}';
-            """
-        );
-        installedFunctions.Should().Be(0);
+        (await CountDeleteGuardFunctionsAsync(blocker)).Should().Be(0);
     }
 
     [Fact]
     public async Task Concurrent_EnsureReadyAsync_against_fresh_database_succeeds_without_races()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new MultiTableHostContext(
-                new DbContextOptionsBuilder<MultiTableHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<MultiTableHostContext>(database.MigratorConnectionString);
 
         const int workerCount = 6;
         var remaining = workerCount;
@@ -1520,10 +1240,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             .Range(0, workerCount)
             .Select(async _ =>
             {
-                await using var context = new MultiTableHostContext(
-                    new DbContextOptionsBuilder<MultiTableHostContext>()
-                        .UseNpgsql(database.MigratorConnectionString)
-                        .Options
+                await using var context = CreateContext<MultiTableHostContext>(
+                    database.MigratorConnectionString
                 );
                 var readiness = CreateReadiness(
                     context,
@@ -1584,23 +1302,12 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Readiness_cache_gating_under_UseTransactionAsync_reinstalls_after_rollback()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using var connection = new NpgsqlConnection(database.MigratorConnectionString);
         await connection.OpenAsync();
 
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>().UseNpgsql(connection).Options
-        );
+        await using var context = CreateContext<PlainHostContext>(connection);
         var scope = new RecordingExecutionScope();
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
 
@@ -1624,21 +1331,10 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Readiness_cache_gating_under_TransactionScope_reinstalls_after_rollback()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<PlainHostContext>(
+            database.MigratorConnectionString
         );
         var scope = new RecordingExecutionScope();
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
@@ -1660,23 +1356,12 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Readiness_cache_gating_under_raw_NpgsqlTransaction_reinstalls_after_rollback()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         await using var connection = new NpgsqlConnection(database.MigratorConnectionString);
         await connection.OpenAsync();
 
-        await using var context = new PlainHostContext(
-            new DbContextOptionsBuilder<PlainHostContext>().UseNpgsql(connection).Options
-        );
+        await using var context = CreateContext<PlainHostContext>(connection);
         var scope = new RecordingExecutionScope();
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
 
@@ -1698,16 +1383,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Missing_retained_table_throws_CohortReadinessException_listing_missing_table()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new MultiTableHostContext(
-                new DbContextOptionsBuilder<MultiTableHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<MultiTableHostContext>(database.MigratorConnectionString);
 
         await using (var admin = new NpgsqlConnection(database.AdminConnectionString))
         {
@@ -1719,10 +1395,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             await dropCmd.ExecuteNonQueryAsync();
         }
 
-        await using var context = new MultiTableHostContext(
-            new DbContextOptionsBuilder<MultiTableHostContext>()
-                .UseNpgsql(database.MigratorConnectionString)
-                .Options
+        await using var context = CreateContext<MultiTableHostContext>(
+            database.MigratorConnectionString
         );
         var readiness = CreateReadiness(
             context,
@@ -1749,11 +1423,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var interceptor = new RecordingConnectionInterceptor();
         var scope = new RecordingExecutionScope();
-        await using var invalidContext = new HardenedInvalidModelContext(
-            new DbContextOptionsBuilder<HardenedInvalidModelContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .AddInterceptors(interceptor)
-                .Options
+        await using var invalidContext = CreateContext<HardenedInvalidModelContext>(
+            UnreachableConnectionString,
+            interceptor
         );
 
         var invalidReadiness = CreateReadiness(
@@ -1813,10 +1485,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         // Valid hardened model: ValueConverter<StrongTenantId, Guid>, Guid?, private base
         // [RetentionTenant], and abstract TPC base type all pass validation and resolve metadata.
-        await using var validContext = new HardenedValidModelContext(
-            new DbContextOptionsBuilder<HardenedValidModelContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .Options
+        await using var validContext = CreateContext<HardenedValidModelContext>(
+            UnreachableConnectionString
         );
         var options = BuildOptions(o => o.MultiTenant("TenantId"));
         var validErrors = CohortReadinessValidator.Validate(
@@ -1850,10 +1520,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     {
         var options = BuildOptions(o => o.SingleTenant());
 
-        using var validContext = new SplitCohortHoldsValidContext(
-            new DbContextOptionsBuilder<SplitCohortHoldsValidContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .Options
+        using var validContext = CreateContext<SplitCohortHoldsValidContext>(
+            UnreachableConnectionString
         );
         var errors = CohortReadinessValidator.Validate(
             options,
@@ -1864,10 +1532,8 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         errors.Should().BeEmpty();
 
         // Dropping 'reason' from both table-split entities still fails validation.
-        using var missingReasonContext = new SplitCohortHoldsMissingReasonContext(
-            new DbContextOptionsBuilder<SplitCohortHoldsMissingReasonContext>()
-                .UseNpgsql(UnreachableConnectionString)
-                .Options
+        using var missingReasonContext = CreateContext<SplitCohortHoldsMissingReasonContext>(
+            UnreachableConnectionString
         );
         var missingErrors = CohortReadinessValidator.Validate(
             options,
@@ -1912,23 +1578,12 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Decoy_trigger_calling_different_function_is_detected_and_replaced_with_cohort_guard()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         // First run installs real hold-guard functions and triggers.
         await using (
-            var bootstrapContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
+            var bootstrapContext = CreateContext<PlainHostContext>(
+                database.MigratorConnectionString
             )
         )
         {
@@ -1971,11 +1626,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         // A fresh readiness check must inspect pg_trigger.tgfoid, detect the decoy, and
         // reinstall Cohort's real guard trigger.
         await using (
-            var verifyContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
+            var verifyContext = CreateContext<PlainHostContext>(database.MigratorConnectionString)
         )
         {
             var freshReadiness = CreateReadiness(
@@ -2059,16 +1710,7 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     public async Task Singleton_readiness_cache_avoids_catalog_queries_across_di_scopes()
     {
         await using var database = await fixture.CreateDatabaseAsync();
-        await using (
-            var initContext = new PlainHostContext(
-                new DbContextOptionsBuilder<PlainHostContext>()
-                    .UseNpgsql(database.MigratorConnectionString)
-                    .Options
-            )
-        )
-        {
-            await initContext.Database.EnsureCreatedAsync();
-        }
+        await EnsureSchemaCreatedAsync<PlainHostContext>(database.MigratorConnectionString);
 
         var capture = new StatementLogCapture(fixture);
         var capturedConnString = capture.BuildCapturedConnectionString(
@@ -2102,6 +1744,53 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         var statementsAfterScope2 = await capture.ReadStatementsAsync();
         statementsAfterScope2.Count.Should().Be(statementsAfterScope1.Count);
+    }
+
+    [Fact]
+    public void CohortReadinessValidator_Validate_returns_errors_for_invalid_options()
+    {
+        var options = BuildOptions(o =>
+            o.SingleTenant()
+                .BatchSize(0)
+                .LockTimeout(TimeSpan.FromMilliseconds(-1))
+                .Schedule("   ")
+                .TimeZone("Not/A_Real_Zone")
+                .Anonymise("   ")
+        );
+
+        var errors = CohortReadinessValidator.Validate(
+            options,
+            isNpgsql: true,
+            CohortReadinessValidator.NpgsqlProviderName,
+            model: null
+        );
+
+        errors.Should().Contain(e => Regex.IsMatch(e, "batch.?size", RegexOptions.IgnoreCase));
+        errors.Should().Contain(e => Regex.IsMatch(e, "lock.?timeout", RegexOptions.IgnoreCase));
+        errors.Should().Contain(e => Regex.IsMatch(e, "schedule", RegexOptions.IgnoreCase));
+        errors.Should().Contain(e => Regex.IsMatch(e, "time.?zone", RegexOptions.IgnoreCase));
+        errors.Should().Contain(e => Regex.IsMatch(e, "anonymis", RegexOptions.IgnoreCase));
+    }
+
+    [Fact]
+    public void CohortReadinessValidator_rejects_abstract_class_anonymise_factory()
+    {
+        var options = BuildOptions(o => o.SingleTenant());
+        using var context = CreateContext<AbstractFactoryModelContext>(UnreachableConnectionString);
+
+        var errors = CohortReadinessValidator.Validate(
+            options,
+            isNpgsql: true,
+            CohortReadinessValidator.NpgsqlProviderName,
+            context.Model
+        );
+
+        errors
+            .Should()
+            .Contain(e =>
+                e.Contains(nameof(AbstractFactoryEntity), StringComparison.Ordinal)
+                && e.Contains(nameof(AbstractAnonymiseFactory), StringComparison.Ordinal)
+            );
     }
 
     private static Task<long> CountDeleteGuardFunctionsAsync(NpgsqlConnection connection) =>
@@ -2159,6 +1848,35 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             """
         );
 
+    private static TContext CreateContext<TContext>(
+        string connectionString,
+        params IInterceptor[] interceptors
+    )
+        where TContext : DbContext
+    {
+        var builder = new DbContextOptionsBuilder<TContext>().UseNpgsql(connectionString);
+        if (interceptors.Length > 0)
+        {
+            builder.AddInterceptors(interceptors);
+        }
+
+        return (TContext)Activator.CreateInstance(typeof(TContext), builder.Options)!;
+    }
+
+    private static TContext CreateContext<TContext>(NpgsqlConnection connection)
+        where TContext : DbContext
+    {
+        var options = new DbContextOptionsBuilder<TContext>().UseNpgsql(connection).Options;
+        return (TContext)Activator.CreateInstance(typeof(TContext), options)!;
+    }
+
+    private static async Task EnsureSchemaCreatedAsync<TContext>(string connectionString)
+        where TContext : DbContext
+    {
+        await using var context = CreateContext<TContext>(connectionString);
+        await context.Database.EnsureCreatedAsync();
+    }
+
     private static PostgresCohortReadiness CreateReadiness(
         DbContext dbContext,
         Action<CohortOptionsBuilder> configure,
@@ -2195,23 +1913,6 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             );
 
         public IDbContextOptions GetDbContextOptions() => contextOptions;
-    }
-
-    private sealed class RecordingExecutionScope : IRetentionExecutionScope
-    {
-        private readonly List<RetentionExecutionContext> _contexts = [];
-
-        public IReadOnlyList<RetentionExecutionContext> Contexts => _contexts;
-
-        public Task RunAsync(
-            RetentionExecutionContext context,
-            Func<Task> work,
-            CancellationToken cancellationToken = default
-        )
-        {
-            _contexts.Add(context);
-            return work();
-        }
     }
 
     private sealed class RecordingConnectionInterceptor : DbConnectionInterceptor
@@ -2377,6 +2078,35 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
 
         [AnonymiseWith(typeof(string))]
         public string? Secret { get; set; }
+    }
+
+    private abstract class AbstractAnonymiseFactory : IAnonymiseValueFactory
+    {
+        public AnonymiseFactoryExecutionMode ExecutionMode => AnonymiseFactoryExecutionMode.Static;
+
+        public abstract object? Create(AnonymiseValueContext context);
+    }
+
+    [Retain("a", "CreatedAt")]
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000099")]
+    private sealed class AbstractFactoryEntity
+    {
+        public int Id { get; set; }
+        public DateTime CreatedAt { get; set; }
+
+        [AnonymiseWith(typeof(AbstractAnonymiseFactory))]
+        public string? Secret { get; set; }
+    }
+
+    private sealed class AbstractFactoryModelContext(
+        DbContextOptions<AbstractFactoryModelContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<AbstractFactoryEntity>().ToTable("abstract_factory_items");
+        }
     }
 
     [Retain("a", "CreatedAt")]

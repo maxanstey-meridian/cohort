@@ -1050,10 +1050,10 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     )
         where TContext : DbContext
     {
-        RecordingReadinessScope? recordingScope = null;
+        RecordingExecutionScope? recordingScope = null;
         if (verifyReadinessScope)
         {
-            recordingScope = new RecordingReadinessScope();
+            recordingScope = new RecordingExecutionScope();
             services.AddSingleton<IRetentionExecutionScope>(recordingScope);
         }
 
@@ -1216,23 +1216,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     {
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
             modelBuilder.ConfigureCohortTables();
-    }
-
-    private sealed class RecordingReadinessScope : IRetentionExecutionScope
-    {
-        private readonly List<RetentionExecutionContext> _contexts = [];
-
-        public IReadOnlyList<RetentionExecutionContext> Contexts => _contexts;
-
-        public Task RunAsync(
-            RetentionExecutionContext context,
-            Func<Task> work,
-            CancellationToken cancellationToken = default
-        )
-        {
-            _contexts.Add(context);
-            return work();
-        }
     }
 
     private sealed class ReadinessAnonymiseHook : IAnonymiseUpdateHook

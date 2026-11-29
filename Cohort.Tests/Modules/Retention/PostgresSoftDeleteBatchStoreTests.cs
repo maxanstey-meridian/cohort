@@ -13,6 +13,7 @@ using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Npgsql;
 using Xunit;
 
@@ -883,7 +884,6 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             store.ExecuteEntityAsync(registry.CohortSchema, runId, null, _asOf, workItem);
         var thrown = await act.Should().ThrowAsync<PostgresException>();
         thrown.Which.SqlState.Should().Be(PostgresErrorCodes.SerializationFailure);
-        thrown.Which.SqlState.Should().NotBe(PostgresErrorCodes.InFailedSqlTransaction);
 
         await callerTx.RollbackAsync();
     }
@@ -2040,6 +2040,19 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
                 e.Property(x => x.DeletedDate).HasColumnName("deleted_date").HasColumnType("date");
             });
 
+            var nullableUtcDateTimeToEpochMs = new ValueConverter<DateTime?, long?>(
+                v =>
+                    v.HasValue
+                        ? new DateTimeOffset(
+                            DateTime.SpecifyKind(v.Value, DateTimeKind.Utc)
+                        ).ToUnixTimeMilliseconds()
+                        : null,
+                ms =>
+                    ms.HasValue
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).UtcDateTime
+                        : null
+            );
+
             modelBuilder.Entity<ConvertedDateTimeSoftDeleteRecord>(e =>
             {
                 e.ToTable("vc_dt_flag_records");
@@ -2049,18 +2062,7 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
                 e.Property(x => x.IsDeleted).HasColumnName("is_deleted");
                 e.Property(x => x.DeletedAt)
                     .HasColumnName("deleted_at_epoch_ms")
-                    .HasConversion(
-                        v =>
-                            v.HasValue
-                                ? new DateTimeOffset(
-                                    DateTime.SpecifyKind(v.Value, DateTimeKind.Utc)
-                                ).ToUnixTimeMilliseconds()
-                                : (long?)null,
-                        ms =>
-                            ms.HasValue
-                                ? DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).UtcDateTime
-                                : (DateTime?)null
-                    );
+                    .HasConversion(nullableUtcDateTimeToEpochMs);
             });
 
             modelBuilder.Entity<ConvertedDateTimeTimestampRecord>(e =>
@@ -2071,18 +2073,7 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
                 e.Property(x => x.ClosedAt).HasColumnName("closed_at");
                 e.Property(x => x.DeletedAt)
                     .HasColumnName("deleted_at_epoch_ms")
-                    .HasConversion(
-                        v =>
-                            v.HasValue
-                                ? new DateTimeOffset(
-                                    DateTime.SpecifyKind(v.Value, DateTimeKind.Utc)
-                                ).ToUnixTimeMilliseconds()
-                                : (long?)null,
-                        ms =>
-                            ms.HasValue
-                                ? DateTimeOffset.FromUnixTimeMilliseconds(ms.Value).UtcDateTime
-                                : (DateTime?)null
-                    );
+                    .HasConversion(nullableUtcDateTimeToEpochMs);
             });
 
             modelBuilder.Entity<OutboxEntry>(e =>

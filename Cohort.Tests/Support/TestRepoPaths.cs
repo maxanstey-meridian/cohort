@@ -20,9 +20,5 @@ public static class TestRepoPaths
         );
     }
 
-    public static string Resolve(string relativePath)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(relativePath);
-        return Path.Combine(FindRepoRoot(), relativePath);
-    }
+    public static string Resolve(string relativePath) => Path.Combine(FindRepoRoot(), relativePath);
 }

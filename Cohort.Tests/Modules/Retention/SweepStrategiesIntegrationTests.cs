@@ -3,10 +3,12 @@ using Cohort.Application;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
 
@@ -40,7 +42,7 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
                     )
         );
 
-        await ExecuteSqlAsync(
+        await TestSqlHelpers.ExecuteSqlAsync(
             host.Database.MigratorConnectionString,
             """
             CREATE OR REPLACE FUNCTION public.reject_history_rewrite()
@@ -670,6 +672,62 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
     }
 
     [Fact]
+    public async Task Custom_SoftDeleteWriter_returning_null_empty_or_whitespace_property_records_EntityFailure_without_touching_rows()
+    {
+        var cases = new (ISoftDeleteWriter Writer, string ExpectedMessageFragment)[]
+        {
+            (new NullAssignmentsSoftDeleteWriter(), "no column assignments"),
+            (new EmptyAssignmentsSoftDeleteWriter(), "no column assignments"),
+            (new WhitespacePropertySoftDeleteWriter(), "empty property name"),
+        };
+
+        foreach (var (writer, expectedFragment) in cases)
+        {
+            await using var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    (
+                        "misc-sd",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.SoftDelete)
+                    ),
+                    ("misc-anon", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant().SoftDelete(writer)
+            );
+
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(
+                    new MiscSoftDeleteRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Note = "untouched",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result
+                .EntityFailures.Should()
+                .ContainSingle(f =>
+                    f.Contains(nameof(MiscSoftDeleteRow), StringComparison.Ordinal)
+                    && f.Contains(expectedFragment, StringComparison.Ordinal)
+                );
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            var sdRow = await host.Context.Set<MiscSoftDeleteRow>().AsNoTracking().SingleAsync();
+            sdRow.DeletedAt.Should().BeNull();
+            sdRow.Note.Should().Be("untouched");
+            (await host.Context.Set<MiscValidPurgeRow>().CountAsync()).Should().Be(0);
+        }
+    }
+
+    [Fact]
     public async Task Non_utc_asOf_offset_is_preserved_across_writer_hook_factory_and_steps_while_db_stores_equivalent_instant()
     {
         var callerAsOf = new DateTimeOffset(2026, 6, 15, 14, 0, 0, TimeSpan.FromHours(2));
@@ -912,7 +970,7 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         );
         services.AddCohort<TContext>(configureOptions);
         services.AddSingleton(ruleProvider);
-        services.AddSingleton<TimeProvider>(new FixedTimeProvider(_sweepAt));
+        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
         extraRegistrations?.Invoke(services);
 
         var provider = services.BuildServiceProvider();
@@ -922,14 +980,6 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
 
         var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
         return new IntegrationHost<TContext>(database, provider, scope, context, sweep);
-    }
-
-    private static async Task ExecuteSqlAsync(string connectionString, string sql)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(sql, conn);
-        await cmd.ExecuteNonQueryAsync();
     }
 
     private static async Task<long> ExecuteScalarInt64Async(NpgsqlConnection conn, string sql)
@@ -958,36 +1008,6 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
             await provider.DisposeAsync();
             await database.DisposeAsync();
         }
-    }
-
-    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => utcNow;
-    }
-
-    private sealed class StaticRuleProvider(params (string Category, RetentionRule? Rule)[] entries)
-        : IRetentionRuleProvider
-    {
-        private readonly Dictionary<string, RetentionRule?> _map = entries.ToDictionary(
-            e => e.Category,
-            e => e.Rule,
-            StringComparer.Ordinal
-        );
-
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(_map.TryGetValue(context.Category, out var rule) ? rule : null);
-    }
-
-    private sealed class DelegateRuleProvider(
-        Func<RetentionResolutionContext, RetentionRule?> resolve
-    ) : IRetentionRuleProvider
-    {
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(resolve(context));
     }
 
     private sealed class PerRowPhoneFactory : IAnonymiseValueFactory
@@ -1371,6 +1391,33 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
 
         public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
             [new ColumnAssignment.Set("Note", "should-not-write")];
+    }
+
+    private sealed class NullAssignmentsSoftDeleteWriter : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "DeletedAt";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
+            null!;
+    }
+
+    private sealed class EmptyAssignmentsSoftDeleteWriter : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "DeletedAt";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
+            [];
+    }
+
+    private sealed class WhitespacePropertySoftDeleteWriter : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "DeletedAt";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
+            [
+                new ColumnAssignment.Set("   ", "bad"),
+                new ColumnAssignment.Set("DeletedAt", context.Now),
+            ];
     }
 
     private sealed class UnregisteredDependency;

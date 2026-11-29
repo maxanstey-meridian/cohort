@@ -16,6 +16,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
+using static Cohort.Tests.Support.TestCountHelpers;
 using static Cohort.Tests.Support.TestSqlHelpers;
 using DataIsolationLevel = System.Data.IsolationLevel;
 using TxIsolationLevel = System.Transactions.IsolationLevel;
@@ -1132,13 +1133,6 @@ public sealed class RuntimeOracleTests(
         (await RowExistsAsync(db.AdminConnectionString, lockedRowId))
             .Should()
             .BeFalse("the previously locked row is retired after the lock is released");
-    }
-
-    private static EntitySweepCount CountFor(RetentionSweepResult result, Type entityType)
-    {
-        var counts = result.Counts.FirstOrDefault(count => count.EntityType == entityType);
-        counts.Should().NotBeNull($"the sweep result reports counts for {entityType.Name}");
-        return counts!;
     }
 
     private static string IsolationLevelName(DataIsolationLevel isolationLevel) =>

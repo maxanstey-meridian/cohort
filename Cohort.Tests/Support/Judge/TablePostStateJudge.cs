@@ -9,7 +9,6 @@ public sealed class TablePostStateJudge
 
     public TablePostStateJudge(string adminConnectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(adminConnectionString);
         _adminConnectionString = adminConnectionString;
     }
 
@@ -21,10 +20,6 @@ public sealed class TablePostStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-        ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        ArgumentNullException.ThrowIfNull(expectations);
-
         await using var connection = new NpgsqlConnection(_adminConnectionString);
         await connection.OpenAsync(cancellationToken);
 
@@ -47,11 +42,6 @@ public sealed class TablePostStateJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(adminConnection);
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-        ArgumentException.ThrowIfNullOrWhiteSpace(table);
-        ArgumentNullException.ThrowIfNull(expectations);
-
         var qualifiedTable = $"{QuoteIdentifier(schema)}.{QuoteIdentifier(table)}";
         var displayTable = $"{schema}.{table}";
         var mismatches = new List<JudgeMismatch>();
@@ -593,11 +583,8 @@ public sealed class TablePostStateJudge
         return string.Join(" AND ", predicates);
     }
 
-    internal static string QuoteIdentifier(string identifier)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(identifier);
-        return $"\"{identifier.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
-    }
+    internal static string QuoteIdentifier(string identifier) =>
+        $"\"{identifier.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 
     internal static string FormatKey(IReadOnlyDictionary<string, object?> keyValues) =>
         string.Join(

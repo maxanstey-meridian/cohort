@@ -16,6 +16,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
 using static Cohort.Tests.Support.TestSqlHelpers;
@@ -146,41 +147,19 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        var ukRuns = 0;
-        var ukOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_jurisdictionEntityId, ukTenantId, 1)],
-            async ct =>
-            {
-                ukRuns++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_jurisdiction WHERE "Id" = 1;""",
-                    ct
-                );
-            },
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_jurisdictionEntityId, ukTenantId, 1),
             ukTenant
         );
 
-        ukOutcome.Should().Be(HostDeleteOutcome.Protected);
-        ukRuns.Should().Be(0);
-
-        var usRuns = 0;
-        var usOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_jurisdictionEntityId, usTenantId, 2)],
-            async ct =>
-            {
-                usRuns++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_jurisdiction WHERE "Id" = 2;""",
-                    ct
-                );
-            },
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_jurisdictionEntityId, usTenantId, 2),
+            """DELETE FROM public.hd_jurisdiction WHERE "Id" = 2;""",
             usTenant
         );
-
-        usOutcome.Should().Be(HostDeleteOutcome.Executed);
-        usRuns.Should().Be(1);
 
         received
             .Should()
@@ -343,36 +322,19 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         foreach (var protectedId in new[] { 1, 2, 3, 4 })
         {
-            var runs = 0;
-            var outcome = await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_transParentEntityId, null, protectedId)],
-                async _ => runs++
+            await AssertProtectedAsync(
+                scenario.Guard,
+                RetainedRow.ForKey(_transParentEntityId, null, protectedId),
+                because: $"parent {protectedId} has a protected transitive cascade descendant"
             );
-            outcome
-                .Should()
-                .Be(
-                    HostDeleteOutcome.Protected,
-                    $"parent {protectedId} has a protected transitive cascade descendant"
-                );
-            runs.Should().Be(0);
         }
 
-        var executedRuns = 0;
-        var executedOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_transParentEntityId, null, 5)],
-            async ct =>
-            {
-                executedRuns++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_trans_parents WHERE "Id" = 5;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_transParentEntityId, null, 5),
+            """DELETE FROM public.hd_trans_parents WHERE "Id" = 5;"""
         );
-
-        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
-        executedRuns.Should().Be(1);
 
         var remainingParents = await scenario
             .Context.Set<TransParent>()
@@ -425,22 +387,12 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
         hold.Should().Be(PlaceHoldOutcome.Placed);
 
-        var runs = 0;
-        var outcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_matchSimpleParentId, null, 10, 20)],
-            async ct =>
-            {
-                runs++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_ms_parents WHERE "KeyA" = 10 AND "KeyB" = 20;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_matchSimpleParentId, null, 10, 20),
+            """DELETE FROM public.hd_ms_parents WHERE "KeyA" = 10 AND "KeyB" = 20;"""
         );
-
-        outcome.Should().Be(HostDeleteOutcome.Executed);
-        runs.Should().Be(1);
 
         (await scenario.Context.Set<MatchSimpleParent>().CountAsync()).Should().Be(0);
         (await scenario.Context.Set<MatchSimpleChild>().CountAsync()).Should().Be(1);
@@ -510,29 +462,17 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
         hold.Should().Be(PlaceHoldOutcome.Placed);
 
-        var blockedRuns = 0;
-        var blocked = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_selfRefNodeEntityId, null, 1)],
-            async _ => blockedRuns++
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_selfRefNodeEntityId, null, 1)
         );
-        blocked.Should().Be(HostDeleteOutcome.Protected);
-        blockedRuns.Should().Be(0);
 
-        var allowedRuns = 0;
-        var allowed = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_selfRefNodeEntityId, null, 10)],
-            async ct =>
-            {
-                allowedRuns++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_self_nodes WHERE "Id" = 10;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_selfRefNodeEntityId, null, 10),
+            """DELETE FROM public.hd_self_nodes WHERE "Id" = 10;"""
         );
-        allowed.Should().Be(HostDeleteOutcome.Executed);
-        allowedRuns.Should().Be(1);
 
         var remaining = await scenario
             .Context.Set<SelfRefNode>()
@@ -703,96 +643,49 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         // DateTimeOffset: anchor == cutoff -> Executed; anchor > cutoff -> Protected;
         // NULL anchor -> Executed.
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDtoEntityId, null, 1)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_boundary_dto WHERE "Id" = 1;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
-
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDtoEntityId, null, 2)],
-                _ => throw new InvalidOperationException("must not run")
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Protected);
-
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDtoEntityId, null, 3)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_boundary_dto WHERE "Id" = 3;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryDtoEntityId, null, 1),
+            """DELETE FROM public.hd_boundary_dto WHERE "Id" = 1;"""
+        );
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_boundaryDtoEntityId, null, 2)
+        );
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryDtoEntityId, null, 3),
+            """DELETE FROM public.hd_boundary_dto WHERE "Id" = 3;"""
+        );
 
         // DateOnly: anchor == cutoffDate -> Executed; anchor > cutoffDate -> Protected;
         // NULL anchor -> Executed.
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDateEntityId, null, 1)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_boundary_date WHERE "Id" = 1;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
-
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDateEntityId, null, 2)],
-                _ => throw new InvalidOperationException("must not run")
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Protected);
-
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryDateEntityId, null, 3)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_boundary_date WHERE "Id" = 3;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryDateEntityId, null, 1),
+            """DELETE FROM public.hd_boundary_date WHERE "Id" = 1;"""
+        );
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_boundaryDateEntityId, null, 2)
+        );
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryDateEntityId, null, 3),
+            """DELETE FROM public.hd_boundary_date WHERE "Id" = 3;"""
+        );
 
         // LegalMin == RetentionPeriod.Zero -> Executed even with anchor == asOf.
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_boundaryZeroEntityId, null, 1)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_boundary_zero WHERE "Id" = 1;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryZeroEntityId, null, 1),
+            """DELETE FROM public.hd_boundary_zero WHERE "Id" = 1;"""
+        );
 
         (await scenario.Context.Set<BoundaryDtoRow>().Select(r => r.Id).ToListAsync())
             .Should()
@@ -1019,7 +912,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        await WaitForUnGrantedLockAsync(scenario.Database.AdminConnectionString);
+        await PgLockWaiter.WaitForBlockedBackendAsync(scenario.Database.AdminConnectionString);
 
         // Commit Actor 1's hold; Actor 2 unblocks, re-checks in a fresh READ COMMITTED snapshot,
         // sees the hold, and returns Protected without invoking deleteAction.
@@ -1092,7 +985,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             )
         );
 
-        await WaitForUnGrantedLockAsync(scenario.Database.AdminConnectionString);
+        await PgLockWaiter.WaitForBlockedBackendAsync(scenario.Database.AdminConnectionString);
 
         // Release Actor 1 so it deletes row 1 and commits.
         releaseDeleteAction.SetResult();
@@ -1162,68 +1055,35 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
 
         // TPH: row 1 inside LegalMin -> Protected; row 2 past LegalMin -> Executed.
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_tphRetainedEntityId, null, 1)],
-                _ => throw new InvalidOperationException("must not run")
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Protected);
-        (
-            await scenario.Guard.ExecuteAsync(
-                [RetainedRow.ForKey(_tphRetainedEntityId, null, 2)],
-                ct =>
-                    ExecuteSqlAsync(
-                        scenario.Context,
-                        """DELETE FROM public.hd_tph WHERE "Id" = 2;""",
-                        ct
-                    )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_tphRetainedEntityId, null, 1)
+        );
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_tphRetainedEntityId, null, 2),
+            """DELETE FROM public.hd_tph WHERE "Id" = 2;"""
+        );
 
         // TPT: anchor lives on base table; row 1 inside LegalMin -> Protected; row 2 -> Executed.
-        (
-            await scenario.Guard.ExecuteAsync([RetainedRow.ForKey(_tptSubEntityId, null, 1)], _ =>
-                throw new InvalidOperationException("must not run")
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Protected);
-        (
-            await scenario.Guard.ExecuteAsync([RetainedRow.ForKey(_tptSubEntityId, null, 2)], ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_tpt_base WHERE "Id" = 2;""",
-                    ct
-                )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_tptSubEntityId, null, 1));
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_tptSubEntityId, null, 2),
+            """DELETE FROM public.hd_tpt_base WHERE "Id" = 2;"""
+        );
 
         // TPC: row 1 in concrete table A inside LegalMin -> Protected;
         // row 2 in concrete table B -> Executed.
-        (
-            await scenario.Guard.ExecuteAsync([RetainedRow.ForKey(_tpcBaseEntityId, null, 1)], _ =>
-                throw new InvalidOperationException("must not run")
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Protected);
-        (
-            await scenario.Guard.ExecuteAsync([RetainedRow.ForKey(_tpcBaseEntityId, null, 2)], ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_tpc_b WHERE "Id" = 2;""",
-                    ct
-                )
-            )
-        )
-            .Should()
-            .Be(HostDeleteOutcome.Executed);
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_tpcBaseEntityId, null, 1));
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_tpcBaseEntityId, null, 2),
+            """DELETE FROM public.hd_tpc_b WHERE "Id" = 2;"""
+        );
     }
 
     [Fact]
@@ -1324,7 +1184,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+        await PgLockWaiter.WaitForBlockedBackendAsync(scenario.Database.AdminConnectionString);
 
         // Commit Actor A: node 2's ctid has now moved and node 3 is visible under node 2.
         // Actor B must re-discover and lock BOTH node 2 (new ctid) and node 3 before Statement 2
@@ -1346,7 +1206,14 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             recentAnchor
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 2);
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: """WHERE "Id" = 2"""
+        );
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: """WHERE "Id" = 3"""
+        );
 
         releaseDeleteAction.SetResult();
 
@@ -1432,11 +1299,17 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
         var updateMidTask = ExecuteUpdateAsync(
             scenario.Database.MigratorConnectionString,
-            """UPDATE public.hd_tpt_owned_mid SET "MidNote" = 'concurrent' WHERE "Id" = 1;""",
-            recentAnchor
+            """UPDATE public.hd_tpt_owned_mid SET "MidNote" = 'concurrent' WHERE "Id" = 1;"""
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 2);
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: "hd_tpt_owned_children"
+        );
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: "hd_tpt_owned_mid"
+        );
 
         releaseDeleteAction.SetResult();
 
@@ -1457,37 +1330,12 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000102");
         var received = new ConcurrentQueue<RetentionResolutionContext>();
 
-        var provider = new DelegateRuleProvider(ctx =>
-        {
-            received.Enqueue(ctx);
-            if (ctx.Category == "hd-mt-parent")
-            {
-                return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
-            }
-
-            if (ctx.Category == "hd-mt-child")
-            {
-                if (ctx.Tenant?.Id == tenantA)
-                {
-                    return new RetentionRule(
-                        RetentionPeriod.Zero,
-                        RetentionStrategy.Purge,
-                        RetentionPeriod.FromDays(30)
-                    );
-                }
-
-                if (ctx.Tenant?.Id == tenantB)
-                {
-                    return new RetentionRule(
-                        RetentionPeriod.Zero,
-                        RetentionStrategy.Purge,
-                        RetentionPeriod.FromDays(90)
-                    );
-                }
-            }
-
-            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
-        });
+        var provider = CreatePerTenantCascadeRuleProvider(
+            "hd-mt-child",
+            tenantA,
+            tenantB,
+            received
+        );
 
         await using var scenario = await CreateFixedClockScenarioAsync<MtCascadeDbContext>(
             provider,
@@ -1556,37 +1404,14 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        var runs1 = 0;
-        var outcome1 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtParentEntityId, null, 1)],
-            async _ => runs1++
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_mtParentEntityId, null, 1));
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_mtParentEntityId, null, 2));
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_mtParentEntityId, null, 3),
+            """DELETE FROM public.hd_mt_parents WHERE "Id" = 3;"""
         );
-        outcome1.Should().Be(HostDeleteOutcome.Protected);
-        runs1.Should().Be(0);
-
-        var runs2 = 0;
-        var outcome2 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtParentEntityId, null, 2)],
-            async _ => runs2++
-        );
-        outcome2.Should().Be(HostDeleteOutcome.Protected);
-        runs2.Should().Be(0);
-
-        var runs3 = 0;
-        var outcome3 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtParentEntityId, null, 3)],
-            async ct =>
-            {
-                runs3++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_mt_parents WHERE "Id" = 3;""",
-                    ct
-                );
-            }
-        );
-        outcome3.Should().Be(HostDeleteOutcome.Executed);
-        runs3.Should().Be(1);
 
         received.Where(c => c.Category == "hd-mt-child").Should().NotContain(c => c.Tenant == null);
         received
@@ -1615,31 +1440,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000201");
         var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000202");
 
-        var provider = new DelegateRuleProvider(ctx =>
-        {
-            if (ctx.Category == "hd-mt-strong-child")
-            {
-                if (ctx.Tenant?.Id == tenantA)
-                {
-                    return new RetentionRule(
-                        RetentionPeriod.Zero,
-                        RetentionStrategy.Purge,
-                        RetentionPeriod.FromDays(30)
-                    );
-                }
-
-                if (ctx.Tenant?.Id == tenantB)
-                {
-                    return new RetentionRule(
-                        RetentionPeriod.Zero,
-                        RetentionStrategy.Purge,
-                        RetentionPeriod.FromDays(90)
-                    );
-                }
-            }
-
-            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
-        });
+        var provider = CreatePerTenantCascadeRuleProvider("hd-mt-strong-child", tenantA, tenantB);
 
         await using var scenario =
             await CreateFixedClockScenarioAsync<MtStrongTenantCascadeDbContext>(
@@ -1703,37 +1504,20 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                 }
             );
 
-        var runs1 = 0;
-        var outcome1 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 1)],
-            async _ => runs1++
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_mtStrongParentEntityId, null, 1)
         );
-        outcome1.Should().Be(HostDeleteOutcome.Protected);
-        runs1.Should().Be(0);
-
-        var runs2 = 0;
-        var outcome2 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 2)],
-            async _ => runs2++
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_mtStrongParentEntityId, null, 2)
         );
-        outcome2.Should().Be(HostDeleteOutcome.Protected);
-        runs2.Should().Be(0);
-
-        var runs3 = 0;
-        var outcome3 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_mtStrongParentEntityId, null, 3)],
-            async ct =>
-            {
-                runs3++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_mt_strong_parents WHERE "Id" = 3;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_mtStrongParentEntityId, null, 3),
+            """DELETE FROM public.hd_mt_strong_parents WHERE "Id" = 3;"""
         );
-        outcome3.Should().Be(HostDeleteOutcome.Executed);
-        runs3.Should().Be(1);
 
         var remainingParents = await scenario
             .Context.Set<MtStrongTenantParent>()
@@ -1899,56 +1683,26 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         hold.Should().Be(PlaceHoldOutcome.Placed);
 
         // Chain 1: held at a3 -> Protected
-        var runs1 = 0;
-        var outcome1 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycAEntityId, null, 1)],
-            async _ => runs1++
-        );
-        outcome1.Should().Be(HostDeleteOutcome.Protected);
-        runs1.Should().Be(0);
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_cycAEntityId, null, 1));
 
         // Chain 2: LegalMin at a13 -> Protected
-        var runs2 = 0;
-        var outcome2 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycAEntityId, null, 11)],
-            async _ => runs2++
-        );
-        outcome2.Should().Be(HostDeleteOutcome.Protected);
-        runs2.Should().Be(0);
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_cycAEntityId, null, 11));
 
         // Chain 3: unprotected 5-node chain -> Executed
-        var runs3 = 0;
-        var outcome3 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycAEntityId, null, 21)],
-            async ct =>
-            {
-                runs3++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 21;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_cycAEntityId, null, 21),
+            """DELETE FROM public.hd_cyc_a WHERE "Id" = 21;"""
         );
-        outcome3.Should().Be(HostDeleteOutcome.Executed);
-        runs3.Should().Be(1);
 
         // Chain 4: true data cycle a31 <-> b31 -> terminates and Executed
-        var runs4 = 0;
-        var outcome4 = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycAEntityId, null, 31)],
-            async ct =>
-            {
-                runs4++;
-                await ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 31;""",
-                    ct
-                );
-            }
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_cycAEntityId, null, 31),
+            """DELETE FROM public.hd_cyc_a WHERE "Id" = 31;"""
         );
-        outcome4.Should().Be(HostDeleteOutcome.Executed);
-        runs4.Should().Be(1);
 
         var remainingA = await scenario
             .Context.Set<CycNodeA>()
@@ -2093,7 +1847,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+        await PgLockWaiter.WaitForBlockedBackendAsync(scenario.Database.AdminConnectionString);
         enteredDeleteAction.Task.IsCompleted.Should().BeFalse();
 
         // Commit Actor A: b1's ctid has moved and a2 -> b2 are now visible. Actor B's fixpoint loop
@@ -2120,7 +1874,18 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             recentAnchor
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 3);
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: """hd_cyc_b%WHERE "Id" = 1"""
+        );
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: """hd_cyc_a%WHERE "Id" = 2"""
+        );
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            scenario.Database.AdminConnectionString,
+            querySubstring: """hd_cyc_b%WHERE "Id" = 2"""
+        );
 
         releaseDeleteAction.SetResult();
 
@@ -2136,32 +1901,18 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         // Also assert StatementLogCapture emits deterministic ORDER BY before FOR UPDATE on both
         // cycle node tables in ascending node_id order (hd_cyc_a before hd_cyc_b).
-        var capture = new StatementLogCapture(fixture);
-        var capturedConnString = capture.BuildCapturedConnectionString(
-            scenario.Database.MigratorConnectionString
-        );
-
-        await using var sp = BuildServiceProvider<CyclicCascadeDbContext>(
-            capturedConnString,
+        var statements = await RunWithStatementCaptureAsync<CyclicCascadeDbContext>(
+            scenario.Database.MigratorConnectionString,
             provider,
-            o => o.SingleTenant()
-        );
-        await using var scope = sp.CreateAsyncScope();
-        var capturedGuard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
-        var capturedDbContext = scope.ServiceProvider.GetRequiredService<CyclicCascadeDbContext>();
-
-        var capturedOutcome = await capturedGuard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycAEntityId, null, 10)],
-            ct =>
-                ExecuteSqlAsync(
-                    capturedDbContext,
-                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 10;""",
-                    ct
+            o => o.SingleTenant(),
+            (sp, dbContext) =>
+                AssertExecutedDeleteAsync(
+                    sp.GetRequiredService<IHostDeleteGuard>(),
+                    dbContext,
+                    RetainedRow.ForKey(_cycAEntityId, null, 10),
+                    """DELETE FROM public.hd_cyc_a WHERE "Id" = 10;"""
                 )
         );
-        capturedOutcome.Should().Be(HostDeleteOutcome.Executed);
-
-        var statements = await capture.ReadStatementsAsync();
         var lockAIndex = statements
             .Select((s, i) => (s, i))
             .FirstOrDefault(x =>
@@ -2276,7 +2027,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        await WaitForUnGrantedLockCountAsync(scenario.Database.AdminConnectionString, 1);
+        await PgLockWaiter.WaitForBlockedBackendAsync(scenario.Database.AdminConnectionString);
         guardTask.IsCompleted.Should().BeFalse();
         deleteRuns.Should().Be(0);
 
@@ -2290,33 +2041,18 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         // On unprotected pair a2 -> b2, verify StatementLogCapture records the ordered TPT ancestor
         // lock query on hd_cyc_tpt_b_base.
-        var capture = new StatementLogCapture(fixture);
-        var capturedConnString = capture.BuildCapturedConnectionString(
-            scenario.Database.MigratorConnectionString
-        );
-
-        await using var sp = BuildServiceProvider<CyclicTptCascadeDbContext>(
-            capturedConnString,
+        var statements = await RunWithStatementCaptureAsync<CyclicTptCascadeDbContext>(
+            scenario.Database.MigratorConnectionString,
             provider,
-            o => o.SingleTenant()
-        );
-        await using var scope = sp.CreateAsyncScope();
-        var capturedGuard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
-        var capturedDbContext =
-            scope.ServiceProvider.GetRequiredService<CyclicTptCascadeDbContext>();
-
-        var executedOutcome = await capturedGuard.ExecuteAsync(
-            [RetainedRow.ForKey(_cycTptAEntityId, null, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    capturedDbContext,
-                    """DELETE FROM public.hd_cyc_tpt_a WHERE "Id" = 2;""",
-                    ct
+            o => o.SingleTenant(),
+            (sp, dbContext) =>
+                AssertExecutedDeleteAsync(
+                    sp.GetRequiredService<IHostDeleteGuard>(),
+                    dbContext,
+                    RetainedRow.ForKey(_cycTptAEntityId, null, 2),
+                    """DELETE FROM public.hd_cyc_tpt_a WHERE "Id" = 2;"""
                 )
         );
-        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
-
-        var statements = await capture.ReadStatementsAsync();
         statements
             .Should()
             .Contain(s =>
@@ -2389,44 +2125,28 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
 
         // Dual-marked TPH: caller targets Base.EntityId, row is Derived
-        var tphProtectedRuns = 0;
-        var tphProtected = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTphBaseEntityId, null, 1)],
-            async _ => tphProtectedRuns++
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_dualTphBaseEntityId, null, 1)
         );
-        tphProtected.Should().Be(HostDeleteOutcome.Protected);
-        tphProtectedRuns.Should().Be(0);
-
-        var tphExecuted = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTphBaseEntityId, null, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_dual_tph WHERE "Id" = 2;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_dualTphBaseEntityId, null, 2),
+            """DELETE FROM public.hd_dual_tph WHERE "Id" = 2;"""
         );
-        tphExecuted.Should().Be(HostDeleteOutcome.Executed);
 
         // Dual-marked TPT: caller targets Base.EntityId, row is Derived
-        var tptProtectedRuns = 0;
-        var tptProtected = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptBaseEntityId, null, 1)],
-            async _ => tptProtectedRuns++
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_dualTptBaseEntityId, null, 1)
         );
-        tptProtected.Should().Be(HostDeleteOutcome.Protected);
-        tptProtectedRuns.Should().Be(0);
-
-        var tptExecuted = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptBaseEntityId, null, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_dual_tpt_base WHERE "Id" = 2;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_dualTptBaseEntityId, null, 2),
+            """DELETE FROM public.hd_dual_tpt_base WHERE "Id" = 2;"""
         );
-        tptExecuted.Should().Be(HostDeleteOutcome.Executed);
 
         // MultiTenant tenantless dual-marked TPT base resolving to tenanted derived subtype
         var mtProvider = new DelegateRuleProvider(ctx =>
@@ -2485,45 +2205,34 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        var mtProtected = await mtScenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 1)],
-            _ => throw new InvalidOperationException("must not run")
+        await AssertProtectedAsync(
+            mtScenario.Guard,
+            RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 1)
         );
-        mtProtected.Should().Be(HostDeleteOutcome.Protected);
-
-        var mtExecuted = await mtScenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    mtScenario.Context,
-                    """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 2;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            mtScenario.Guard,
+            mtScenario.Context,
+            RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 2),
+            """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 2;"""
         );
-        mtExecuted.Should().Be(HostDeleteOutcome.Executed);
 
         // Dual-marked tenantless TPT base falling back to a tenanted subtype row with NULL TenantId
         // must still invoke ResolveTenantLegalMinCutoff(null) and enforce the null-tenant LegalMin.
-        var mtNullTenantProtected = await mtScenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3)],
-            _ => throw new InvalidOperationException("must not run")
+        await AssertProtectedAsync(
+            mtScenario.Guard,
+            RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3)
         );
-        mtNullTenantProtected.Should().Be(HostDeleteOutcome.Protected);
 
         await mtScenario.Context.Database.ExecuteSqlRawAsync(
             """UPDATE public.hd_dual_tpt_mt_base SET "Anchor" = @old WHERE "Id" = 3;""",
             new NpgsqlParameter("old", oldAnchor)
         );
-        var mtNullTenantExecuted = await mtScenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3)],
-            ct =>
-                ExecuteSqlAsync(
-                    mtScenario.Context,
-                    """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 3;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            mtScenario.Guard,
+            mtScenario.Context,
+            RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 3),
+            """DELETE FROM public.hd_dual_tpt_mt_base WHERE "Id" = 3;"""
         );
-        mtNullTenantExecuted.Should().Be(HostDeleteOutcome.Executed);
     }
 
     [Fact]
@@ -2583,32 +2292,18 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             }
         );
 
-        var capture = new StatementLogCapture(fixture);
-        var capturedConnString = capture.BuildCapturedConnectionString(
-            scenario.Database.MigratorConnectionString
-        );
-
-        await using var sp = BuildServiceProvider<CascadeOrderLockDbContext>(
-            capturedConnString,
+        var statements = await RunWithStatementCaptureAsync<CascadeOrderLockDbContext>(
+            scenario.Database.MigratorConnectionString,
             provider,
-            o => o.SingleTenant()
-        );
-        await using var scope = sp.CreateAsyncScope();
-        var guard = scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>();
-        var dbContext = scope.ServiceProvider.GetRequiredService<CascadeOrderLockDbContext>();
-
-        var outcome = await guard.ExecuteAsync(
-            [RetainedRow.ForKey(_orderParentEntityId, null, 1)],
-            ct =>
-                ExecuteSqlAsync(
+            o => o.SingleTenant(),
+            (sp, dbContext) =>
+                AssertExecutedDeleteAsync(
+                    sp.GetRequiredService<IHostDeleteGuard>(),
                     dbContext,
-                    """DELETE FROM public.hd_order_parents WHERE "Id" = 1;""",
-                    ct
+                    RetainedRow.ForKey(_orderParentEntityId, null, 1),
+                    """DELETE FROM public.hd_order_parents WHERE "Id" = 1;"""
                 )
         );
-        outcome.Should().Be(HostDeleteOutcome.Executed);
-
-        var statements = await capture.ReadStatementsAsync();
 
         // Unified cascade walker on hd_order_flat_children must emit ORDER BY lock_t.tableoid,
         // lock_t.ctid before FOR UPDATE OF lock_t.
@@ -2912,11 +2607,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             new NpgsqlParameter("recent", recentAnchor)
         );
 
-        var protectedOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_partAEntityId, null, 1)],
-            _ => throw new InvalidOperationException("must not run")
-        );
-        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
+        await AssertProtectedAsync(scenario.Guard, RetainedRow.ForKey(_partAEntityId, null, 1));
 
         // Move b2 past LegalMin -> delete now executes cleanly across the cycle.
         await scenario.Context.Database.ExecuteSqlRawAsync(
@@ -2924,16 +2615,12 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             new NpgsqlParameter("old", oldAnchor)
         );
 
-        var executedOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_partAEntityId, null, 1)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_part_a WHERE "Id" = 1;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_partAEntityId, null, 1),
+            """DELETE FROM public.hd_part_a WHERE "Id" = 1;"""
         );
-        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
     }
 
     [Fact]
@@ -3096,7 +2783,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             extraRegistrations: services =>
             {
                 services.Replace(
-                    ServiceDescriptor.Singleton<TimeProvider>(new FixedClock(_fixedNow))
+                    ServiceDescriptor.Singleton<TimeProvider>(new FakeTimeProvider(_fixedNow))
                 );
                 services.Replace(
                     ServiceDescriptor.Singleton<IRetentionExecutionScope>(
@@ -3237,50 +2924,40 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             );
 
         // 1) NULL-tenant cascade descendant is protected by the null-TenantContext LegalMin rule.
-        var nullTenantProtected = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 1)],
-            _ => throw new InvalidOperationException("must not run"),
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_nullTenantParentId, tenant1, 1),
             plainTenant
         );
-        nullTenantProtected.Should().Be(HostDeleteOutcome.Protected);
 
         // Once the NULL-tenant child ages past LegalMin, delete executes cleanly.
         await scenario.Context.Database.ExecuteSqlRawAsync(
             """UPDATE public.hd_nt_children SET "Anchor" = @old WHERE "Id" = 10;""",
             new NpgsqlParameter("old", oldAnchor)
         );
-        var nullTenantExecuted = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 1)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_nt_parents WHERE "Id" = 1;""",
-                    ct
-                ),
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_nullTenantParentId, tenant1, 1),
+            """DELETE FROM public.hd_nt_parents WHERE "Id" = 1;""",
             plainTenant
         );
-        nullTenantExecuted.Should().Be(HostDeleteOutcome.Executed);
 
         // 2) Same-tenant cascade descendant preserves ukTenant (Jurisdiction + Tags) verbatim.
-        var sameTenantProtected = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 2)],
-            _ => throw new InvalidOperationException("must not run"),
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_nullTenantParentId, tenant1, 2),
             ukTenant
         );
-        sameTenantProtected.Should().Be(HostDeleteOutcome.Protected);
 
         // Without UK jurisdiction, the same row has LegalMin = Zero and executes.
-        var withoutUkExecuted = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_nullTenantParentId, tenant1, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_nt_parents WHERE "Id" = 2;""",
-                    ct
-                ),
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_nullTenantParentId, tenant1, 2),
+            """DELETE FROM public.hd_nt_parents WHERE "Id" = 2;""",
             plainTenant
         );
-        withoutUkExecuted.Should().Be(HostDeleteOutcome.Executed);
     }
 
     [Fact]
@@ -3517,40 +3194,21 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         // 1) End-to-end: graph contains both the empty abstract TPH base and the concrete child.
         // Skipping IsEmptyTphEntity avoids emitting invalid `IN ()` SQL while still enforcing
         // LegalMin on the concrete child.
-        var protectedOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_emptyTphParentEntityId, null, 1)],
-            _ => throw new InvalidOperationException("must not run")
+        await AssertProtectedAsync(
+            scenario.Guard,
+            RetainedRow.ForKey(_emptyTphParentEntityId, null, 1)
         );
-        protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
 
-        var executedOutcome = await scenario.Guard.ExecuteAsync(
-            [RetainedRow.ForKey(_emptyTphParentEntityId, null, 2)],
-            ct =>
-                ExecuteSqlAsync(
-                    scenario.Context,
-                    """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 2;""",
-                    ct
-                )
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_emptyTphParentEntityId, null, 2),
+            """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 2;"""
         );
-        executedOutcome.Should().Be(HostDeleteOutcome.Executed);
 
         // 2) All-empty-TPH cascade graph on a TPT owned descendant table: HasActiveDescendant must
         // skip LockTptOwnedDescendantsAsync (`FOR UPDATE OF d`), LockCascadeReachableRowsAsync,
         // and IsAnyCascadeDescendantProtectedAsync (`cascade_walk`).
-        var capture = new StatementLogCapture(fixture);
-        var capturedConnString = capture.BuildCapturedConnectionString(
-            scenario.Database.MigratorConnectionString
-        );
-
-        await using var sp = BuildServiceProvider<EmptyTphCascadeDbContext>(
-            capturedConnString,
-            provider,
-            o => o.SingleTenant()
-        );
-        await using var scope = sp.CreateAsyncScope();
-        var store = scope.ServiceProvider.GetRequiredService<IHostDeleteGuardStore>();
-        var dbContext = scope.ServiceProvider.GetRequiredService<EmptyTphCascadeDbContext>();
-
         var allEmptyGraph = new HostDeleteCascadeGraphTarget(
             TargetSchema: "public",
             TargetTable: "hd_etph_tpt_sub",
@@ -3595,20 +3253,27 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             ResolveTenantLegalMinCutoff: null
         );
 
-        var allEmptyOutcome = await store.ExecuteAsync(
-            registry.CohortSchema,
-            _fixedNow,
-            [target],
-            ct =>
-                ExecuteSqlAsync(
-                    dbContext,
-                    """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 3;""",
-                    ct
-                )
+        var statements = await RunWithStatementCaptureAsync<EmptyTphCascadeDbContext>(
+            scenario.Database.MigratorConnectionString,
+            provider,
+            o => o.SingleTenant(),
+            async (sp, dbContext) =>
+            {
+                var store = sp.GetRequiredService<IHostDeleteGuardStore>();
+                var allEmptyOutcome = await store.ExecuteAsync(
+                    registry.CohortSchema,
+                    _fixedNow,
+                    [target],
+                    ct =>
+                        ExecuteSqlAsync(
+                            dbContext,
+                            """DELETE FROM public.hd_etph_tpt_base WHERE "Id" = 3;""",
+                            ct
+                        )
+                );
+                allEmptyOutcome.Should().Be(HostDeleteOutcome.Executed);
+            }
         );
-        allEmptyOutcome.Should().Be(HostDeleteOutcome.Executed);
-
-        var statements = await capture.ReadStatementsAsync();
         statements
             .Should()
             .NotContain(s => s.Contains("FOR UPDATE OF d", StringComparison.Ordinal));
@@ -3616,6 +3281,104 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     }
 
     // --- Shared helpers ---
+
+    private static async Task AssertProtectedAsync(
+        IHostDeleteGuard guard,
+        RetainedRow row,
+        TenantContext? tenant = null,
+        string? because = null
+    )
+    {
+        var runs = 0;
+        var outcome = await guard.ExecuteAsync(
+            [row],
+            _ =>
+            {
+                runs++;
+                return Task.CompletedTask;
+            },
+            tenant
+        );
+        outcome.Should().Be(HostDeleteOutcome.Protected, because ?? string.Empty);
+        runs.Should().Be(0);
+    }
+
+    private static async Task AssertExecutedDeleteAsync(
+        IHostDeleteGuard guard,
+        DbContext context,
+        RetainedRow row,
+        string deleteSql,
+        TenantContext? tenant = null
+    )
+    {
+        var runs = 0;
+        var outcome = await guard.ExecuteAsync(
+            [row],
+            async ct =>
+            {
+                runs++;
+                await ExecuteSqlAsync(context, deleteSql, ct);
+            },
+            tenant
+        );
+        outcome.Should().Be(HostDeleteOutcome.Executed);
+        runs.Should().Be(1);
+    }
+
+    private static DelegateRuleProvider CreatePerTenantCascadeRuleProvider(
+        string childCategory,
+        Guid tenantA,
+        Guid tenantB,
+        ConcurrentQueue<RetentionResolutionContext>? received = null
+    ) =>
+        new(ctx =>
+        {
+            received?.Enqueue(ctx);
+            if (ctx.Category == childCategory)
+            {
+                if (ctx.Tenant?.Id == tenantA)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(30)
+                    );
+                }
+
+                if (ctx.Tenant?.Id == tenantB)
+                {
+                    return new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        RetentionPeriod.FromDays(90)
+                    );
+                }
+            }
+
+            return new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge);
+        });
+
+    private async Task<IReadOnlyList<string>> RunWithStatementCaptureAsync<TContext>(
+        string connectionString,
+        IRetentionRuleProvider ruleProvider,
+        Action<CohortOptionsBuilder> configureOptions,
+        Func<IServiceProvider, TContext, Task> action
+    )
+        where TContext : DbContext
+    {
+        var capture = new StatementLogCapture(fixture);
+        var capturedConnString = capture.BuildCapturedConnectionString(connectionString);
+
+        await using var sp = BuildServiceProvider<TContext>(
+            capturedConnString,
+            ruleProvider,
+            configureOptions
+        );
+        await using var scope = sp.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<TContext>();
+        await action(scope.ServiceProvider, dbContext);
+        return await capture.ReadStatementsAsync();
+    }
 
     private Task<OracleScenario<TContext>> CreateFixedClockScenarioAsync<TContext>(
         IRetentionRuleProvider ruleProvider,
@@ -3631,7 +3394,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             extraRegistrations: services =>
             {
                 services.Replace(
-                    ServiceDescriptor.Singleton<TimeProvider>(new FixedClock(_fixedNow))
+                    ServiceDescriptor.Singleton<TimeProvider>(new FakeTimeProvider(_fixedNow))
                 );
             }
         );
@@ -3647,7 +3410,9 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         services.AddDbContext<TContext>(options => options.UseNpgsql(connectionString));
         services.AddCohort<TContext>(configureOptions);
         services.AddSingleton(ruleProvider);
-        services.Replace(ServiceDescriptor.Singleton<TimeProvider>(new FixedClock(_fixedNow)));
+        services.Replace(
+            ServiceDescriptor.Singleton<TimeProvider>(new FakeTimeProvider(_fixedNow))
+        );
         return services.BuildServiceProvider();
     }
 
@@ -3678,57 +3443,20 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         return Convert.ToString(result, CultureInfo.InvariantCulture) ?? string.Empty;
     }
 
-    private static Task WaitForUnGrantedLockAsync(string connectionString) =>
-        WaitForUnGrantedLockCountAsync(connectionString, 1);
-
-    private static async Task WaitForUnGrantedLockCountAsync(
-        string connectionString,
-        int expectedCount
-    )
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-
-        while (DateTime.UtcNow < deadline)
-        {
-            await using var cmd = new NpgsqlCommand(
-                """
-                SELECT count(*)
-                FROM pg_locks l
-                JOIN pg_stat_activity a ON a.pid = l.pid
-                WHERE a.datname = current_database()
-                  AND NOT l.granted;
-                """,
-                conn
-            );
-            var count = Convert.ToInt64(
-                await cmd.ExecuteScalarAsync(),
-                CultureInfo.InvariantCulture
-            );
-            if (count >= expectedCount)
-            {
-                return;
-            }
-
-            await Task.Yield();
-        }
-
-        throw new TimeoutException(
-            $"Timed out waiting for {expectedCount} concurrent actor(s) to block on row lock."
-        );
-    }
-
     private static async Task<int> ExecuteUpdateAsync(
         string connectionString,
         string sql,
-        DateTimeOffset anchor
+        DateTimeOffset? anchor = null
     )
     {
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync();
         await using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("anchor", anchor);
+        if (anchor.HasValue)
+        {
+            cmd.Parameters.AddWithValue("anchor", anchor.Value);
+        }
+
         return await cmd.ExecuteNonQueryAsync();
     }
 
@@ -3751,21 +3479,6 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         {
             return ex.SqlState;
         }
-    }
-
-    private sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => utcNow;
-    }
-
-    private sealed class DelegateRuleProvider(
-        Func<RetentionResolutionContext, RetentionRule?> resolve
-    ) : IRetentionRuleProvider
-    {
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(resolve(context));
     }
 
     // --- Test entities and DbContexts ---

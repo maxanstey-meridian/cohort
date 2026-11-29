@@ -20,7 +20,6 @@ public sealed record ExpectedRetentionRun(
     string? TenantId,
     string RunKind,
     string Status,
-    bool RequireCompletedAt,
     IReadOnlyList<ExpectedEntitySummary> EntitySummaries
 );
 
@@ -30,7 +29,6 @@ public sealed class LedgerJudge
 
     public LedgerJudge(string adminConnectionString)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(adminConnectionString);
         _adminConnectionString = adminConnectionString;
     }
 
@@ -40,9 +38,6 @@ public sealed class LedgerJudge
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(schema);
-        ArgumentNullException.ThrowIfNull(expected);
-
         await using var connection = new NpgsqlConnection(_adminConnectionString);
         await connection.OpenAsync(cancellationToken);
 
@@ -166,37 +161,34 @@ public sealed class LedgerJudge
             );
         }
 
-        if (expected.RequireCompletedAt)
+        if (!TablePostStateJudge.TryConvertTimestamp(completedAtRaw, out var actualCompletedAt))
         {
-            if (!TablePostStateJudge.TryConvertTimestamp(completedAtRaw, out var actualCompletedAt))
-            {
-                mismatches.Add(
-                    new JudgeMismatch(
-                        tableDisplay,
-                        keyDisplay,
-                        "completed_at",
-                        "non-null timestamp",
-                        TablePostStateJudge.FormatValue(completedAtRaw),
-                        "Expected completed_at to be populated."
-                    )
-                );
-            }
-            else if (
-                hasStartedAt
-                && actualCompletedAt.ToUniversalTime() < actualStartedAt.ToUniversalTime()
-            )
-            {
-                mismatches.Add(
-                    new JudgeMismatch(
-                        tableDisplay,
-                        keyDisplay,
-                        "completed_at",
-                        $">= {actualStartedAt.ToUniversalTime():O}",
-                        $"{actualCompletedAt.ToUniversalTime():O}",
-                        "completed_at is earlier than started_at."
-                    )
-                );
-            }
+            mismatches.Add(
+                new JudgeMismatch(
+                    tableDisplay,
+                    keyDisplay,
+                    "completed_at",
+                    "non-null timestamp",
+                    TablePostStateJudge.FormatValue(completedAtRaw),
+                    "Expected completed_at to be populated."
+                )
+            );
+        }
+        else if (
+            hasStartedAt
+            && actualCompletedAt.ToUniversalTime() < actualStartedAt.ToUniversalTime()
+        )
+        {
+            mismatches.Add(
+                new JudgeMismatch(
+                    tableDisplay,
+                    keyDisplay,
+                    "completed_at",
+                    $">= {actualStartedAt.ToUniversalTime():O}",
+                    $"{actualCompletedAt.ToUniversalTime():O}",
+                    "completed_at is earlier than started_at."
+                )
+            );
         }
     }
 

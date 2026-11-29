@@ -1832,4 +1832,173 @@ public sealed class EfRetentionRegistryMetadataTests
             });
         }
     }
+
+    [Fact]
+    public void Tpt_renamed_subtype_composite_pk_columns_resolve_on_inheritance_links_and_physical_tables()
+    {
+        using var context = CreateContext<TptRenamedPkContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, MultiTenantOptions("TenantKey"));
+
+        var childMeta = registry.Entities.Single(e => e.EntityType == typeof(TptRenamedPkChild));
+        childMeta.MappingKind.Should().Be(EntityMappingKind.Tpt);
+        childMeta
+            .PrimaryKeyColumns.Select(c => c.ColumnName)
+            .Should()
+            .Equal("child_tenant_key", "child_record_id");
+        childMeta.TenantColumn.Should().NotBeNull();
+        childMeta.TenantColumn!.ColumnName.Should().Be("base_tenant_key");
+
+        var hierarchy = childMeta.TptHierarchy!;
+        hierarchy.TenantTableIndex.Should().Be(0);
+        hierarchy.AnchorTableIndex.Should().Be(0);
+        hierarchy.InheritanceLinks.Should().ContainSingle();
+
+        var link = hierarchy.InheritanceLinks[0];
+        link.ChildSchema.Should().Be("public");
+        link.ChildTable.Should().Be("tpt_renamed_pk_child");
+        link.ChildPkColumns.Should().Equal("child_tenant_key", "child_record_id");
+        link.ParentSchema.Should().Be("public");
+        link.ParentTable.Should().Be("tpt_renamed_pk_base");
+        link.ParentPkColumns.Should().Equal("base_tenant_key", "base_record_id");
+
+        var childTable = childMeta.PhysicalTables.Single(t =>
+            t.TableName == "tpt_renamed_pk_child"
+        );
+        childTable
+            .PrimaryKeyColumns.Select(c => c.ColumnName)
+            .Should()
+            .Equal("child_tenant_key", "child_record_id");
+
+        var baseTable = childMeta.PhysicalTables.Single(t => t.TableName == "tpt_renamed_pk_base");
+        baseTable
+            .PrimaryKeyColumns.Select(c => c.ColumnName)
+            .Should()
+            .Equal("base_tenant_key", "base_record_id");
+    }
+
+    private abstract class TptRenamedPkBase
+    {
+        public string TenantKey { get; set; } = string.Empty;
+        public int RecordId { get; set; }
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000033")]
+    [Retain("tpt-renamed-pk-child", nameof(CreatedAt))]
+    private sealed class TptRenamedPkChild : TptRenamedPkBase
+    {
+        public string Label { get; set; } = string.Empty;
+    }
+
+    private sealed class TptRenamedPkContext(DbContextOptions<TptRenamedPkContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TptRenamedPkBase>(e =>
+            {
+                e.UseTptMappingStrategy();
+                e.HasKey(x => new { x.TenantKey, x.RecordId });
+                e.ToTable("tpt_renamed_pk_base", tb =>
+                {
+                    tb.Property(x => x.TenantKey).HasColumnName("base_tenant_key");
+                    tb.Property(x => x.RecordId).HasColumnName("base_record_id");
+                });
+            });
+            modelBuilder.Entity<TptRenamedPkChild>(e => e.ToTable("tpt_renamed_pk_child", tb =>
+                {
+                    tb.Property(x => x.TenantKey).HasColumnName("child_tenant_key");
+                    tb.Property(x => x.RecordId).HasColumnName("child_record_id");
+                }));
+        }
+    }
+
+    [Fact]
+    public void Tpc_distinct_non_default_column_overrides_on_both_concrete_tables_resolve_per_table_and_erasure_subject()
+    {
+        using var context = CreateContext<TpcDistinctOverridesContext>();
+        var registry = EfRetentionRegistry.Build(context.Model, MultiTenantOptions("TenantId"));
+
+        var meta = registry.Entities.Single(e => e.EntityType == typeof(TpcDistinctOverridesBase));
+        meta.MappingKind.Should().Be(EntityMappingKind.Tpc);
+
+        meta.PhysicalTables.Select(t =>
+                (
+                    t.Schema,
+                    t.TableName,
+                    t.AnchorColumn!.ColumnName,
+                    t.TenantColumn!.ColumnName,
+                    t.MappedProperties!["SubjectId"].ColumnName
+                )
+            )
+            .Should()
+            .Equal(
+                (
+                    "public",
+                    "tpc_distinct_alpha",
+                    "alpha_occurred_at",
+                    "alpha_tenant_id",
+                    "alpha_subject_id"
+                ),
+                (
+                    "public",
+                    "tpc_distinct_beta",
+                    "beta_occurred_at",
+                    "beta_tenant_id",
+                    "beta_subject_id"
+                )
+            );
+
+        meta.ErasureSubjectColumns.Select(c =>
+                (c.PropertyName, c.Kind, c.TableSchema, c.TableName, c.Column.ColumnName)
+            )
+            .Should()
+            .Equal(
+                ("SubjectId", "user", "public", "tpc_distinct_alpha", "alpha_subject_id"),
+                ("SubjectId", "user", "public", "tpc_distinct_beta", "beta_subject_id")
+            );
+
+        meta.MappedProperties["OccurredAt"].TableName.Should().Be("tpc_distinct_alpha");
+        meta.MappedProperties["OccurredAt"].Column.ColumnName.Should().Be("alpha_occurred_at");
+    }
+
+    [RetentionEntityId("b1000000-0000-0000-0000-000000000034")]
+    [Retain("tpc-distinct-overrides", nameof(OccurredAt))]
+    private abstract class TpcDistinctOverridesBase
+    {
+        public int Id { get; set; }
+        public DateTimeOffset OccurredAt { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+
+        [ErasureSubject("user")]
+        public string SubjectId { get; set; } = string.Empty;
+    }
+
+    private sealed class TpcDistinctAlpha : TpcDistinctOverridesBase;
+
+    private sealed class TpcDistinctBeta : TpcDistinctOverridesBase;
+
+    private sealed class TpcDistinctOverridesContext(
+        DbContextOptions<TpcDistinctOverridesContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<TpcDistinctOverridesBase>(e => e.UseTpcMappingStrategy());
+            modelBuilder.Entity<TpcDistinctAlpha>(e => e.ToTable("tpc_distinct_alpha", tb =>
+                {
+                    tb.Property(x => x.OccurredAt).HasColumnName("alpha_occurred_at");
+                    tb.Property(x => x.TenantId).HasColumnName("alpha_tenant_id");
+                    tb.Property(x => x.SubjectId).HasColumnName("alpha_subject_id");
+                }));
+            modelBuilder.Entity<TpcDistinctBeta>(e => e.ToTable("tpc_distinct_beta", tb =>
+                {
+                    tb.Property(x => x.OccurredAt).HasColumnName("beta_occurred_at");
+                    tb.Property(x => x.TenantId).HasColumnName("beta_tenant_id");
+                    tb.Property(x => x.SubjectId).HasColumnName("beta_subject_id");
+                }));
+        }
+    }
 }

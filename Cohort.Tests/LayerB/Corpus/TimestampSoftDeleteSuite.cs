@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class WayfinderSoftDeleteTemplateFixture(PostgresContainerFixture postgres)
+public sealed class TimestampSoftDeleteTemplateFixture(PostgresContainerFixture postgres)
     : LayerBTemplateFixture(postgres)
 {
     internal const string UsersEntityId = "52000000-0000-0000-0000-000000000001";
@@ -62,24 +62,24 @@ public sealed class WayfinderSoftDeleteTemplateFixture(PostgresContainerFixture 
 
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "LayerB")]
-public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture fixture)
-    : IClassFixture<WayfinderSoftDeleteTemplateFixture>
+public sealed class TimestampSoftDeleteSuite(TimestampSoftDeleteTemplateFixture fixture)
+    : IClassFixture<TimestampSoftDeleteTemplateFixture>
 {
-    private const string UsersEntityId = WayfinderSoftDeleteTemplateFixture.UsersEntityId;
-    private const string ProjectsEntityId = WayfinderSoftDeleteTemplateFixture.ProjectsEntityId;
-    private const string EventsEntityId = WayfinderSoftDeleteTemplateFixture.EventsEntityId;
+    private const string UsersEntityId = TimestampSoftDeleteTemplateFixture.UsersEntityId;
+    private const string ProjectsEntityId = TimestampSoftDeleteTemplateFixture.ProjectsEntityId;
+    private const string EventsEntityId = TimestampSoftDeleteTemplateFixture.EventsEntityId;
 
     private static readonly DateTimeOffset _asOf = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
     public Task SoftDeleteTimestampOnlyStampsDeletedAtAsync() =>
-        LayerBExecutionHelper.RunScenarioAsync<WayfinderDbContext>(
+        LayerBExecutionHelper.RunScenarioAsync<TimestampSoftDeleteDbContext>(
             fixture,
             db => BuildServiceProvider(db.TenantRoleConnectionString, DefaultRules()),
             db =>
             {
                 db.Projects.AddRange(
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 1,
                         Name = "Due Project",
@@ -88,7 +88,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                         DeletedAt = null,
                         DeletedBy = null,
                     },
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 2,
                         Name = "Active Project",
@@ -100,13 +100,13 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 );
 
                 db.ProjectTasks.AddRange(
-                    new WayfinderProjectTask
+                    new TrackedProjectTask
                     {
                         Id = 101,
                         ProjectId = 1,
                         Title = "Task On Soft-Deleted Project",
                     },
-                    new WayfinderProjectTask
+                    new TrackedProjectTask
                     {
                         Id = 102,
                         ProjectId = 2,
@@ -120,7 +120,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(at: _asOf));
                 LayerBExecutionHelper.EnsureNoEntityFailures(
                     result.EntityFailures,
-                    "Wayfinder soft-delete sweep"
+                    "Timestamp-only soft-delete sweep"
                 );
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
@@ -194,13 +194,13 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
     {
         var priorDeletedAt = _asOf.AddDays(-15);
 
-        return LayerBExecutionHelper.RunScenarioAsync<WayfinderDbContext>(
+        return LayerBExecutionHelper.RunScenarioAsync<TimestampSoftDeleteDbContext>(
             fixture,
             db => BuildServiceProvider(db.TenantRoleConnectionString, DefaultRules()),
             db =>
             {
                 db.Projects.AddRange(
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 1,
                         Name = "Already Soft-Deleted Project",
@@ -209,7 +209,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                         DeletedAt = priorDeletedAt,
                         DeletedBy = null,
                     },
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 2,
                         Name = "Freshly Due Project",
@@ -226,7 +226,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(at: _asOf));
                 LayerBExecutionHelper.EnsureNoEntityFailures(
                     result.EntityFailures,
-                    "Wayfinder idempotent soft-delete sweep"
+                    "Timestamp-only idempotent soft-delete sweep"
                 );
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
@@ -281,7 +281,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
     {
         var keptDeletedAt = _asOf.AddDays(-5);
 
-        return LayerBExecutionHelper.RunScenarioAsync<WayfinderDbContext>(
+        return LayerBExecutionHelper.RunScenarioAsync<TimestampSoftDeleteDbContext>(
             fixture,
             db =>
                 BuildServiceProvider(
@@ -293,7 +293,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
             db =>
             {
                 db.Projects.AddRange(
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 1,
                         Name = "Soft-Deleted And Due",
@@ -302,7 +302,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                         DeletedAt = _asOf.AddDays(-20),
                         DeletedBy = null,
                     },
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 2,
                         Name = "Soft-Deleted Not Yet Due",
@@ -314,13 +314,13 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 );
 
                 db.ProjectTasks.AddRange(
-                    new WayfinderProjectTask
+                    new TrackedProjectTask
                     {
                         Id = 101,
                         ProjectId = 1,
                         Title = "Task On Due Purged Project",
                     },
-                    new WayfinderProjectTask
+                    new TrackedProjectTask
                     {
                         Id = 102,
                         ProjectId = 2,
@@ -334,7 +334,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(at: _asOf));
                 LayerBExecutionHelper.EnsureNoEntityFailures(
                     result.EntityFailures,
-                    "Wayfinder purge already-soft-deleted sweep"
+                    "Timestamp-only purge already-soft-deleted sweep"
                 );
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
@@ -398,7 +398,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
 
     [Fact]
     public Task DeletedByFkNoActionAndCascadeAsync() =>
-        LayerBExecutionHelper.RunScenarioAsync<WayfinderDbContext>(
+        LayerBExecutionHelper.RunScenarioAsync<TimestampSoftDeleteDbContext>(
             fixture,
             db =>
                 BuildServiceProvider(
@@ -412,28 +412,28 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
             db =>
             {
                 db.Users.AddRange(
-                    new WayfinderUser
+                    new TrackedUser
                     {
                         Id = 1,
                         Name = "User Blocked By NoAction Project",
                         CreatedAt = _asOf.AddDays(-60),
                         UpdatedAt = _asOf.AddDays(-60),
                     },
-                    new WayfinderUser
+                    new TrackedUser
                     {
                         Id = 2,
                         Name = "User Blocked By Cascade NotDue Event",
                         CreatedAt = _asOf.AddDays(-60),
                         UpdatedAt = _asOf.AddDays(-60),
                     },
-                    new WayfinderUser
+                    new TrackedUser
                     {
                         Id = 3,
                         Name = "Unreferenced Due User",
                         CreatedAt = _asOf.AddDays(-60),
                         UpdatedAt = _asOf.AddDays(-60),
                     },
-                    new WayfinderUser
+                    new TrackedUser
                     {
                         Id = 4,
                         Name = "User With Due Cascade Event",
@@ -443,7 +443,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 );
 
                 db.Projects.Add(
-                    new WayfinderProject
+                    new TrackedProject
                     {
                         Id = 1,
                         Name = "Not Due Project Referencing User 1",
@@ -455,7 +455,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 );
 
                 db.Events.AddRange(
-                    new WayfinderEvent
+                    new TrackedEvent
                     {
                         Id = 1,
                         Title = "Not Due Event Referencing User 2",
@@ -464,7 +464,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                         DeletedAt = _asOf.AddDays(-5),
                         DeletedBy = 2,
                     },
-                    new WayfinderEvent
+                    new TrackedEvent
                     {
                         Id = 2,
                         Title = "Due Event Referencing User 4",
@@ -481,7 +481,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 var result = await sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(at: _asOf));
                 LayerBExecutionHelper.EnsureNoEntityFailures(
                     result.EntityFailures,
-                    "Wayfinder deleted_by FK sweep"
+                    "Timestamp-only deleted_by FK sweep"
                 );
 
                 var tableJudge = new TablePostStateJudge(database.AdminConnectionString);
@@ -559,11 +559,11 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
         string connectionString,
         IRetentionRuleProvider ruleProvider
     ) =>
-        LayerBExecutionHelper.BuildServiceProvider<WayfinderDbContext>(
+        LayerBExecutionHelper.BuildServiceProvider<TimestampSoftDeleteDbContext>(
             connectionString,
             ruleProvider,
             options =>
-                options.SingleTenant().SoftDeleteTimestampOnly(nameof(WayfinderProject.DeletedAt)),
+                options.SingleTenant().SoftDeleteTimestampOnly(nameof(TrackedProject.DeletedAt)),
             _asOf
         );
 
@@ -623,20 +623,21 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
     private static Dictionary<string, object?> Key(int id) =>
         new(StringComparer.Ordinal) { ["id"] = id };
 
-    private sealed class WayfinderDbContext(DbContextOptions<WayfinderDbContext> options)
-        : DbContext(options)
+    private sealed class TimestampSoftDeleteDbContext(
+        DbContextOptions<TimestampSoftDeleteDbContext> options
+    ) : DbContext(options)
     {
-        public DbSet<WayfinderUser> Users => Set<WayfinderUser>();
+        public DbSet<TrackedUser> Users => Set<TrackedUser>();
 
-        public DbSet<WayfinderProject> Projects => Set<WayfinderProject>();
+        public DbSet<TrackedProject> Projects => Set<TrackedProject>();
 
-        public DbSet<WayfinderProjectTask> ProjectTasks => Set<WayfinderProjectTask>();
+        public DbSet<TrackedProjectTask> ProjectTasks => Set<TrackedProjectTask>();
 
-        public DbSet<WayfinderEvent> Events => Set<WayfinderEvent>();
+        public DbSet<TrackedEvent> Events => Set<TrackedEvent>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
-            modelBuilder.Entity<WayfinderUser>(entity =>
+            modelBuilder.Entity<TrackedUser>(entity =>
             {
                 entity.ToTable("users", "public");
                 entity.HasKey(e => e.Id);
@@ -646,7 +647,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             });
 
-            modelBuilder.Entity<WayfinderProject>(entity =>
+            modelBuilder.Entity<TrackedProject>(entity =>
             {
                 entity.ToTable("projects", "public");
                 entity.HasKey(e => e.Id);
@@ -657,13 +658,13 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
                 entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
                 entity
-                    .HasOne<WayfinderUser>()
+                    .HasOne<TrackedUser>()
                     .WithMany()
                     .HasForeignKey(e => e.DeletedBy)
                     .OnDelete(DeleteBehavior.NoAction);
             });
 
-            modelBuilder.Entity<WayfinderProjectTask>(entity =>
+            modelBuilder.Entity<TrackedProjectTask>(entity =>
             {
                 entity.ToTable("project_tasks", "public");
                 entity.HasKey(e => e.Id);
@@ -671,13 +672,13 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 entity.Property(e => e.ProjectId).HasColumnName("project_id");
                 entity.Property(e => e.Title).HasColumnName("title");
                 entity
-                    .HasOne<WayfinderProject>()
+                    .HasOne<TrackedProject>()
                     .WithMany()
                     .HasForeignKey(e => e.ProjectId)
                     .OnDelete(DeleteBehavior.Cascade);
             });
 
-            modelBuilder.Entity<WayfinderEvent>(entity =>
+            modelBuilder.Entity<TrackedEvent>(entity =>
             {
                 entity.ToTable("events", "public");
                 entity.HasKey(e => e.Id);
@@ -688,7 +689,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
                 entity.Property(e => e.DeletedAt).HasColumnName("deleted_at");
                 entity.Property(e => e.DeletedBy).HasColumnName("deleted_by");
                 entity
-                    .HasOne<WayfinderUser>()
+                    .HasOne<TrackedUser>()
                     .WithMany()
                     .HasForeignKey(e => e.DeletedBy)
                     .OnDelete(DeleteBehavior.Cascade);
@@ -700,7 +701,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
 
     [Retain("users", nameof(CreatedAt))]
     [RetentionEntityId(UsersEntityId)]
-    private sealed class WayfinderUser
+    private sealed class TrackedUser
     {
         public int Id { get; set; }
 
@@ -713,7 +714,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
 
     [Retain("projects", nameof(CreatedAt))]
     [RetentionEntityId(ProjectsEntityId)]
-    private sealed class WayfinderProject
+    private sealed class TrackedProject
     {
         public int Id { get; set; }
 
@@ -728,7 +729,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
         public int? DeletedBy { get; set; }
     }
 
-    private sealed class WayfinderProjectTask
+    private sealed class TrackedProjectTask
     {
         public int Id { get; set; }
 
@@ -739,7 +740,7 @@ public sealed class WayfinderSoftDeleteSuite(WayfinderSoftDeleteTemplateFixture 
 
     [Retain("events", nameof(CreatedAt))]
     [RetentionEntityId(EventsEntityId)]
-    private sealed class WayfinderEvent
+    private sealed class TrackedEvent
     {
         public int Id { get; set; }
 

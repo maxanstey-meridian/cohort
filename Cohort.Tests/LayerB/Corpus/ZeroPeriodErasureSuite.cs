@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class SpeechScribeStyleTemplateFixture(PostgresContainerFixture postgres)
+public sealed class ZeroPeriodErasureTemplateFixture(PostgresContainerFixture postgres)
     : LayerBTemplateFixture(postgres)
 {
     internal const string TranscriptEntityId = "51000000-0000-0000-0000-000000000001";
@@ -45,12 +45,12 @@ public sealed class SpeechScribeStyleTemplateFixture(PostgresContainerFixture po
 
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "LayerB")]
-public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixture)
-    : IClassFixture<SpeechScribeStyleTemplateFixture>
+public sealed class ZeroPeriodErasureSuite(ZeroPeriodErasureTemplateFixture fixture)
+    : IClassFixture<ZeroPeriodErasureTemplateFixture>
 {
-    private const string TranscriptEntityId = SpeechScribeStyleTemplateFixture.TranscriptEntityId;
+    private const string TranscriptEntityId = ZeroPeriodErasureTemplateFixture.TranscriptEntityId;
     private const string UserPreferenceEntityId =
-        SpeechScribeStyleTemplateFixture.UserPreferenceEntityId;
+        ZeroPeriodErasureTemplateFixture.UserPreferenceEntityId;
 
     private static readonly DateTimeOffset _asOf = new(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
 
@@ -62,13 +62,13 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
         const string exactBoundaryId = "trn_exact_boundary";
         const string futureId = "trn_future";
 
-        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeDbContext>(
+        return LayerBExecutionHelper.RunScenarioAsync<ZeroPeriodErasureDbContext>(
             fixture,
-            db => BuildServiceProvider<SpeechScribeDbContext>(db, DefaultRules()),
+            db => BuildServiceProvider<ZeroPeriodErasureDbContext>(db, DefaultRules()),
             db =>
             {
                 db.Transcripts.AddRange(
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = pastDueId,
                         UserId = userId,
@@ -76,7 +76,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
                         Body = "past due transcript",
                         CreatedAt = _asOf.AddDays(-7),
                     },
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = exactBoundaryId,
                         UserId = userId,
@@ -84,7 +84,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
                         Body = "exact boundary transcript",
                         CreatedAt = _asOf.AddDays(-7),
                     },
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = futureId,
                         UserId = userId,
@@ -162,13 +162,13 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
         const string targetPreferenceId = "pref_target";
         const string otherPreferenceId = "pref_other";
 
-        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeDbContext>(
+        return LayerBExecutionHelper.RunScenarioAsync<ZeroPeriodErasureDbContext>(
             fixture,
-            db => BuildServiceProvider<SpeechScribeDbContext>(db, DefaultRules()),
+            db => BuildServiceProvider<ZeroPeriodErasureDbContext>(db, DefaultRules()),
             db =>
             {
                 db.Transcripts.AddRange(
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = targetTranscriptId,
                         UserId = targetUserId,
@@ -176,7 +176,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
                         Body = "target user transcript",
                         CreatedAt = _asOf.AddDays(-1),
                     },
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = otherTranscriptId,
                         UserId = otherUserId,
@@ -187,14 +187,14 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
                 );
 
                 db.UserPreferences.AddRange(
-                    new SpeechScribeUserPreference
+                    new UserPreferenceRecord
                     {
                         Id = targetPreferenceId,
                         UserId = targetUserId,
                         Locale = "en-GB",
                         UpdatedAt = _asOf.AddDays(-2),
                     },
-                    new SpeechScribeUserPreference
+                    new UserPreferenceRecord
                     {
                         Id = otherPreferenceId,
                         UserId = otherUserId,
@@ -291,10 +291,10 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
     {
         const string targetUserId = "usr_unmarked";
 
-        return LayerBExecutionHelper.RunScenarioAsync<SpeechScribeUnmarkedErasureDbContext>(
+        return LayerBExecutionHelper.RunScenarioAsync<ZeroPeriodUnmarkedErasureDbContext>(
             fixture,
             db =>
-                BuildServiceProvider<SpeechScribeUnmarkedErasureDbContext>(
+                BuildServiceProvider<ZeroPeriodUnmarkedErasureDbContext>(
                     db,
                     new StaticRuleProvider(
                         (
@@ -306,7 +306,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
             db =>
             {
                 db.Transcripts.Add(
-                    new SpeechScribeTranscript
+                    new TranscriptRecord
                     {
                         Id = "trn_unmarked",
                         UserId = targetUserId,
@@ -317,7 +317,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
                 );
 
                 db.UserPreferences.Add(
-                    new SpeechScribeUnmarkedPreference
+                    new UnmarkedPreferenceRecord
                     {
                         Id = "pref_unmarked",
                         UserId = targetUserId,
@@ -368,7 +368,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
     private static void ConfigureHostModel<TPreference>(ModelBuilder modelBuilder)
         where TPreference : class, IUserPreferenceEntity
     {
-        modelBuilder.Entity<SpeechScribeTranscript>(entity =>
+        modelBuilder.Entity<TranscriptRecord>(entity =>
         {
             entity.ToTable("transcripts", "public");
             entity.HasKey(e => e.Id);
@@ -403,34 +403,33 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
         public DateTimeOffset UpdatedAt { get; set; }
     }
 
-    private sealed class SpeechScribeDbContext(DbContextOptions<SpeechScribeDbContext> options)
-        : DbContext(options)
-    {
-        public DbSet<SpeechScribeTranscript> Transcripts => Set<SpeechScribeTranscript>();
-
-        public DbSet<SpeechScribeUserPreference> UserPreferences =>
-            Set<SpeechScribeUserPreference>();
-
-        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel<SpeechScribeUserPreference>(modelBuilder);
-    }
-
-    private sealed class SpeechScribeUnmarkedErasureDbContext(
-        DbContextOptions<SpeechScribeUnmarkedErasureDbContext> options
+    private sealed class ZeroPeriodErasureDbContext(
+        DbContextOptions<ZeroPeriodErasureDbContext> options
     ) : DbContext(options)
     {
-        public DbSet<SpeechScribeTranscript> Transcripts => Set<SpeechScribeTranscript>();
+        public DbSet<TranscriptRecord> Transcripts => Set<TranscriptRecord>();
 
-        public DbSet<SpeechScribeUnmarkedPreference> UserPreferences =>
-            Set<SpeechScribeUnmarkedPreference>();
+        public DbSet<UserPreferenceRecord> UserPreferences => Set<UserPreferenceRecord>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder) =>
-            ConfigureHostModel<SpeechScribeUnmarkedPreference>(modelBuilder);
+            ConfigureHostModel<UserPreferenceRecord>(modelBuilder);
+    }
+
+    private sealed class ZeroPeriodUnmarkedErasureDbContext(
+        DbContextOptions<ZeroPeriodUnmarkedErasureDbContext> options
+    ) : DbContext(options)
+    {
+        public DbSet<TranscriptRecord> Transcripts => Set<TranscriptRecord>();
+
+        public DbSet<UnmarkedPreferenceRecord> UserPreferences => Set<UnmarkedPreferenceRecord>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            ConfigureHostModel<UnmarkedPreferenceRecord>(modelBuilder);
     }
 
     [Retain("transcripts", nameof(ExpiresAt))]
     [RetentionEntityId(TranscriptEntityId)]
-    private sealed class SpeechScribeTranscript
+    private sealed class TranscriptRecord
     {
         public string Id { get; set; } = string.Empty;
 
@@ -446,7 +445,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
 
     [Retain("user-preferences", nameof(UpdatedAt))]
     [RetentionEntityId(UserPreferenceEntityId)]
-    private sealed class SpeechScribeUserPreference : IUserPreferenceEntity
+    private sealed class UserPreferenceRecord : IUserPreferenceEntity
     {
         public string Id { get; set; } = string.Empty;
 
@@ -458,7 +457,7 @@ public sealed class SpeechScribeStyleSuite(SpeechScribeStyleTemplateFixture fixt
         public DateTimeOffset UpdatedAt { get; set; }
     }
 
-    private sealed class SpeechScribeUnmarkedPreference : IUserPreferenceEntity
+    private sealed class UnmarkedPreferenceRecord : IUserPreferenceEntity
     {
         public string Id { get; set; } = string.Empty;
 

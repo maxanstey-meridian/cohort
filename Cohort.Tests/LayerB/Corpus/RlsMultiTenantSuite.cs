@@ -15,7 +15,7 @@ using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
 
-public sealed class CasebridgeStyleTemplateFixture(PostgresContainerFixture postgres)
+public sealed class RlsMultiTenantTemplateFixture(PostgresContainerFixture postgres)
     : LayerBTemplateFixture(postgres)
 {
     internal const string CaseEntityIdText = "b4020000-0000-0000-0000-000000000001";
@@ -174,18 +174,18 @@ public sealed class CasebridgeStyleTemplateFixture(PostgresContainerFixture post
 
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "LayerB")]
-public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
-    : IClassFixture<CasebridgeStyleTemplateFixture>
+public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
+    : IClassFixture<RlsMultiTenantTemplateFixture>
 {
     private const string SchemaName = "public";
     private const string RedactedBodyLiteral = "[redacted]";
 
-    private const string CaseEntityIdText = CasebridgeStyleTemplateFixture.CaseEntityIdText;
-    private const string CaseNoteEntityIdText = CasebridgeStyleTemplateFixture.CaseNoteEntityIdText;
+    private const string CaseEntityIdText = RlsMultiTenantTemplateFixture.CaseEntityIdText;
+    private const string CaseNoteEntityIdText = RlsMultiTenantTemplateFixture.CaseNoteEntityIdText;
     private const string PaymentRecordEntityIdText =
-        CasebridgeStyleTemplateFixture.PaymentRecordEntityIdText;
+        RlsMultiTenantTemplateFixture.PaymentRecordEntityIdText;
     private const string SystemAuditEntryEntityIdText =
-        CasebridgeStyleTemplateFixture.SystemAuditEntryEntityIdText;
+        RlsMultiTenantTemplateFixture.SystemAuditEntryEntityIdText;
 
     private static readonly Guid _paymentRecordEntityId = Guid.Parse(PaymentRecordEntityIdText);
     private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
@@ -712,7 +712,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
                     [
                         new ExpectedEntitySummary(
                             SystemAuditEntryEntityIdText,
-                            "casebridge-system-audit",
+                            "rls-system-audit",
                             "purge",
                             Affected: 1,
                             ExpectedRecordKeys: [dueAuditId.ToString()]
@@ -740,10 +740,10 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         services.AddSingleton(rlsScope);
         services.AddSingleton<IRetentionExecutionScope>(rlsScope);
         services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));
-        services.AddDbContext<CasebridgeDbContext>(options =>
+        services.AddDbContext<RlsMultiTenantDbContext>(options =>
             options.UseNpgsql(database.TenantRoleConnectionString).AddInterceptors(interceptor)
         );
-        services.AddCohort<CasebridgeDbContext>(options =>
+        services.AddCohort<RlsMultiTenantDbContext>(options =>
             options.MultiTenant("OrganisationId").Anonymise("AnonymisedAt")
         );
         return services.BuildServiceProvider();
@@ -757,17 +757,16 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
     ) =>
         new(StringComparer.Ordinal)
         {
-            ["casebridge-cases"] = casesRule
-                ?? new(RetentionPeriod.FromYears(6), RetentionStrategy.Purge),
-            ["casebridge-case-notes"] = caseNotesRule
+            ["rls-cases"] = casesRule ?? new(RetentionPeriod.FromYears(6), RetentionStrategy.Purge),
+            ["rls-case-notes"] = caseNotesRule
                 ?? new(RetentionPeriod.FromDays(90), RetentionStrategy.Anonymise),
-            ["casebridge-payment-records"] = paymentRecordsRule
+            ["rls-payment-records"] = paymentRecordsRule
                 ?? new(
                     RetentionPeriod.FromYears(6),
                     RetentionStrategy.Purge,
                     LegalMin: RetentionPeriod.FromYears(6)
                 ),
-            ["casebridge-system-audit"] = systemAuditRule
+            ["rls-system-audit"] = systemAuditRule
                 ?? new(RetentionPeriod.FromDays(90), RetentionStrategy.Purge),
         };
 
@@ -782,7 +781,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         [
             new ExpectedEntitySummary(
                 CaseEntityIdText,
-                "casebridge-cases",
+                "rls-cases",
                 "purge",
                 Affected: casesAffected,
                 NullAnchor: casesNullAnchor,
@@ -790,14 +789,14 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
             ),
             new ExpectedEntitySummary(
                 CaseNoteEntityIdText,
-                "casebridge-case-notes",
+                "rls-case-notes",
                 "anonymise",
                 Affected: caseNotesAffected,
                 ExpectedRecordKeys: caseNotesKeys
             ),
             new ExpectedEntitySummary(
                 PaymentRecordEntityIdText,
-                "casebridge-payment-records",
+                "rls-payment-records",
                 "purge",
                 Affected: paymentRecordsAffected
             ),
@@ -806,20 +805,20 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
     private static Task SeedTenantAsync(
         ServiceProvider provider,
         Guid organisationId,
-        Action<CasebridgeDbContext> seed
+        Action<RlsMultiTenantDbContext> seed
     ) => SeedInScopeAsync(provider, new RetentionExecutionContext.Tenant(organisationId), seed);
 
     private static async Task SeedInScopeAsync(
         ServiceProvider provider,
         RetentionExecutionContext executionContext,
-        Action<CasebridgeDbContext> seed
+        Action<RlsMultiTenantDbContext> seed
     )
     {
         var executionScope = provider.GetRequiredService<IRetentionExecutionScope>();
         await executionScope.RunAsync(executionContext, async () =>
         {
             await using var scope = provider.CreateAsyncScope();
-            var context = scope.ServiceProvider.GetRequiredService<CasebridgeDbContext>();
+            var context = scope.ServiceProvider.GetRequiredService<RlsMultiTenantDbContext>();
             seed(context);
             await context.SaveChangesAsync();
         });
@@ -999,7 +998,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         }
     }
 
-    private sealed class CasebridgeDbContext(DbContextOptions<CasebridgeDbContext> options)
+    private sealed class RlsMultiTenantDbContext(DbContextOptions<RlsMultiTenantDbContext> options)
         : DbContext(options)
     {
         public DbSet<CaseEntity> Cases => Set<CaseEntity>();
@@ -1084,7 +1083,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         }
     }
 
-    [Retain("casebridge-cases", nameof(ClosedAt))]
+    [Retain("rls-cases", nameof(ClosedAt))]
     [RetentionEntityId(CaseEntityIdText)]
     private sealed class CaseEntity
     {
@@ -1102,7 +1101,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         public uint RowVersion { get; set; }
     }
 
-    [Retain("casebridge-case-notes", nameof(CreatedAt))]
+    [Retain("rls-case-notes", nameof(CreatedAt))]
     [RetentionEntityId(CaseNoteEntityIdText)]
     private sealed class CaseNoteEntity
     {
@@ -1128,7 +1127,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         public uint RowVersion { get; set; }
     }
 
-    [Retain("casebridge-payment-records", nameof(RecordedAt))]
+    [Retain("rls-payment-records", nameof(RecordedAt))]
     [RetentionEntityId(PaymentRecordEntityIdText)]
     private sealed class PaymentRecordEntity
     {
@@ -1145,7 +1144,7 @@ public sealed class CasebridgeStyleSuite(CasebridgeStyleTemplateFixture fixture)
         public DateTimeOffset RecordedAt { get; set; }
     }
 
-    [Retain("casebridge-system-audit", nameof(RecordedAt))]
+    [Retain("rls-system-audit", nameof(RecordedAt))]
     [RetentionEntityId(SystemAuditEntryEntityIdText)]
     [RetentionTenantless]
     private sealed class SystemAuditEntryEntity

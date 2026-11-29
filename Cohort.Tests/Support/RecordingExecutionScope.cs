@@ -2,9 +2,7 @@ using Cohort.Application;
 
 namespace Cohort.Tests.Support;
 
-public sealed class RecordingExecutionScope(
-    Func<RetentionExecutionContext, Func<Task>, CancellationToken, Task>? onRun = null
-) : IRetentionExecutionScope
+public sealed class RecordingExecutionScope : IRetentionExecutionScope
 {
     private readonly List<RetentionExecutionContext> _contexts = [];
 
@@ -17,6 +15,6 @@ public sealed class RecordingExecutionScope(
     )
     {
         _contexts.Add(context);
-        return onRun is not null ? onRun(context, work, cancellationToken) : work();
+        return work();
     }
 }

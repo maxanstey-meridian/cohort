@@ -60,6 +60,13 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     public void Api_Ext_Hold_Guard_Sql_State()
     {
         HoldGuard.SqlState.Should().Be("CH001");
+
+        var field = typeof(HoldGuard).GetField(nameof(HoldGuard.SqlState));
+        field.Should().NotBeNull();
+        field!.IsPublic.Should().BeTrue();
+        field.IsLiteral.Should().BeTrue("SqlState must be a const");
+        field.IsStatic.Should().BeTrue();
+        field.GetRawConstantValue().Should().Be("CH001");
     }
 
     // Active rows: the PlaceHoldOutcome closed set.

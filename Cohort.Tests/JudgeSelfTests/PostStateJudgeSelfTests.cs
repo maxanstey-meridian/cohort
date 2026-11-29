@@ -2,6 +2,8 @@ using ArchUnitNET.Domain;
 using ArchUnitNET.Loader;
 using ArchUnitNET.xUnit;
 using Cohort.Domain;
+using Cohort.Tests.LayerB;
+using Cohort.Tests.LayerB.FkMatrix;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
@@ -55,6 +57,39 @@ public sealed class PostStateJudgeSelfTests(PostgresContainerFixture postgres)
         Types()
             .That()
             .Are(repoPathTypes)
+            .Should()
+            .NotDependOnAny(cohortTypes)
+            .Check(_judgeAndCohortArchitecture);
+    }
+
+    [Fact]
+    public void LayerBAndFkMatrixOracleTypes_HaveZeroDependencyOnCohortAssembly()
+    {
+        var pureLayerBTypes = Types()
+            .That()
+            .Are(
+                typeof(LayerBCohortTables),
+                typeof(FkNodeRole),
+                typeof(FkDeleteAction),
+                typeof(FkTriggerAction),
+                typeof(FkChildState),
+                typeof(FkRowPostState),
+                typeof(FkMatrixCell),
+                typeof(FkMatrixExclusion),
+                typeof(FkExpectedOutcome),
+                typeof(FkMatrixEnumeration),
+                typeof(FkMatrixExpectedOutcome)
+            )
+            .As("Pure Layer B & FK Matrix Oracle Types");
+
+        var cohortTypes = Types().That().ResideInAssembly(typeof(HoldGuard).Assembly).As("Cohort");
+
+        pureLayerBTypes.GetObjects(_judgeAndCohortArchitecture).Should().HaveCount(11);
+        cohortTypes.GetObjects(_judgeAndCohortArchitecture).Should().NotBeEmpty();
+
+        Types()
+            .That()
+            .Are(pureLayerBTypes)
             .Should()
             .NotDependOnAny(cohortTypes)
             .Check(_judgeAndCohortArchitecture);

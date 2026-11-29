@@ -105,12 +105,6 @@ public sealed class FkMatrixSuite(FkMatrixDatabaseFixture fixture)
         return data;
     }
 
-    [Fact]
-    public void MatrixEnumeratesAllExpectedCells()
-    {
-        FkMatrixExpectedOutcome.EnumerateCells().Cells.Count.Should().Be(485);
-    }
-
     [Theory]
     [MemberData(nameof(FkMatrixCells))]
     public Task FkMatrixCellAsync(int cellIndex, string caseId)

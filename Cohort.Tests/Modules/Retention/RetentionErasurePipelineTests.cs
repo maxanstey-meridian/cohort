@@ -1465,6 +1465,64 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
     }
 
     [Fact]
+    public void BuildSubjectPredicate_throws_ArgumentException_when_SubjectColumns_is_empty()
+    {
+        var emptyFilter = new ErasureFilter([], "x", HasLegalMinCutoff: false);
+
+        var pkCol = new ColumnMetadata("Id", typeof(int), "integer", null);
+        var anchorCol = new ColumnMetadata(
+            "Anchor",
+            typeof(DateTimeOffset),
+            "timestamp with time zone",
+            null
+        );
+        var target = new PhysicalTableTarget("public", "tpt_empty_guard", [pkCol], anchorCol, null);
+        var hierarchy = new TptHierarchyMetadata(
+            [],
+            [],
+            [],
+            [],
+            AnchorTableIndex: -1,
+            TenantTableIndex: null
+        );
+        var entity = new RetainedEntityMetadata(
+            typeof(CallerPurgeRow),
+            Guid.Parse("e4000000-0000-0000-0000-000000000099"),
+            "empty-subject-guard",
+            "tpt_empty_guard",
+            "public",
+            [pkCol],
+            anchorCol,
+            TenantColumn: null,
+            IsTenantless: true,
+            EntityMappingKind.Tpt,
+            [target],
+            TphFilter: null,
+            hierarchy,
+            new Dictionary<string, MappedPropertyMetadata>(),
+            [],
+            null,
+            []
+        );
+
+        var singleTableSource = SweepRowSource.ForSingleTable(
+            entity,
+            target,
+            tphFilter: null,
+            scopedTenantId: null
+        );
+        var singleTableAct = () =>
+            PostgresBatchSweepEngine.BuildSubjectPredicate(singleTableSource, emptyFilter);
+        singleTableAct.Should().Throw<ArgumentException>();
+
+        var plan = TptSqlPlanBuilder.BuildTptSqlPlan(entity, hierarchy, isTenanted: false);
+        var tptSource = SweepRowSource.ForTpt(entity, hierarchy, plan);
+
+        var tptAct = () => PostgresBatchSweepEngine.BuildSubjectPredicate(tptSource, emptyFilter);
+        tptAct.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
     public async Task Tpt_entity_without_hierarchy_metadata_throws_InvalidOperationException_across_all_three_stores()
     {
         await using var db = await fixture.CreateDatabaseAsync();

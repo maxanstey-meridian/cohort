@@ -2765,7 +2765,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             ("hd-simple", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
         );
         var oldAnchor = _fixedNow.AddDays(-60);
-        var recordedScopes = new List<RetentionExecutionContext>();
+        var executionScope = new RecordingExecutionScope();
 
         await using var scenario = await OracleScenario.CreateAsync<SimpleRowDbContext>(
             fixture,
@@ -2786,9 +2786,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                     ServiceDescriptor.Singleton<TimeProvider>(new FakeTimeProvider(_fixedNow))
                 );
                 services.Replace(
-                    ServiceDescriptor.Singleton<IRetentionExecutionScope>(
-                        new RecordingExecutionScope(recordedScopes)
-                    )
+                    ServiceDescriptor.Singleton<IRetentionExecutionScope>(executionScope)
                 );
             }
         );
@@ -2803,7 +2801,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         );
         placed.Should().Be(PlaceHoldOutcome.Placed);
 
-        recordedScopes.Clear();
+        var scopesBefore = executionScope.Contexts.Count;
 
         // deleteAction deletes unheld row 1, then attempts to delete held row 2 which raises
         // CH001; Cohort's transaction rolls back row 1's delete and returns Protected.
@@ -2822,7 +2820,8 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         });
 
         protectedOutcome.Should().Be(HostDeleteOutcome.Protected);
-        recordedScopes
+        executionScope
+            .Contexts.Skip(scopesBefore)
             .Should()
             .ContainSingle()
             .Which.Should()
@@ -4434,20 +4433,6 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     private static readonly Guid _emptyTphAbstractBaseEntityId = Guid.Parse(
         "6a000000-0000-0000-0000-00000000002e"
     );
-
-    private sealed class RecordingExecutionScope(List<RetentionExecutionContext> recorded)
-        : IRetentionExecutionScope
-    {
-        public async Task RunAsync(
-            RetentionExecutionContext context,
-            Func<Task> work,
-            CancellationToken cancellationToken = default
-        )
-        {
-            recorded.Add(context);
-            await work().ConfigureAwait(false);
-        }
-    }
 
     [RetentionEntityId("6a000000-0000-0000-0000-000000000027")]
     [Retain("hd-diam-root", "Anchor")]

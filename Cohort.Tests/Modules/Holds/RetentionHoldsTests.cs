@@ -372,7 +372,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
 
         // Wait until PostgreSQL records the blocked FOR UPDATE lock wait on our database, then
         // cancel the token so cancellation hits inside the savepoint.
-        await WaitForUnGrantedLockAsync(host.Database.AdminConnectionString);
+        await PgLockWaiter.WaitForBlockedBackendAsync(host.Database.AdminConnectionString);
         await cts.CancelAsync();
 
         var act = async () => await placeTask;
@@ -1348,7 +1348,9 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 );
             });
 
-            var blockedSql = await WaitForBlockedQueryAsync(database.AdminConnectionString);
+            var blockedSql = await PgLockWaiter.WaitForBlockedQueryAsync(
+                database.AdminConnectionString
+            );
             blockedSql.Should().Contain("FOR UPDATE OF t, a0");
             placeTask.IsCompleted.Should().BeFalse();
 
@@ -1405,7 +1407,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 );
             });
 
-            await WaitForUnGrantedLockAsync(database.AdminConnectionString);
+            await PgLockWaiter.WaitForBlockedBackendAsync(database.AdminConnectionString);
             placeTask.IsCompleted.Should().BeFalse();
 
             await blockerTx.RollbackAsync();
@@ -1484,7 +1486,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 );
             });
 
-            await WaitForUnGrantedLockAsync(database.AdminConnectionString);
+            await PgLockWaiter.WaitForBlockedBackendAsync(database.AdminConnectionString);
 
             var sweepTask = Task.Run(async () =>
             {
@@ -1495,7 +1497,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 );
             });
 
-            await WaitForUnGrantedAdvisoryLockAsync(
+            await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
                 database.AdminConnectionString,
                 sweepGateAdvisoryLockKey
             );
@@ -1892,6 +1894,13 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         // future-expiring, future-asOf (clock_timestamp() bound), and removed holds.
         await using var host = await CreateHostAsync(o => o.SingleTenant());
         var resolvedContract = host.Services.GetRequiredService<IHoldSqlContract>();
+        var resolvedExistsSql = resolvedContract.ActiveHoldExistsPredicate(
+            "public",
+            "entityId",
+            "k.record_key",
+            "asOf"
+        );
+        resolvedExistsSql.Should().Be(expectedExistsSql);
 
         await SeedTenantedItemAsync(host.Context, 1, _tenantA);
         await SeedTenantedItemAsync(host.Context, 2, _tenantA);
@@ -1955,7 +1964,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 $"""
                 SELECT k.record_key
                 FROM (VALUES ('1'), ('2'), ('3'), ('4'), ('5')) AS k(record_key)
-                WHERE {existsSql}
+                WHERE {resolvedExistsSql}
                 ORDER BY k.record_key;
                 """,
                 conn
@@ -1982,7 +1991,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
                 $"""
                 SELECT k.record_key
                 FROM (VALUES ('1'), ('2'), ('3'), ('4'), ('5')) AS k(record_key)
-                WHERE {existsSql}
+                WHERE {resolvedExistsSql}
                 ORDER BY k.record_key;
                 """,
                 conn
@@ -2095,107 +2104,6 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         await context.SaveChangesAsync();
     }
 
-    private static async Task WaitForUnGrantedLockAsync(string connectionString)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-
-        while (DateTime.UtcNow < deadline)
-        {
-            await using var cmd = new NpgsqlCommand(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks l
-                    JOIN pg_stat_activity a ON a.pid = l.pid
-                    WHERE a.datname = current_database()
-                      AND NOT l.granted
-                );
-                """,
-                conn
-            );
-            if ((bool)(await cmd.ExecuteScalarAsync())!)
-            {
-                return;
-            }
-
-            await Task.Yield();
-        }
-
-        throw new TimeoutException("Timed out waiting for PlaceAsync to block on the row lock.");
-    }
-
-    private static async Task WaitForUnGrantedAdvisoryLockAsync(
-        string connectionString,
-        long advisoryLockKey
-    )
-    {
-        var keyLiteral = advisoryLockKey.ToString(CultureInfo.InvariantCulture);
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-
-        while (DateTime.UtcNow < deadline)
-        {
-            await using var cmd = new NpgsqlCommand(
-                $"""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks l
-                    JOIN pg_stat_activity a ON a.pid = l.pid
-                    WHERE a.datname = current_database()
-                      AND l.locktype = 'advisory'
-                      AND l.objid = {keyLiteral}
-                      AND NOT l.granted
-                );
-                """,
-                conn
-            );
-            if ((bool)(await cmd.ExecuteScalarAsync())!)
-            {
-                return;
-            }
-
-            await Task.Yield();
-        }
-
-        throw new TimeoutException(
-            "Timed out waiting for Purge sweep Statement 1 to reach the advisory-lock gate."
-        );
-    }
-
-    private static async Task<string> WaitForBlockedQueryAsync(string connectionString)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-
-        while (DateTime.UtcNow < deadline)
-        {
-            await using var cmd = new NpgsqlCommand(
-                """
-                SELECT a.query
-                FROM pg_locks l
-                JOIN pg_stat_activity a ON a.pid = l.pid
-                WHERE a.datname = current_database()
-                  AND NOT l.granted
-                LIMIT 1;
-                """,
-                conn
-            );
-            var query = await cmd.ExecuteScalarAsync() as string;
-            if (!string.IsNullOrEmpty(query))
-            {
-                return query;
-            }
-
-            await Task.Yield();
-        }
-
-        throw new TimeoutException("Timed out waiting for PlaceAsync to block on the row lock.");
-    }
-
     private static async Task AssertPlaceBlocksBehindRowLockAsync(
         string adminConnectionString,
         string lockSql,
@@ -2220,7 +2128,7 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             return await holds.PlaceAsync(new PlaceHoldRequest(holdId, row, reason));
         });
 
-        await WaitForUnGrantedLockAsync(adminConnectionString);
+        await PgLockWaiter.WaitForBlockedBackendAsync(adminConnectionString);
         placeTask.IsCompleted.Should().BeFalse();
 
         await blockerTx.RollbackAsync();

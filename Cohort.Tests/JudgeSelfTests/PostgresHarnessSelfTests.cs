@@ -428,6 +428,120 @@ public sealed class PostgresHarnessSelfTests(
         existsAfterDrop.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task PgLockWaiter_WaitForAdvisoryLockWaiterAsync_DetectsNegativeAndHighBit64BitKeys()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        long[] keys = [unchecked((long)0xFEDCBA9876543210UL), 0x0000_0005_1234_5678L];
+
+        foreach (var lockKey in keys)
+        {
+            await using var holderConn = new NpgsqlConnection(db.AdminConnectionString);
+            await holderConn.OpenAsync();
+            await using var holderTx = await holderConn.BeginTransactionAsync();
+            await using (
+                var holdCmd = new NpgsqlCommand(
+                    "SELECT pg_advisory_xact_lock(@key);",
+                    holderConn,
+                    holderTx
+                )
+            )
+            {
+                holdCmd.Parameters.AddWithValue("key", lockKey);
+                await holdCmd.ExecuteScalarAsync();
+            }
+
+            var waiterTask = Task.Run(async () =>
+            {
+                await using var waiterConn = new NpgsqlConnection(db.AdminConnectionString);
+                await waiterConn.OpenAsync();
+                await using var waiterTx = await waiterConn.BeginTransactionAsync();
+                await using var waitCmd = new NpgsqlCommand(
+                    "SELECT pg_advisory_xact_lock(@key);",
+                    waiterConn,
+                    waiterTx
+                );
+                waitCmd.Parameters.AddWithValue("key", lockKey);
+                await waitCmd.ExecuteScalarAsync();
+                await waiterTx.RollbackAsync();
+            });
+
+            await PgLockWaiter.WaitForAdvisoryLockWaiterAsync(db.AdminConnectionString, lockKey);
+            waiterTask.IsCompleted.Should().BeFalse();
+
+            // A different key sharing the same lower 32 bits must not match.
+            var sameLow32DifferentHigh32 = lockKey ^ (1L << 32);
+            var mismatchAct = () =>
+                PgLockWaiter.WaitForAdvisoryLockWaiterAsync(
+                    db.AdminConnectionString,
+                    sameLow32DifferentHigh32,
+                    timeout: TimeSpan.FromMilliseconds(100)
+                );
+            await mismatchAct.Should().ThrowAsync<TimeoutException>();
+
+            await holderTx.RollbackAsync();
+            await waiterTask;
+        }
+    }
+
+    [Fact]
+    public async Task PgLockWaiter_WaitForBlockedBackendAndQueryAsync_DetectsBlockedRowLock()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+        await ExecuteNonQueryAsync(
+            db.MigratorConnectionString,
+            """
+            CREATE TABLE pg_lock_waiter_targets (id INT PRIMARY KEY);
+            INSERT INTO pg_lock_waiter_targets (id) VALUES (1);
+            """
+        );
+
+        await using var holderConn = new NpgsqlConnection(db.AdminConnectionString);
+        await holderConn.OpenAsync();
+        await using var holderTx = await holderConn.BeginTransactionAsync();
+        await using (
+            var holdCmd = new NpgsqlCommand(
+                "SELECT 1 FROM public.pg_lock_waiter_targets WHERE id = 1 FOR UPDATE;",
+                holderConn,
+                holderTx
+            )
+        )
+        {
+            await holdCmd.ExecuteScalarAsync();
+        }
+
+        const string waiterQuery =
+            "SELECT 1 FROM public.pg_lock_waiter_targets WHERE id = 1 FOR UPDATE;";
+        var waiterTask = Task.Run(async () =>
+        {
+            await using var waiterConn = new NpgsqlConnection(db.AdminConnectionString);
+            await waiterConn.OpenAsync();
+            await using var waiterTx = await waiterConn.BeginTransactionAsync();
+            await using var waitCmd = new NpgsqlCommand(waiterQuery, waiterConn, waiterTx);
+            await waitCmd.ExecuteScalarAsync();
+            await waiterTx.RollbackAsync();
+        });
+
+        await PgLockWaiter.WaitForBlockedBackendAsync(
+            db.AdminConnectionString,
+            querySubstring: "pg_lock_waiter_targets"
+        );
+        var blockedQuery = await PgLockWaiter.WaitForBlockedQueryAsync(db.AdminConnectionString);
+        blockedQuery.Should().Contain("pg_lock_waiter_targets");
+        waiterTask.IsCompleted.Should().BeFalse();
+
+        await holderTx.RollbackAsync();
+        await waiterTask;
+
+        var idleAct = () =>
+            PgLockWaiter.WaitForBlockedBackendAsync(
+                db.AdminConnectionString,
+                timeout: TimeSpan.FromMilliseconds(100)
+            );
+        await idleAct.Should().ThrowAsync<TimeoutException>();
+    }
+
     private static async Task ExecuteNonQueryAsync(string connectionString, string sql)
     {
         await using var connection = new NpgsqlConnection(connectionString);

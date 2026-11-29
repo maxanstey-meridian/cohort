@@ -64,6 +64,8 @@ public static class PgLockWaiter
         var waitTimeout = timeout ?? TimeSpan.FromSeconds(10);
         var deadline = DateTimeOffset.UtcNow + waitTimeout;
         var keyLiteral = advisoryLockKey.ToString(CultureInfo.InvariantCulture);
+        var classId = unchecked((uint)((ulong)advisoryLockKey >> 32));
+        var objId = unchecked((uint)advisoryLockKey);
 
         await using var conn = new NpgsqlConnection(connectionString);
         await conn.OpenAsync(cancellationToken);
@@ -71,19 +73,25 @@ public static class PgLockWaiter
         while (DateTimeOffset.UtcNow < deadline)
         {
             await using var cmd = new NpgsqlCommand(
-                $"""
+                """
                 SELECT EXISTS (
                     SELECT 1
                     FROM pg_locks l
                     JOIN pg_stat_activity a ON a.pid = l.pid
                     WHERE a.datname = current_database()
                       AND l.locktype = 'advisory'
-                      AND l.objid = {keyLiteral}
+                      AND l.classid = @classId
+                      AND l.objid = @objId
+                      AND l.objsubid = 1
                       AND NOT l.granted
                 );
                 """,
                 conn
             );
+            cmd.Parameters.Add(
+                new NpgsqlParameter("classId", NpgsqlDbType.Oid) { Value = classId }
+            );
+            cmd.Parameters.Add(new NpgsqlParameter("objId", NpgsqlDbType.Oid) { Value = objId });
 
             if ((bool)(await cmd.ExecuteScalarAsync(cancellationToken))!)
             {

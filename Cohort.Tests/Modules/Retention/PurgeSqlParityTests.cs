@@ -8,6 +8,7 @@ using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Modules.Retention.Domain;
 using Cohort.Modules.Retention.Infrastructure;
+using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -16,6 +17,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
+using static Cohort.Tests.Support.TestSqlHelpers;
 
 namespace Cohort.Tests.Modules.Retention;
 
@@ -3001,7 +3003,7 @@ public sealed class PurgeSqlParityTests(
         var tenantA = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
         var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
         var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
-        var scope = new RecordingExecutionScope();
+        var scope = new ScopeTrackingExecutionScope();
         var ruleProvider = new ScopeTrackingRuleProvider(
             scope,
             ("mt-tenanted", rule),
@@ -3944,14 +3946,6 @@ public sealed class PurgeSqlParityTests(
         return keys;
     }
 
-    private static async Task ExecuteSqlAsync(string connectionString, string sql)
-    {
-        await using var conn = new NpgsqlConnection(connectionString);
-        await conn.OpenAsync();
-        await using var cmd = new NpgsqlCommand(sql, conn);
-        await cmd.ExecuteNonQueryAsync();
-    }
-
     private static async Task<List<string>> ReadRunRowKeysAsync(
         string connectionString,
         string cohortSchema,
@@ -4048,22 +4042,7 @@ public sealed class PurgeSqlParityTests(
         }
     }
 
-    private sealed class StaticRuleProvider(params (string Category, RetentionRule? Rule)[] rules)
-        : IRetentionRuleProvider
-    {
-        private readonly Dictionary<string, RetentionRule?> _rules = rules.ToDictionary(
-            r => r.Category,
-            r => r.Rule,
-            StringComparer.Ordinal
-        );
-
-        public Task<RetentionRule?> ResolveAsync(
-            RetentionResolutionContext context,
-            CancellationToken cancellationToken = default
-        ) => Task.FromResult(_rules.GetValueOrDefault(context.Category));
-    }
-
-    private sealed class RecordingExecutionScope : IRetentionExecutionScope
+    private sealed class ScopeTrackingExecutionScope : IRetentionExecutionScope
     {
         public List<RetentionExecutionContext> Contexts { get; } = [];
 
@@ -4093,7 +4072,7 @@ public sealed class PurgeSqlParityTests(
     }
 
     private sealed class ScopeTrackingRuleProvider(
-        RecordingExecutionScope scope,
+        ScopeTrackingExecutionScope scope,
         params (string Category, RetentionRule? Rule)[] rules
     ) : IRetentionRuleProvider
     {

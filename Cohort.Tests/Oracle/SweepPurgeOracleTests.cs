@@ -55,7 +55,6 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
                     RetentionStrategy.Purge,
                     RetentionPeriod.FromDays(90)
                 ),
-                ["invoices"] = new(RetentionPeriod.FromYears(7), RetentionStrategy.Purge),
             }
         );
         var tenantId = new Guid("11111111-2222-3333-4444-555555555555");

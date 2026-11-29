@@ -1444,25 +1444,6 @@ internal static class PostgresBatchSweepEngine
             StringComparison.Ordinal
         );
 
-    internal static EntitySweepCount ZeroCount(
-        RetainedEntityMetadata entity,
-        RetentionStrategy strategy,
-        Guid? scopedTenantId
-    ) =>
-        new(
-            EntityType: entity.EntityType,
-            Category: entity.Category,
-            TenantId: scopedTenantId,
-            Strategy: strategy,
-            Affected: 0,
-            HeldCount: 0,
-            SkippedCount: 0,
-            NullAnchorCount: 0,
-            RetainedCount: 0,
-            DeferredCount: 0,
-            BlockedCount: 0
-        );
-
     internal static EntitySweepCount ToEntitySweepCount(
         RetainedEntityMetadata entity,
         RetentionStrategy strategy,

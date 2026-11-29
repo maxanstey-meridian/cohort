@@ -20,6 +20,8 @@ internal static class RetentionModule
         services.AddScoped<RetentionRunPipeline>();
         services.AddScoped<IRetentionSweep, RetentionSweepService>();
         services.AddScoped<IRetentionErasure, RetentionErasureService>();
+        services.AddScoped<IRetentionPreviewStore, PostgresRetentionPreviewStore>();
+        services.AddScoped<IRetentionPreview, RetentionPreviewService>();
         services.AddScoped<IHostDeleteGuardStore, PostgresHostDeleteGuardStore>();
         services.AddScoped<IHostDeleteGuard, HostDeleteGuardService>();
         return services;

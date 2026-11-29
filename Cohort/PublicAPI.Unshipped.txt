@@ -26,6 +26,9 @@ Cohort.Application.IRetentionExecutionScope.RunAsync(Cohort.Application.Retentio
 Cohort.Application.IRetentionHolds
 Cohort.Application.IRetentionHolds.PlaceAsync(Cohort.Domain.PlaceHoldRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.PlaceHoldOutcome>!
 Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, Cohort.Domain.TenantContext? tenant = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionPreview
+Cohort.Application.IRetentionPreview.PreviewErasureAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
+Cohort.Application.IRetentionPreview.PreviewSweepAsync(Cohort.Application.RetentionSweepRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
 Cohort.Application.IRetentionRuleProvider
 Cohort.Application.IRetentionRuleProvider.ResolveAsync(Cohort.Domain.RetentionResolutionContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionRule?>!
 Cohort.Application.IRetentionStep<TEntity>
@@ -107,6 +110,28 @@ Cohort.Domain.ColumnAssignmentContext.Now.get -> System.DateTimeOffset
 Cohort.Domain.ColumnAssignmentContext.Now.init -> void
 Cohort.Domain.ColumnAssignmentContext.TenantId.get -> System.Guid?
 Cohort.Domain.ColumnAssignmentContext.TenantId.init -> void
+Cohort.Domain.EntityPreviewCount
+Cohort.Domain.EntityPreviewCount.Category.get -> string!
+Cohort.Domain.EntityPreviewCount.Category.init -> void
+Cohort.Domain.EntityPreviewCount.CurrentlyBlockedCount.get -> long
+Cohort.Domain.EntityPreviewCount.CurrentlyBlockedCount.init -> void
+Cohort.Domain.EntityPreviewCount.EntityPreviewCount(System.Type! EntityType, string! Category, System.Guid? TenantId, Cohort.Domain.RetentionStrategy Strategy, long WouldAffect, long HeldCount, long CurrentlyBlockedCount, long SkippedCount, long NullAnchorCount, long RetainedCount) -> void
+Cohort.Domain.EntityPreviewCount.EntityType.get -> System.Type!
+Cohort.Domain.EntityPreviewCount.EntityType.init -> void
+Cohort.Domain.EntityPreviewCount.HeldCount.get -> long
+Cohort.Domain.EntityPreviewCount.HeldCount.init -> void
+Cohort.Domain.EntityPreviewCount.NullAnchorCount.get -> long
+Cohort.Domain.EntityPreviewCount.NullAnchorCount.init -> void
+Cohort.Domain.EntityPreviewCount.RetainedCount.get -> long
+Cohort.Domain.EntityPreviewCount.RetainedCount.init -> void
+Cohort.Domain.EntityPreviewCount.SkippedCount.get -> long
+Cohort.Domain.EntityPreviewCount.SkippedCount.init -> void
+Cohort.Domain.EntityPreviewCount.Strategy.get -> Cohort.Domain.RetentionStrategy
+Cohort.Domain.EntityPreviewCount.Strategy.init -> void
+Cohort.Domain.EntityPreviewCount.TenantId.get -> System.Guid?
+Cohort.Domain.EntityPreviewCount.TenantId.init -> void
+Cohort.Domain.EntityPreviewCount.WouldAffect.get -> long
+Cohort.Domain.EntityPreviewCount.WouldAffect.init -> void
 Cohort.Domain.EntitySweepCount
 Cohort.Domain.EntitySweepCount.Affected.get -> long
 Cohort.Domain.EntitySweepCount.Affected.init -> void
@@ -190,6 +215,16 @@ Cohort.Domain.RetentionPeriod.Months.init -> void
 Cohort.Domain.RetentionPeriod.RetentionPeriod(int Years, int Months, int Days) -> void
 Cohort.Domain.RetentionPeriod.Years.get -> int
 Cohort.Domain.RetentionPeriod.Years.init -> void
+Cohort.Domain.RetentionPreviewResult
+Cohort.Domain.RetentionPreviewResult.Caveats.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetentionPreviewResult.Caveats.init -> void
+Cohort.Domain.RetentionPreviewResult.Counts.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntityPreviewCount!>!
+Cohort.Domain.RetentionPreviewResult.Counts.init -> void
+Cohort.Domain.RetentionPreviewResult.EntityFailures.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetentionPreviewResult.EntityFailures.init -> void
+Cohort.Domain.RetentionPreviewResult.PreviewedAt.get -> System.DateTimeOffset
+Cohort.Domain.RetentionPreviewResult.PreviewedAt.init -> void
+Cohort.Domain.RetentionPreviewResult.RetentionPreviewResult(System.DateTimeOffset PreviewedAt, System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntityPreviewCount!>! Counts, System.Collections.Generic.IReadOnlyList<string!>! EntityFailures, System.Collections.Generic.IReadOnlyList<string!>! Caveats) -> void
 Cohort.Domain.RetentionResolutionContext
 Cohort.Domain.RetentionResolutionContext.Category.get -> string!
 Cohort.Domain.RetentionResolutionContext.Category.init -> void

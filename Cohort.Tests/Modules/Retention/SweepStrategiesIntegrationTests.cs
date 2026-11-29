@@ -669,6 +669,51 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
             runCmd.Parameters.AddWithValue("runId", result.SweepId);
             (await runCmd.ExecuteScalarAsync()).Should().Be("completed");
         }
+
+        // F: Unsupported RetentionStrategy enum value records EntityFailures without touching
+        //    rows and continues valid entities.
+        await using (
+            var host = await CreateHostAsync<MisconfiguredEntitiesDbContext>(
+                new StaticRuleProvider(
+                    ("misc-sd", new RetentionRule(RetentionPeriod.Zero, (RetentionStrategy)999)),
+                    ("misc-anon", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+                    ("misc-valid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+                ),
+                options => options.SingleTenant()
+            )
+        )
+        {
+            host.Context.Set<MiscSoftDeleteRow>()
+                .Add(
+                    new MiscSoftDeleteRow
+                    {
+                        Id = 1,
+                        Anchor = _dueAnchor,
+                        Note = "untouched",
+                    }
+                );
+            host.Context.Set<MiscValidPurgeRow>()
+                .Add(new MiscValidPurgeRow { Id = 1, Anchor = _dueAnchor });
+            await host.Context.SaveChangesAsync();
+
+            var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+
+            result
+                .EntityFailures.Should()
+                .ContainSingle(f =>
+                    f.Contains(nameof(MiscSoftDeleteRow), StringComparison.Ordinal)
+                    && f.Contains("Unsupported retention strategy", StringComparison.Ordinal)
+                    && f.Contains("999", StringComparison.Ordinal)
+                );
+            result
+                .Counts.Should()
+                .ContainSingle(c => c.EntityType == typeof(MiscValidPurgeRow) && c.Affected == 1);
+
+            var sdRow = await host.Context.Set<MiscSoftDeleteRow>().AsNoTracking().SingleAsync();
+            sdRow.DeletedAt.Should().BeNull();
+            sdRow.Note.Should().Be("untouched");
+            (await host.Context.Set<MiscValidPurgeRow>().CountAsync()).Should().Be(0);
+        }
     }
 
     [Fact]
@@ -676,6 +721,7 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
     {
         var cases = new (ISoftDeleteWriter Writer, string ExpectedMessageFragment)[]
         {
+            (new WhitespaceMarkerSoftDeleteWriter(), "empty MarkerPropertyName"),
             (new NullAssignmentsSoftDeleteWriter(), "no column assignments"),
             (new EmptyAssignmentsSoftDeleteWriter(), "no column assignments"),
             (new WhitespacePropertySoftDeleteWriter(), "empty property name"),
@@ -1407,6 +1453,14 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
 
         public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
             [];
+    }
+
+    private sealed class WhitespaceMarkerSoftDeleteWriter : ISoftDeleteWriter
+    {
+        public string MarkerPropertyName => "   ";
+
+        public IReadOnlyList<ColumnAssignment> GetAssignments(ColumnAssignmentContext context) =>
+            [new ColumnAssignment.Set("DeletedAt", context.Now)];
     }
 
     private sealed class WhitespacePropertySoftDeleteWriter : ISoftDeleteWriter

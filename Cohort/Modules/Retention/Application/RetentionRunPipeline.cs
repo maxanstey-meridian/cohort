@@ -110,6 +110,58 @@ internal sealed partial class RetentionRunPipeline(
             ? tenantId
             : null;
 
+    internal async Task<IReadOnlyList<RetentionWorkItem>> OrderAndAttachBlockingGraphsAsync(
+        IRetentionRegistry registry,
+        IReadOnlyList<RetentionWorkItem> workItems,
+        CancellationToken cancellationToken
+    )
+    {
+        if (workItems.Count == 0)
+        {
+            return workItems;
+        }
+
+        if (workItems.Count == 1 && workItems[0] is not PurgeRetentionWorkItem)
+        {
+            return workItems;
+        }
+
+        var fkGraph = await foreignKeyGraphReader
+            .ReadAsync(registry, cancellationToken)
+            .ConfigureAwait(false);
+
+        var workItemsByEntityId = new Dictionary<Guid, RetentionWorkItem>(workItems.Count);
+        foreach (var workItem in workItems)
+        {
+            var blockingGraphs = fkGraph.EntityPlans.TryGetValue(
+                workItem.Entity.EntityId,
+                out var entityPlan
+            )
+                ? entityPlan.BlockingGraphs
+                : [];
+
+            workItemsByEntityId[workItem.Entity.EntityId] = workItem is PurgeRetentionWorkItem p
+                ? new PurgeRetentionWorkItem(p.WorkItem with { BlockingGraphs = blockingGraphs })
+                : workItem;
+        }
+
+        var ordered = new List<RetentionWorkItem>(workItems.Count);
+        foreach (var entityId in fkGraph.ChildFirstEntityOrder)
+        {
+            if (workItemsByEntityId.Remove(entityId, out var orderedItem))
+            {
+                ordered.Add(orderedItem);
+            }
+        }
+
+        foreach (var remaining in workItemsByEntityId.Values)
+        {
+            ordered.Add(remaining);
+        }
+
+        return ordered;
+    }
+
     internal async Task<RetentionRunOutcome> ExecuteRunAsync(
         IRetentionRegistry registry,
         Guid? tenantId,
@@ -119,53 +171,12 @@ internal sealed partial class RetentionRunPipeline(
         CancellationToken cancellationToken
     )
     {
-        IReadOnlyList<RetentionWorkItem> orderedWorkItems;
-        if (workItems.Count > 1 || (workItems.Count == 1 && workItems[0] is PurgeRetentionWorkItem))
-        {
-            var fkGraph = await foreignKeyGraphReader
-                .ReadAsync(registry, cancellationToken)
-                .ConfigureAwait(false);
-
-            var workItemsByEntityId = new Dictionary<Guid, RetentionWorkItem>(workItems.Count);
-            foreach (var workItem in workItems)
-            {
-                var blockingGraphs = fkGraph.EntityPlans.TryGetValue(
-                    workItem.Entity.EntityId,
-                    out var entityPlan
-                )
-                    ? entityPlan.BlockingGraphs
-                    : [];
-
-                workItemsByEntityId[workItem.Entity.EntityId] = workItem is PurgeRetentionWorkItem p
-                    ? new PurgeRetentionWorkItem(
-                        p.WorkItem with
-                        {
-                            BlockingGraphs = blockingGraphs,
-                        }
-                    )
-                    : workItem;
-            }
-
-            var ordered = new List<RetentionWorkItem>(workItems.Count);
-            foreach (var entityId in fkGraph.ChildFirstEntityOrder)
-            {
-                if (workItemsByEntityId.Remove(entityId, out var orderedItem))
-                {
-                    ordered.Add(orderedItem);
-                }
-            }
-
-            foreach (var remaining in workItemsByEntityId.Values)
-            {
-                ordered.Add(remaining);
-            }
-
-            orderedWorkItems = ordered;
-        }
-        else
-        {
-            orderedWorkItems = workItems;
-        }
+        var orderedWorkItems = await OrderAndAttachBlockingGraphsAsync(
+                registry,
+                workItems,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
         var startedAt = timeProvider.GetUtcNow().ToUniversalTime();
         var runId = await ledger

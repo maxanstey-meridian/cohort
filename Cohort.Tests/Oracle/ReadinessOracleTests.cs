@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Cohort.Application;
 using Cohort.Domain;
@@ -914,6 +915,62 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                     $"the public API must omit {fragment}"
                 );
         }
+
+        using var rulingsDoc = JsonDocument.Parse(
+            File.ReadAllText(TestRepoPaths.Resolve("docs/rulings.json"))
+        );
+        var baselineRuling = rulingsDoc
+            .RootElement.GetProperty("rulings")
+            .EnumerateArray()
+            .Single(r => r.GetProperty("id").GetString() == "ruling-api-baseline");
+        var rulingText = baselineRuling.GetProperty("rule").GetString()!;
+        var omitsIndex = rulingText.IndexOf(" and omits ", StringComparison.Ordinal);
+        omitsIndex
+            .Should()
+            .BeGreaterThan(0, "ruling-api-baseline must state both included and omitted symbols");
+        var includedClause = rulingText[..omitsIndex];
+        var omittedClause = rulingText[omitsIndex..];
+
+        includedClause
+            .Should()
+            .Contain(
+                "IRetentionPreview",
+                "ruling-api-baseline must include IRetentionPreview in the baseline API"
+            );
+        omittedClause
+            .Should()
+            .NotContain(
+                "IRetentionPreview",
+                "ruling-api-baseline must not list IRetentionPreview as omitted"
+            );
+
+        using var publicApiDoc = JsonDocument.Parse(
+            File.ReadAllText(TestRepoPaths.Resolve("docs/public-api.json"))
+        );
+        var publicApiSymbols = publicApiDoc
+            .RootElement.GetProperty("symbols")
+            .EnumerateArray()
+            .ToDictionary(
+                entry => entry.GetProperty("symbol").GetString()!,
+                entry => entry.GetProperty("slice").GetString()!,
+                StringComparer.Ordinal
+            );
+
+        publicApiSymbols
+            .Should()
+            .ContainKey("IRetentionPreview")
+            .WhoseValue.Should()
+            .Be("sweep-purge");
+        publicApiSymbols
+            .Should()
+            .ContainKey("EntityPreviewCount")
+            .WhoseValue.Should()
+            .Be("sweep-purge");
+        publicApiSymbols
+            .Should()
+            .ContainKey("RetentionPreviewResult")
+            .WhoseValue.Should()
+            .Be("sweep-purge");
     }
 
     private static readonly string[] _publicApiFragments =
@@ -929,6 +986,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         "Cohort.Application.HostDeleteOutcome.Protected",
         "Cohort.Application.IRetentionErasure",
         "Cohort.Application.IRetentionSweep",
+        "Cohort.Application.IRetentionPreview",
         "Cohort.Domain.RetentionStrategy",
         "Cohort.Application.CohortReadinessException",
         "CohortModelBuilderExtensions.ConfigureCohortTables",
@@ -940,7 +998,6 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
     [
         "DryRun",
         "KillSwitch",
-        "IRetentionPreview",
         "IRetentionRunRecovery",
         "HistoryPruningOptions",
         "IRetentionAuditObserver",

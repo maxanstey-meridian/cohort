@@ -20,6 +20,30 @@ internal sealed record BlockingSqlClause(
 /// </summary>
 internal static class ForeignKeyBlockingSql
 {
+    internal static List<BlockingForeignKeyGraph> FilterBlockingGraphsForTarget(
+        IReadOnlyList<BlockingForeignKeyGraph> graphs,
+        PhysicalTableTarget target
+    )
+    {
+        ArgumentNullException.ThrowIfNull(graphs);
+        ArgumentNullException.ThrowIfNull(target);
+
+        var filtered = new List<BlockingForeignKeyGraph>(graphs.Count);
+        for (var i = 0; i < graphs.Count; i++)
+        {
+            var graph = graphs[i];
+            if (
+                string.Equals(graph.TargetSchema, target.Schema, StringComparison.Ordinal)
+                && string.Equals(graph.TargetTable, target.TableName, StringComparison.Ordinal)
+            )
+            {
+                filtered.Add(graph);
+            }
+        }
+
+        return filtered;
+    }
+
     internal static BlockingSqlClause BuildPredicate(
         IReadOnlyList<BlockingForeignKeyGraph> graphs,
         Func<string, string, string?> resolveParentAlias,

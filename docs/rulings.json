@@ -62,7 +62,7 @@
       "slice": "readiness",
       "title": "Lean v2 public API baseline",
       "summary": "Cohort pins a minimal v2 public API and omits speculative operational features.",
-      "rule": "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionPreview, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
+      "rule": "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, IRetentionPreview, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
     },
     {
       "id": "ruling-tenancy-config",

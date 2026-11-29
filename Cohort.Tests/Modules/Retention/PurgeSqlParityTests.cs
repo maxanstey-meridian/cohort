@@ -393,7 +393,8 @@ public sealed class PurgeSqlParityTests(
     {
         var tenantId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
 
-        // Tenanted request in SingleTenant mode -> InvalidOperationException.
+        // Null request -> ArgumentNullException; tenanted request in SingleTenant mode ->
+        // InvalidOperationException.
         await using (
             var singleHost = await CreateHostAsync<ParityDbContext>(
                 new StaticRuleProvider(),
@@ -401,6 +402,9 @@ public sealed class PurgeSqlParityTests(
             )
         )
         {
+            var nullAct = () => singleHost.Sweep.ExecuteAsync(null!);
+            await nullAct.Should().ThrowAsync<ArgumentNullException>().WithParameterName("request");
+
             var act = () =>
                 singleHost.Sweep.ExecuteAsync(
                     RetentionSweepRequest.Tenanted(new TenantContext(tenantId))

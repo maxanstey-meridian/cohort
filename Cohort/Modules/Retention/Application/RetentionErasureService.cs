@@ -3,7 +3,6 @@ using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application.Ports;
-using Cohort.Modules.Retention.Domain;
 
 namespace Cohort.Modules.Retention.Application;
 
@@ -30,32 +29,9 @@ internal sealed class RetentionErasureService(
         CancellationToken cancellationToken = default
     )
     {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentException.ThrowIfNullOrWhiteSpace(request.Scope.Kind, nameof(request));
-
-        if (!Enum.IsDefined(request.Transaction))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(request),
-                request.Transaction,
-                $"Unsupported erasure transaction mode '{request.Transaction}'."
-            );
-        }
-
-        var tenant = request switch
-        {
-            RetentionErasureRequest.TenantedRequest tenanted => tenanted.Tenant,
-            RetentionErasureRequest.UntenantedRequest => null,
-            _ => throw new ArgumentException(
-                $"Unsupported erasure request type '{request.GetType().FullName}'.",
-                nameof(request)
-            ),
-        };
-
-        RetentionRunPipeline.ValidateTenant(
-            tenant,
+        var tenant = RetentionWorkItemPlanner.ValidateAndExtractErasureTenant(
+            request,
             options.TenancyMode,
-            "erasure",
             nameof(request)
         );
 
@@ -74,14 +50,6 @@ internal sealed class RetentionErasureService(
             "erasure",
             nameof(request)
         );
-
-        var inScopeEntities = scope
-            .Entities.Where(e =>
-                e.ErasureSubjectColumns.Any(c =>
-                    string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
-                )
-            )
-            .ToList();
 
         var asOf = request.At ?? timeProvider.GetUtcNow();
         var timeZone = CohortTimeZone.Resolve(options.TimeZone);
@@ -118,91 +86,19 @@ internal sealed class RetentionErasureService(
                         );
                     }
 
-                    var workItems = new List<RetentionWorkItem>(inScopeEntities.Count);
-
-                    foreach (var entity in inScopeEntities)
-                    {
-                        var resolutionContext = new RetentionResolutionContext(
-                            entity.Category,
-                            scope.TenantContext,
-                            asOf
-                        );
-                        var rule = await ruleProvider
-                            .ResolveAsync(resolutionContext, cancellationToken)
-                            .ConfigureAwait(false);
-
-                        if (rule is null)
-                        {
-                            entityFailures.Add(
-                                $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}')."
-                            );
-                            continue;
-                        }
-
-                        var hasLegalMinCutoff =
-                            rule.LegalMin is { } lm && lm != RetentionPeriod.Zero;
-                        var legalMinCutoffUtc = hasLegalMinCutoff
-                            ? CalendarCutoff.Compute(asOf, rule.LegalMin!, timeZone)
-                            : default;
-                        var legalMinCutoffDate = hasLegalMinCutoff
-                            ? CalendarCutoff.ComputeDate(asOf, rule.LegalMin!, timeZone)
-                            : default;
-
-                        var matchingSubjectColumns = entity
-                            .ErasureSubjectColumns.Where(c =>
-                                string.Equals(c.Kind, request.Scope.Kind, StringComparison.Ordinal)
-                            )
-                            .ToList();
-                        var erasureFilter = new ErasureFilter(
-                            matchingSubjectColumns,
-                            request.Scope.Subject,
-                            hasLegalMinCutoff
-                        );
-
-                        var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(
-                            entity,
-                            scope.TenantId
-                        );
-
-                        if (entity.AnonymiseMembers.Count > 0)
-                        {
-                            if (
-                                AnonymiseWorkItemBuilder.TryBuild(
-                                    entity,
-                                    legalMinCutoffUtc,
-                                    legalMinCutoffDate,
-                                    scopedTenantId,
-                                    asOf,
-                                    timeZone,
-                                    options,
-                                    factoryResolver,
-                                    entityFailures,
-                                    out var anonymiseWorkItem,
-                                    erasureFilter,
-                                    recordRowKeys: false
-                                )
-                            )
-                            {
-                                workItems.Add(new AnonymiseRetentionWorkItem(anonymiseWorkItem));
-                            }
-                        }
-                        else
-                        {
-                            workItems.Add(
-                                new PurgeRetentionWorkItem(
-                                    new PurgeEntityWorkItem(
-                                        entity,
-                                        legalMinCutoffUtc,
-                                        legalMinCutoffDate,
-                                        BlockingGraphs: [],
-                                        ErasureFilter: erasureFilter,
-                                        RecordRowKeys: false,
-                                        TimeZone: timeZone
-                                    )
-                                )
-                            );
-                        }
-                    }
+                    var workItems = await RetentionWorkItemPlanner
+                        .BuildErasureWorkItemsAsync(
+                            scope,
+                            request.Scope,
+                            asOf,
+                            timeZone,
+                            options,
+                            factoryResolver,
+                            ruleProvider,
+                            entityFailures,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
 
                     outcome = await runPipeline
                         .ExecuteRunAsync(

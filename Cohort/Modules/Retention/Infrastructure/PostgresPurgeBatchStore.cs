@@ -87,7 +87,10 @@ internal sealed class PostgresPurgeBatchStore(
         var asOfUtc = asOf.ToUniversalTime();
         var qualifiedTable = PostgresBatchSweepEngine.QualifyTable(target.Schema, target.TableName);
 
-        var targetBlockingGraphs = FilterBlockingGraphsForTarget(item.BlockingGraphs, target);
+        var targetBlockingGraphs = ForeignKeyBlockingSql.FilterBlockingGraphsForTarget(
+            item.BlockingGraphs,
+            target
+        );
         var blockingClause = ForeignKeyBlockingSql.BuildPredicate(
             targetBlockingGraphs,
             (schema, table) =>
@@ -613,27 +616,6 @@ internal sealed class PostgresPurgeBatchStore(
             erasureFilter: item.ErasureFilter,
             timeZone: item.TimeZone
         );
-    }
-
-    private static List<BlockingForeignKeyGraph> FilterBlockingGraphsForTarget(
-        IReadOnlyList<BlockingForeignKeyGraph> graphs,
-        PhysicalTableTarget target
-    )
-    {
-        var filtered = new List<BlockingForeignKeyGraph>(graphs.Count);
-        for (var i = 0; i < graphs.Count; i++)
-        {
-            var graph = graphs[i];
-            if (
-                string.Equals(graph.TargetSchema, target.Schema, StringComparison.Ordinal)
-                && string.Equals(graph.TargetTable, target.TableName, StringComparison.Ordinal)
-            )
-            {
-                filtered.Add(graph);
-            }
-        }
-
-        return filtered;
     }
 
     private static List<IntermediateLockPlan> BuildIntermediateLockPlans(

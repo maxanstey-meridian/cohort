@@ -157,3 +157,18 @@ invariants:
       - RetentionErasurePipelineTests.Sweep_and_erasure_validate_request_arguments_before_calling_readiness
       - RetentionErasurePipelineTests.Missing_rule_provider_throws_InvalidOperationException
       - ErasureOracleTests.Api_Port_Retention_Erasure_Execute_Async
+  - id: RET-007
+    title: Retention preview is read-only, lock-free, side-effect-free, and reports Cohort-owned caveats
+    rule: RetentionPreviewService validates sweep and erasure requests before readiness (without requiring an active caller transaction for ErasureTransaction.Caller), resolves rules inside IRetentionExecutionScope.RunAsync via RetentionWorkItemPlanner, orders work items and attaches BlockingGraphs via RetentionRunPipeline.OrderAndAttachBlockingGraphsAsync, and delegates to PostgresRetentionPreviewStore.PreviewEntityAsync to project per-entity WouldAffect, HeldCount, CurrentlyBlockedCount, SkippedCount, NullAnchorCount, and RetainedCount counts in a single read-only SELECT COUNT(*) FILTER query per physical table or TPT hierarchy while enlisting only in an already-active EF transaction, emitting zero FOR UPDATE locks, zero SAVEPOINTs, zero table mutations or ledger inserts, and zero IRetentionStep<TEntity> or IAnonymiseValueFactory.Create invocations, and always returns the snapshot caveat plus the foreign-key-chain caveat whenever any ordered PurgeRetentionWorkItem has BlockingGraphs.
+    why: Reusing Retention's work-item planning, cutoff, eligibility, hold, and foreign-key-blocking predicates keeps preview aligned with live sweeps and erasures without acquiring row locks, mutating data, writing ledger rows, or firing host side effects, while Cohort-owned caveats communicate snapshot and multi-hop foreign-key-chain limitations honestly.
+    owner:
+      - RetentionPreviewService.PreviewSweepAsync
+      - RetentionPreviewService.PreviewErasureAsync
+      - PostgresRetentionPreviewStore.PreviewEntityAsync
+    proof:
+      - RetentionPreviewTests
+      - PostgresRetentionPreviewStoreTests
+    related:
+      - REG-001
+      - REG-004
+      - HOLD-001

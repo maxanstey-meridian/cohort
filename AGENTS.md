@@ -11,10 +11,6 @@
 - **Format check:** `task format:check` (apply with `task format`)
 - **Plumb:** `task plumb`
 
-## Clean-Room Rule
-
-Never copy code, SQL, docs, or test helpers from `/Users/max/Sites/medway/cohort` or `/Users/max/Sites/CohortNewOld`. Author all code, documentation, and tests fresh in this repository.
-
 ## Module Architecture
 
 Internal modules live under `Cohort/Modules/` and follow a strict one-way dependency DAG, declared in `.plumb-modules.json` and enforced by Plumb and ArchUnitNET:

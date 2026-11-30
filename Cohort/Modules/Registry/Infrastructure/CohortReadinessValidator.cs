@@ -147,6 +147,17 @@ internal static class CohortReadinessValidator
                 );
             }
 
+            if (
+                exemptAttr is not null
+                && entityType.BaseType is { } baseType
+                && EfRetentionRegistry.IsRetainedInHierarchy(baseType)
+            )
+            {
+                errors.Add(
+                    $"Entity '{clrType.Name}' cannot be decorated with [ExemptFromRetention] because an ancestor entity in its hierarchy is decorated with [Retain]."
+                );
+            }
+
             ValidatePropertyAttributes(
                 clrType,
                 EfRetentionRegistry.IsRetainedInHierarchy(entityType),
@@ -428,8 +439,10 @@ internal static class CohortReadinessValidator
             return;
         }
 
-        var anchorClrType = anchorProperty.ClrType;
-        var underlyingType = Nullable.GetUnderlyingType(anchorClrType) ?? anchorClrType;
+        var converter = anchorProperty.FindTypeMapping()?.Converter
+            ?? anchorProperty.GetValueConverter();
+        var effectiveType = converter?.ProviderClrType ?? anchorProperty.ClrType;
+        var underlyingType = Nullable.GetUnderlyingType(effectiveType) ?? effectiveType;
         if (
             underlyingType != typeof(DateTime)
             && underlyingType != typeof(DateTimeOffset)
@@ -437,7 +450,9 @@ internal static class CohortReadinessValidator
         )
         {
             errors.Add(
-                $"Retained entity '{clrType.Name}' anchor member '{retainAttr.AnchorMember}' has unsupported type '{anchorClrType.Name}'; expected DateTime, DateTimeOffset, or DateOnly."
+                converter is not null
+                    ? $"Retained entity '{clrType.Name}' anchor member '{retainAttr.AnchorMember}' has unsupported type '{anchorProperty.ClrType.Name}' (provider type '{effectiveType.Name}'); expected DateTime, DateTimeOffset, or DateOnly."
+                    : $"Retained entity '{clrType.Name}' anchor member '{retainAttr.AnchorMember}' has unsupported type '{anchorProperty.ClrType.Name}'; expected DateTime, DateTimeOffset, or DateOnly."
             );
         }
     }

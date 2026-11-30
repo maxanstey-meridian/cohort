@@ -678,12 +678,12 @@ public sealed class PostgresRetentionPreviewStoreTests(PostgresContainerFixture 
                 )
             )
         );
-        withLegalMin.WouldAffect.Should().Be(2);
+        withLegalMin.WouldAffect.Should().Be(1);
         withLegalMin.HeldCount.Should().Be(1);
         withLegalMin.CurrentlyBlockedCount.Should().Be(1);
         withLegalMin.SkippedCount.Should().Be(0);
         withLegalMin.NullAnchorCount.Should().Be(0);
-        withLegalMin.RetainedCount.Should().Be(1);
+        withLegalMin.RetainedCount.Should().Be(2);
 
         var anonLegalMin = await store.PreviewEntityAsync(
             registry.CohortSchema,

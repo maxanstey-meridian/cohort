@@ -258,12 +258,26 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
         CancellationToken cancellationToken
     )
     {
-        var previousLockTimeout = await ReadLockTimeoutAsync(
+        var (isolationLevel, previousLockTimeout) = await ReadCallerTransactionSettingsAsync(
                 connection,
                 transaction,
                 cancellationToken
             )
             .ConfigureAwait(false);
+
+        if (
+            !string.Equals(isolationLevel, "read committed", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(
+                isolationLevel,
+                "read uncommitted",
+                StringComparison.OrdinalIgnoreCase
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Cohort cannot enlist in a '{isolationLevel}' caller transaction because READ COMMITTED snapshot refresh is required to observe concurrent legal holds and foreign-key writes safely."
+            );
+        }
 
         var savepointName =
             $"cohort_uow_{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)}";
@@ -352,8 +366,8 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
                 )
             )
         {
-            // An outer SERIALIZABLE or REPEATABLE READ transaction already aborted (e.g. 40001 or
-            // 40P01), so the savepoint cannot be rolled back independently.
+            // An outer caller transaction already aborted (e.g. 40P01 or an earlier failed
+            // command), so the savepoint cannot be rolled back independently.
         }
     }
 
@@ -376,19 +390,30 @@ internal sealed class PostgresUnitOfWork : IAsyncDisposable
             .ConfigureAwait(false);
     }
 
-    private static async Task<string> ReadLockTimeoutAsync(
+    private static async Task<(
+        string IsolationLevel,
+        string LockTimeout
+    )> ReadCallerTransactionSettingsAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         CancellationToken cancellationToken
     )
     {
         await using var cmd = new NpgsqlCommand(
-            "SELECT current_setting('lock_timeout');",
+            "SELECT current_setting('transaction_isolation'), current_setting('lock_timeout');",
             connection,
             transaction
         );
-        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result as string ?? "0";
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return (string.Empty, "0");
+        }
+
+        var isolationLevel = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+        var lockTimeout = reader.IsDBNull(1) ? "0" : reader.GetString(1);
+        return (isolationLevel, lockTimeout);
     }
 
     private static async Task RestoreLockTimeoutAsync(

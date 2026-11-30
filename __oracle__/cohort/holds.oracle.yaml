@@ -4,10 +4,10 @@ rows:
   - id: api_enum_place_hold_outcome_hold_id_in_use
     where: Cohort/Abstractions/PlaceHoldOutcome.cs
     status: active
-    when: "The harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls PlaceAsync with a PlaceHoldRequest whose HoldId already belongs to an existing hold."
-    expect: "exit 0; PlaceAsync returns PlaceHoldOutcome.HoldIdInUse, the closed outcome PlaceHoldOutcome exposes for a hold identifier already in use per docs/public-api.md:37."
+    when: "The harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls PlaceAsync with a PlaceHoldRequest whose HoldId already belongs to an existing hold (including a soft-removed hold whose HoldId already exists in retention_holds)."
+    expect: "exit 0; PlaceAsync returns PlaceHoldOutcome.HoldIdInUse for both active and soft-removed existing HoldIds, the closed outcome PlaceHoldOutcome exposes for a hold identifier already in use per docs/public-api.md:35."
     source: written
-    sourceRef: "docs/public-api.md:37"
+    sourceRef: "docs/public-api.md:35"
     shortfall: null
     reason: null
     question: null
@@ -61,6 +61,16 @@ rows:
     shortfall: null
     reason: null
     question: null
+  - id: api_port_retention_holds_list_active_async
+    where: Cohort/Abstractions/IRetentionHolds.cs
+    status: active
+    when: "AddCohort<TestDbContext> is configured and the harness resolves IRetentionHolds from the container and calls ListActiveAsync(RetainedRow row) for a retained row with active, expired, and removed holds."
+    expect: "exit 0; ListActiveAsync returns only active (unremoved and unexpired) holds protecting the requested row, ordered deterministically by CreatedAt ascending and then HoldId ascending, enforcing tenant isolation in MultiTenant mode."
+    source: written
+    sourceRef: "docs/public-api.md:45"
+    shortfall: null
+    reason: null
+    question: null
   - id: api_port_retention_holds_place_async
     where: Cohort/Abstractions/IRetentionHolds.cs
     status: active
@@ -74,8 +84,8 @@ rows:
   - id: api_port_retention_holds_remove_async
     where: Cohort/Abstractions/IRetentionHolds.cs
     status: active
-    when: "An active hold exists for a retained row and the harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls RemoveAsync with that hold's HoldId."
-    expect: "exit 0; the hold is removed and no longer protects the row, so the row becomes eligible for retirement and deletion again."
+    when: "An active hold exists for a retained row and the harness resolves IRetentionHolds from AddCohort<TestDbContext>'s container and calls RemoveAsync(Guid holdId, TenantContext? tenant = null, CancellationToken cancellationToken = default)."
+    expect: "exit 0; the hold is removed (enforcing tenant-scoped removal via the optional TenantContext? tenant parameter in MultiTenant mode) and no longer protects the row, so the row becomes eligible for retirement and deletion again."
     source: ruling
     sourceRef: docs/rulings.json#ruling-holds-in-scope
     shortfall: null

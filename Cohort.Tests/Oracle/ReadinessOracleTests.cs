@@ -223,6 +223,85 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         id.Should().Be(_sampleEntityId);
     }
 
+    [Fact]
+    public async Task Api_Port_Retention_Readiness_Ensure_Ready_Async()
+    {
+        // Valid host without IRetentionRuleProvider: EnsureReadyAsync validates readiness inside
+        // IRetentionExecutionScope with RetentionSystemWork.Readiness and installs hold guards.
+        await using var database = await fixture.CreateDatabaseAsync();
+        await CreateSchemaAsync(database);
+
+        var recordingScope = new RecordingExecutionScope();
+        var validServices = new ServiceCollection();
+        validServices.AddDbContext<ReadinessCohortTablesContext>(options =>
+            options.UseNpgsql(database.MigratorConnectionString)
+        );
+        validServices.AddCohort<ReadinessCohortTablesContext>(o => o.SingleTenant());
+        validServices.AddSingleton<IRetentionExecutionScope>(recordingScope);
+
+        await using (var provider = validServices.BuildServiceProvider())
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            scope.ServiceProvider.GetService<IRetentionRuleProvider>().Should().BeNull();
+            var readiness = scope.ServiceProvider.GetRequiredService<IRetentionReadiness>();
+
+            await readiness.EnsureReadyAsync();
+        }
+
+        recordingScope
+            .Contexts.Should()
+            .ContainSingle(c =>
+                c == new RetentionExecutionContext.System(RetentionSystemWork.Readiness)
+            );
+
+        // Verify hold-guard functions and triggers were actually installed in PostgreSQL.
+        await using (var verifyConnection = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await verifyConnection.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                SELECT COUNT(*)
+                FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = @tableName
+                  AND NOT t.tgisinternal;
+                """,
+                verifyConnection
+            );
+            cmd.Parameters.AddWithValue("tableName", HostTableName);
+            Convert
+                .ToInt64(
+                    await cmd.ExecuteScalarAsync(),
+                    System.Globalization.CultureInfo.InvariantCulture
+                )
+                .Should()
+                .BeGreaterThanOrEqualTo(
+                    2,
+                    "EnsureReadyAsync installs both delete and truncate hold-guard triggers"
+                );
+        }
+
+        // Misconfigured host: EnsureReadyAsync refuses with CohortReadinessException.
+        var invalidServices = new ServiceCollection();
+        invalidServices.AddDbContext<ReadinessNoTenantContext>(options =>
+            options.UseNpgsql(ProbeConnectionString)
+        );
+        invalidServices.AddCohort<ReadinessNoTenantContext>(o => o.MultiTenant("TenantId"));
+
+        await using var invalidProvider = invalidServices.BuildServiceProvider();
+        await using var invalidScope = invalidProvider.CreateAsyncScope();
+        var invalidReadiness =
+            invalidScope.ServiceProvider.GetRequiredService<IRetentionReadiness>();
+
+        var act = () => invalidReadiness.EnsureReadyAsync();
+        var exception = (await act.Should().ThrowAsync<CohortReadinessException>()).Which;
+        exception
+            .Errors.Should()
+            .Contain(error => error.Contains("ReadinessNoTenantEntity", StringComparison.Ordinal));
+    }
+
     // Active row: DI registration.
 
     [Fact]
@@ -874,7 +953,10 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .Should()
             .NotBeNull("ConfigureCohortTables must map Cohort's internal tables");
 
-        await RenameColumnAsync(database.AdminConnectionString, cohortTableName!);
+        var originalColumnName = await RenameColumnAsync(
+            database.AdminConnectionString,
+            cohortTableName!
+        );
 
         var services = new ServiceCollection();
         services.AddDbContext<ReadinessCohortTablesContext>(options =>
@@ -884,7 +966,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         await AssertReadinessRefusalAsync<ReadinessCohortTablesContext>(
             services,
             o => o.SingleTenant(),
-            error => Regex.IsMatch(error, "column", RegexOptions.IgnoreCase),
+            error => error.Contains(originalColumnName, StringComparison.Ordinal),
             "readiness must name the altered Cohort column",
             verifyReadinessScope: true
         );
@@ -1200,7 +1282,10 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
         return await command.ExecuteScalarAsync() as string;
     }
 
-    private static async Task RenameColumnAsync(string adminConnectionString, string tableName)
+    private static async Task<string> RenameColumnAsync(
+        string adminConnectionString,
+        string tableName
+    )
     {
         await using var connection = new NpgsqlConnection(adminConnectionString);
         await connection.OpenAsync();
@@ -1228,6 +1313,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             connection
         );
         await rename.ExecuteNonQueryAsync();
+        return columnName;
     }
 
     private static async Task<(

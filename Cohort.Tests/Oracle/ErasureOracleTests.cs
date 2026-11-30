@@ -225,13 +225,185 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public void Api_Enum_Erasure_Transaction_Owned()
+    public async Task Api_Enum_Erasure_Transaction_Owned()
     {
         string[] expectedMembers = ["Owned", "Caller"];
 
         Enum.GetNames<ErasureTransaction>()
             .Should()
             .BeEquivalentTo(expectedMembers, "the locked enum exposes exactly these members");
+
+        // Commit run: Cohort opens and commits its own database transaction per batch, so erased
+        // rows and count-only ledger updates become durable once ExecuteAsync completes.
+        await using (
+            var commitScenario = await OracleScenario.CreateAsync<ErasurePortContext>(
+                fixture,
+                new StaticRuleProvider(
+                    (
+                        "erasure-port-plain",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    ),
+                    (
+                        "erasure-port-anonymise",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    )
+                ),
+                options => options.SingleTenant().Anonymise("AnonymisedAt"),
+                seedAsync: SeedPortCustomerAsync
+            )
+        )
+        {
+            var result = await commitScenario.Erasure.ExecuteAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("oracle-port-email", "gone@example.com"),
+                    at: _erasureAt,
+                    transaction: ErasureTransaction.Owned
+                )
+            );
+
+            result.Complete.Should().BeTrue();
+            await TestSqlHelpers.AssertTableStateAsync(
+                commitScenario.Judge,
+                "oracle_erasure_port_customers",
+                [
+                    RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(2),
+                        TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                    ),
+                ]
+            );
+
+            var commitLedger = await commitScenario.LedgerJudge.VerifyRunAsync(
+                "public",
+                new ExpectedRetentionRun(
+                    result.SweepId,
+                    TenantId: null,
+                    RunKind: "erasure",
+                    Status: "completed",
+                    EntitySummaries:
+                    [
+                        new ExpectedEntitySummary(
+                            "20000000-0000-0000-0000-000000000001",
+                            "erasure-port-plain",
+                            "purge",
+                            Affected: 1
+                        ),
+                        new ExpectedEntitySummary(
+                            "20000000-0000-0000-0000-000000000002",
+                            "erasure-port-anonymise",
+                            "anonymise",
+                            Affected: 0
+                        ),
+                    ]
+                )
+            );
+            commitLedger.IsMatch.Should().BeTrue(commitLedger.FormatDiagnostics());
+        }
+
+        // Rollback run: when a batch fails mid-transaction after DELETE has already executed,
+        // Cohort's owned transaction rolls back the entire batch atomically.
+        var stepCounter = new OwnedStepCounter();
+        await using (
+            var rollbackScenario = await OracleScenario.CreateAsync<ErasurePortContext>(
+                fixture,
+                new StaticRuleProvider(
+                    (
+                        "erasure-port-plain",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    ),
+                    (
+                        "erasure-port-anonymise",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    )
+                ),
+                options => options.SingleTenant().Anonymise("AnonymisedAt"),
+                seedAsync: async context =>
+                {
+                    context
+                        .Set<ErasurePortCustomer>()
+                        .AddRange([
+                            new ErasurePortCustomer
+                            {
+                                Id = 1,
+                                Anchor = _dueAnchor,
+                                Email = "gone@example.com",
+                            },
+                            new ErasurePortCustomer
+                            {
+                                Id = 2,
+                                Anchor = _dueAnchor,
+                                Email = "gone@example.com",
+                            },
+                            new ErasurePortCustomer
+                            {
+                                Id = 3,
+                                Anchor = _dueAnchor,
+                                Email = "kept@example.com",
+                            },
+                        ]);
+                    await context.SaveChangesAsync();
+                },
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton(stepCounter);
+                    services.AddRetirementStep<
+                        ErasurePortCustomer,
+                        ThrowingOwnedErasureCustomerStep
+                    >();
+                }
+            )
+        )
+        {
+            var act = () =>
+                rollbackScenario.Erasure.ExecuteAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("oracle-port-email", "gone@example.com"),
+                        at: _erasureAt,
+                        transaction: ErasureTransaction.Owned
+                    )
+                );
+
+            await act.Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("injected owned-erasure step failure");
+
+            stepCounter
+                .Invocations.Should()
+                .Be(
+                    2,
+                    "DELETE executed for both matching rows and the step ran once before throwing on the second row"
+                );
+
+            await TestSqlHelpers.AssertTableStateAsync(
+                rollbackScenario.Judge,
+                "oracle_erasure_port_customers",
+                [
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(1),
+                        TestSqlHelpers.Columns(("Email", "gone@example.com"))
+                    ),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(2),
+                        TestSqlHelpers.Columns(("Email", "gone@example.com"))
+                    ),
+                    RowExpectation.Present(
+                        TestSqlHelpers.Row(3),
+                        TestSqlHelpers.Columns(("Email", "kept@example.com"))
+                    ),
+                ],
+                strictRowCount: true
+            );
+            (
+                await TestSqlHelpers.CountRowsAsync(
+                    rollbackScenario.Database.AdminConnectionString,
+                    "public.retention_runs",
+                    "run_kind = 'erasure' AND status = 'failed' AND completed_at IS NOT NULL"
+                )
+            )
+                .Should()
+                .Be(1, "the failed owned-tx erasure run is recorded as failed in the ledger");
+        }
     }
 
     [Fact]
@@ -484,6 +656,155 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
                 ),
             ]
         );
+
+        // Multi-tenant tenanted erasure: erases only the requested tenant's matching subject rows
+        // and leaves another tenant's matching subject rows untouched.
+        var tenantA = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var tenantB = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        await using var tenantedScenario =
+            await OracleScenario.CreateAsync<ErasureTenantedPortContext>(
+                fixture,
+                new StaticRuleProvider(
+                    (
+                        "erasure-tenanted-plain",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    ),
+                    (
+                        "erasure-tenanted-anonymise",
+                        new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                    )
+                ),
+                options => options.MultiTenant("TenantId").Anonymise("AnonymisedAt"),
+                async context =>
+                {
+                    context
+                        .Set<ErasureTenantedPortCustomer>()
+                        .AddRange([
+                            new ErasureTenantedPortCustomer
+                            {
+                                Id = 1,
+                                TenantId = tenantA,
+                                Anchor = _dueAnchor,
+                                Email = "gone@example.com",
+                            },
+                            new ErasureTenantedPortCustomer
+                            {
+                                Id = 2,
+                                TenantId = tenantA,
+                                Anchor = _dueAnchor,
+                                Email = "kept@example.com",
+                            },
+                            new ErasureTenantedPortCustomer
+                            {
+                                Id = 3,
+                                TenantId = tenantB,
+                                Anchor = _dueAnchor,
+                                Email = "gone@example.com",
+                            },
+                        ]);
+                    context
+                        .Set<ErasureTenantedPortAudit>()
+                        .AddRange([
+                            new ErasureTenantedPortAudit
+                            {
+                                Id = 1,
+                                TenantId = tenantA,
+                                Anchor = _dueAnchor,
+                                SubjectEmail = "gone@example.com",
+                                Email = "secret-tenant-a",
+                            },
+                            new ErasureTenantedPortAudit
+                            {
+                                Id = 2,
+                                TenantId = tenantB,
+                                Anchor = _dueAnchor,
+                                SubjectEmail = "gone@example.com",
+                                Email = "secret-tenant-b",
+                            },
+                        ]);
+                    await context.SaveChangesAsync();
+                }
+            );
+
+        var tenantedResult = await tenantedScenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Tenanted(
+                new TenantContext(tenantA),
+                requestScope,
+                at: _erasureAt
+            )
+        );
+
+        tenantedResult.Complete.Should().BeTrue();
+        tenantedResult.Scope.Should().Be(requestScope);
+        CountFor(tenantedResult, typeof(ErasureTenantedPortCustomer))
+            .Should()
+            .Match<EntitySweepCount>(c => c.TenantId == tenantA && c.Affected == 1);
+        CountFor(tenantedResult, typeof(ErasureTenantedPortAudit))
+            .Should()
+            .Match<EntitySweepCount>(c => c.TenantId == tenantA && c.Affected == 1);
+
+        await TestSqlHelpers.AssertTableStateAsync(
+            tenantedScenario.Judge,
+            "oracle_erasure_tenanted_customers",
+            [
+                RowExpectation.Purged(TestSqlHelpers.Row(1)),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(("TenantId", tenantA), ("Email", "kept@example.com"))
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(3),
+                    TestSqlHelpers.Columns(("TenantId", tenantB), ("Email", "gone@example.com"))
+                ),
+            ],
+            strictRowCount: true
+        );
+        await TestSqlHelpers.AssertTableStateAsync(
+            tenantedScenario.Judge,
+            "oracle_erasure_tenanted_audits",
+            [
+                RowExpectation.Anonymised(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", null)),
+                    "AnonymisedAt"
+                ),
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(2),
+                    TestSqlHelpers.Columns(
+                        ("TenantId", tenantB),
+                        ("Email", "secret-tenant-b"),
+                        ("SubjectEmail", "gone@example.com")
+                    )
+                ),
+            ],
+            strictRowCount: true
+        );
+
+        var tenantedLedger = await tenantedScenario.LedgerJudge.VerifyRunAsync(
+            "public",
+            new ExpectedRetentionRun(
+                tenantedResult.SweepId,
+                TenantId: tenantA.ToString(),
+                RunKind: "erasure",
+                Status: "completed",
+                EntitySummaries:
+                [
+                    new ExpectedEntitySummary(
+                        "20000000-0000-0000-0000-000000000007",
+                        "erasure-tenanted-plain",
+                        "purge",
+                        Affected: 1
+                    ),
+                    new ExpectedEntitySummary(
+                        "20000000-0000-0000-0000-000000000008",
+                        "erasure-tenanted-anonymise",
+                        "anonymise",
+                        Affected: 1
+                    ),
+                ]
+            )
+        );
+        tenantedLedger.IsMatch.Should().BeTrue(tenantedLedger.FormatDiagnostics());
     }
 
     [Fact]
@@ -905,6 +1226,83 @@ public sealed class ErasureOracleTests(PostgresContainerFixture fixture)
         {
             modelBuilder.Entity<ErasureSubjectKindEntity>();
             modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    [RetentionEntityId("20000000-0000-0000-0000-000000000007")]
+    [Retain("erasure-tenanted-plain", "Anchor")]
+    private sealed class ErasureTenantedPortCustomer
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [ErasureSubject("oracle-port-email")]
+        public string Email { get; set; } = string.Empty;
+    }
+
+    [RetentionEntityId("20000000-0000-0000-0000-000000000008")]
+    [Retain("erasure-tenanted-anonymise", "Anchor")]
+    private sealed class ErasureTenantedPortAudit
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [ErasureSubject("oracle-port-email")]
+        public string SubjectEmail { get; set; } = string.Empty;
+
+        [Anonymise(AnonymiseMethod.Null)]
+        public string? Email { get; set; }
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class ErasureTenantedPortContext(
+        DbContextOptions<ErasureTenantedPortContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<ErasureTenantedPortCustomer>(entity =>
+            {
+                entity.ToTable("oracle_erasure_tenanted_customers");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<ErasureTenantedPortAudit>(entity =>
+            {
+                entity.ToTable("oracle_erasure_tenanted_audits");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private sealed class OwnedStepCounter
+    {
+        public int Invocations { get; set; }
+    }
+
+    private sealed class ThrowingOwnedErasureCustomerStep(OwnedStepCounter counter)
+        : IRetentionStep<ErasurePortCustomer>
+    {
+        public Task ExecuteAsync(
+            ErasurePortCustomer row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Invocations++;
+            if (counter.Invocations >= 2)
+            {
+                throw new InvalidOperationException("injected owned-erasure step failure");
+            }
+
+            return Task.CompletedTask;
         }
     }
 }

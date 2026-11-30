@@ -204,6 +204,7 @@ internal static class ForeignKeyGraphPlanner
                     edge.DeleteAction
                     is ForeignKeyDeleteAction.Restrict
                         or ForeignKeyDeleteAction.NoAction
+                        or ForeignKeyDeleteAction.SetDefault
                 )
                 {
                     restrictEdges.Add((current, edge));

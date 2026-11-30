@@ -586,7 +586,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
-    public async Task LegalMin_boundary_instant_executes_at_exact_cutoff_and_protects_strictly_after_for_DateTimeOffset_and_DateOnly_and_allows_zero_and_null_anchor()
+    public async Task LegalMin_boundary_instant_executes_at_exact_cutoff_and_protects_strictly_after_and_null_anchor_for_DateTimeOffset_and_DateOnly_while_allowing_zero()
     {
         var provider = new StaticRuleProvider(
             (
@@ -635,13 +635,17 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
                         new BoundaryDateRow { Id = 2, Anchor = cutoffDate.AddDays(1) },
                         new BoundaryDateRow { Id = 3, Anchor = null },
                     ]);
-                ctx.Set<BoundaryZeroRow>().Add(new BoundaryZeroRow { Id = 1, Anchor = _fixedNow });
+                ctx.Set<BoundaryZeroRow>()
+                    .AddRange([
+                        new BoundaryZeroRow { Id = 1, Anchor = _fixedNow },
+                        new BoundaryZeroRow { Id = 2, Anchor = null },
+                    ]);
                 await ctx.SaveChangesAsync();
             }
         );
 
         // DateTimeOffset: anchor == cutoff -> Executed; anchor > cutoff -> Protected;
-        // NULL anchor -> Executed.
+        // NULL anchor under positive LegalMin -> Protected.
         await AssertExecutedDeleteAsync(
             scenario.Guard,
             scenario.Context,
@@ -652,15 +656,13 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             scenario.Guard,
             RetainedRow.ForKey(_boundaryDtoEntityId, null, 2)
         );
-        await AssertExecutedDeleteAsync(
+        await AssertProtectedAsync(
             scenario.Guard,
-            scenario.Context,
-            RetainedRow.ForKey(_boundaryDtoEntityId, null, 3),
-            """DELETE FROM public.hd_boundary_dto WHERE "Id" = 3;"""
+            RetainedRow.ForKey(_boundaryDtoEntityId, null, 3)
         );
 
         // DateOnly: anchor == cutoffDate -> Executed; anchor > cutoffDate -> Protected;
-        // NULL anchor -> Executed.
+        // NULL anchor under positive LegalMin -> Protected.
         await AssertExecutedDeleteAsync(
             scenario.Guard,
             scenario.Context,
@@ -671,27 +673,43 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
             scenario.Guard,
             RetainedRow.ForKey(_boundaryDateEntityId, null, 2)
         );
-        await AssertExecutedDeleteAsync(
+        await AssertProtectedAsync(
             scenario.Guard,
-            scenario.Context,
-            RetainedRow.ForKey(_boundaryDateEntityId, null, 3),
-            """DELETE FROM public.hd_boundary_date WHERE "Id" = 3;"""
+            RetainedRow.ForKey(_boundaryDateEntityId, null, 3)
         );
 
-        // LegalMin == RetentionPeriod.Zero -> Executed even with anchor == asOf.
+        // LegalMin == RetentionPeriod.Zero -> Executed for both anchor == asOf and NULL anchor.
         await AssertExecutedDeleteAsync(
             scenario.Guard,
             scenario.Context,
             RetainedRow.ForKey(_boundaryZeroEntityId, null, 1),
             """DELETE FROM public.hd_boundary_zero WHERE "Id" = 1;"""
         );
+        await AssertExecutedDeleteAsync(
+            scenario.Guard,
+            scenario.Context,
+            RetainedRow.ForKey(_boundaryZeroEntityId, null, 2),
+            """DELETE FROM public.hd_boundary_zero WHERE "Id" = 2;"""
+        );
 
-        (await scenario.Context.Set<BoundaryDtoRow>().Select(r => r.Id).ToListAsync())
+        (
+            await scenario
+                .Context.Set<BoundaryDtoRow>()
+                .OrderBy(r => r.Id)
+                .Select(r => r.Id)
+                .ToListAsync()
+        )
             .Should()
-            .Equal([2]);
-        (await scenario.Context.Set<BoundaryDateRow>().Select(r => r.Id).ToListAsync())
+            .Equal([2, 3]);
+        (
+            await scenario
+                .Context.Set<BoundaryDateRow>()
+                .OrderBy(r => r.Id)
+                .Select(r => r.Id)
+                .ToListAsync()
+        )
             .Should()
-            .Equal([2]);
+            .Equal([2, 3]);
         (await scenario.Context.Set<BoundaryZeroRow>().CountAsync()).Should().Be(0);
     }
 
@@ -3278,6 +3296,412 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
         statements.Should().NotContain(s => s.Contains("cascade_walk", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Missing_rule_throws_InvalidOperationException_without_executing_deleteAction_for_target_descendants_and_fallback_subtypes()
+    {
+        // 1. Direct target with missing rule fails closed and never invokes deleteAction.
+        await using var simpleScenario = await CreateFixedClockScenarioAsync<SimpleRowDbContext>(
+            new StaticRuleProvider(),
+            o => o.SingleTenant(),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<SimpleRow>().Add(new SimpleRow { Id = 1, Anchor = _fixedNow.AddYears(-1) });
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var simpleRuns = 0;
+        var simpleAct = () =>
+            simpleScenario.Guard.ExecuteAsync(
+                [RetainedRow.ForKey(_simpleRowEntityId, null, 1)],
+                _ =>
+                {
+                    simpleRuns++;
+                    return Task.CompletedTask;
+                }
+            );
+        await simpleAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved*hd-simple*SimpleRow*");
+        simpleRuns.Should().Be(0);
+        (await simpleScenario.Context.Set<SimpleRow>().CountAsync()).Should().Be(1);
+
+        // 2. Single-tenant eager cascade descendant with missing rule throws before deleteAction.
+        var eagerDescendantMissingProvider = new StaticRuleProvider(
+            ("hd-trans-parent", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("hd-trans-ret-mid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("hd-trans-ret-leaf", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+        );
+        await using var transScenario =
+            await CreateFixedClockScenarioAsync<TransitiveCascadeDbContext>(
+                eagerDescendantMissingProvider,
+                o => o.SingleTenant(),
+                seedAsync: async ctx =>
+                {
+                    var oldAnchor = _fixedNow.AddYears(-1);
+                    ctx.Set<TransParent>().Add(new TransParent { Id = 1, Anchor = oldAnchor });
+                    ctx.Set<TransUnmarkedMid>().Add(new TransUnmarkedMid { Id = 1, ParentId = 1 });
+                    ctx.Set<TransLeaf>()
+                        .Add(
+                            new TransLeaf
+                            {
+                                Id = 1,
+                                MidId = 1,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        var transRuns = 0;
+        var transAct = () =>
+            transScenario.Guard.ExecuteAsync(
+                [RetainedRow.ForKey(_transParentEntityId, null, 1)],
+                _ =>
+                {
+                    transRuns++;
+                    return Task.CompletedTask;
+                }
+            );
+        await transAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved*hd-trans-leaf*TransLeaf*");
+        transRuns.Should().Be(0);
+        (await transScenario.Context.Set<TransParent>().CountAsync()).Should().Be(1);
+
+        // 3. Multi-tenant per-tenant cascade descendant returning null for row tenant throws.
+        var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000901");
+        var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000902");
+        var perTenantMissingProvider = new DelegateRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "hd-mt-parent" => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                "hd-mt-child" when ctx.Tenant?.Id == tenantA => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge
+                ),
+                _ => null,
+            }
+        );
+
+        await using var mtScenario = await CreateFixedClockScenarioAsync<MtCascadeDbContext>(
+            perTenantMissingProvider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                var oldAnchor = _fixedNow.AddYears(-1);
+                ctx.Set<MtTenantlessParent>()
+                    .Add(new MtTenantlessParent { Id = 1, Anchor = oldAnchor });
+                ctx.Set<MtTenantedChild>()
+                    .Add(
+                        new MtTenantedChild
+                        {
+                            Id = 1,
+                            ParentId = 1,
+                            TenantId = tenantB,
+                            Anchor = oldAnchor,
+                        }
+                    );
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        var mtRuns = 0;
+        var mtAct = () =>
+            mtScenario.Guard.ExecuteAsync([RetainedRow.ForKey(_mtParentEntityId, null, 1)], _ =>
+            {
+                mtRuns++;
+                return Task.CompletedTask;
+            });
+        await mtAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved*hd-mt-child*MtTenantedChild*");
+        mtRuns.Should().Be(0);
+        (await mtScenario.Context.Set<MtTenantlessParent>().CountAsync()).Should().Be(1);
+
+        // 4. Multi-tenant per-tenant cascade descendant with NULL TenantId returning null throws.
+        var nullTenantChildMissingProvider = new DelegateRuleProvider(ctx =>
+            ctx.Category == "hd-nt-parent"
+                ? new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                : null
+        );
+        await using var ntScenario =
+            await CreateFixedClockScenarioAsync<NullableTenantCascadeDbContext>(
+                nullTenantChildMissingProvider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    var oldAnchor = _fixedNow.AddYears(-1);
+                    ctx.Set<NullTenantParent>()
+                        .Add(
+                            new NullTenantParent
+                            {
+                                Id = 1,
+                                TenantId = tenantA,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    ctx.Set<NullTenantChild>()
+                        .Add(
+                            new NullTenantChild
+                            {
+                                Id = 1,
+                                ParentId = 1,
+                                TenantId = null,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        var ntRuns = 0;
+        var ntAct = () =>
+            ntScenario.Guard.ExecuteAsync(
+                [RetainedRow.ForKey(_nullTenantParentId, tenantA, 1)],
+                _ =>
+                {
+                    ntRuns++;
+                    return Task.CompletedTask;
+                },
+                new TenantContext(tenantA)
+            );
+        await ntAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved*hd-nt-child*NullTenantChild*");
+        ntRuns.Should().Be(0);
+        (await ntScenario.Context.Set<NullTenantParent>().CountAsync()).Should().Be(1);
+
+        // 5. Multi-tenant per-tenant fallback subtype returning null throws before deleteAction.
+        var fallbackMissingProvider = new StaticRuleProvider(
+            (
+                "hd-dual-tpt-mt-base",
+                new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+            )
+        );
+        await using var dualMtScenario =
+            await CreateFixedClockScenarioAsync<DualMarkedMtTptDbContext>(
+                fallbackMissingProvider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    ctx.Set<DualTptMtDerived>()
+                        .Add(
+                            new DualTptMtDerived
+                            {
+                                Id = 1,
+                                TenantId = tenantA,
+                                Anchor = _fixedNow.AddYears(-1),
+                            }
+                        );
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        var dualRuns = 0;
+        var dualAct = () =>
+            dualMtScenario.Guard.ExecuteAsync(
+                [RetainedRow.ForKey(_dualTptMtBaseEntityId, null, 1)],
+                _ =>
+                {
+                    dualRuns++;
+                    return Task.CompletedTask;
+                }
+            );
+        await dualAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved*hd-dual-tpt-mt-derived*DualTptMtDerived*");
+        dualRuns.Should().Be(0);
+        (await dualMtScenario.Context.Set<DualTptMtDerived>().CountAsync()).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Null_anchor_cascade_descendant_is_protected_under_positive_LegalMin_across_single_and_multi_tenant_paths()
+    {
+        var oldAnchor = _fixedNow.AddDays(-100);
+
+        // 1. Single-tenant eager LegalMin descendant with NULL anchor -> Protected.
+        var singleProvider = new StaticRuleProvider(
+            ("hd-trans-parent", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            (
+                "hd-trans-leaf",
+                new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                )
+            ),
+            ("hd-trans-ret-mid", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)),
+            ("hd-trans-ret-leaf", new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge))
+        );
+        await using var singleScenario =
+            await CreateFixedClockScenarioAsync<TransitiveCascadeDbContext>(
+                singleProvider,
+                o => o.SingleTenant(),
+                seedAsync: async ctx =>
+                {
+                    ctx.Set<TransParent>().Add(new TransParent { Id = 1, Anchor = oldAnchor });
+                    ctx.Set<TransUnmarkedMid>().Add(new TransUnmarkedMid { Id = 1, ParentId = 1 });
+                    ctx.Set<TransLeaf>()
+                        .Add(
+                            new TransLeaf
+                            {
+                                Id = 1,
+                                MidId = 1,
+                                Anchor = null,
+                            }
+                        );
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        await AssertProtectedAsync(
+            singleScenario.Guard,
+            RetainedRow.ForKey(_transParentEntityId, null, 1)
+        );
+
+        // 2. Multi-tenant per-tenant descendant: tenantA (30d LegalMin) protects NULL anchor,
+        // while tenantB (Zero LegalMin) allows deleting NULL anchor without cross-tenant leak.
+        var tenantA = Guid.Parse("77000000-0000-0000-0000-000000000911");
+        var tenantB = Guid.Parse("77000000-0000-0000-0000-000000000912");
+        var mtProvider = new DelegateRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "hd-mt-parent" => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                "hd-mt-child" when ctx.Tenant?.Id == tenantA => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                ),
+                "hd-mt-child" when ctx.Tenant?.Id == tenantB => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.Zero
+                ),
+                _ => throw new InvalidOperationException($"Unexpected category {ctx.Category}"),
+            }
+        );
+
+        await using var mtScenario = await CreateFixedClockScenarioAsync<MtCascadeDbContext>(
+            mtProvider,
+            o => o.MultiTenant("TenantId"),
+            seedAsync: async ctx =>
+            {
+                ctx.Set<MtTenantlessParent>()
+                    .AddRange([
+                        new MtTenantlessParent { Id = 1, Anchor = oldAnchor },
+                        new MtTenantlessParent { Id = 2, Anchor = oldAnchor },
+                        new MtTenantlessParent { Id = 3, Anchor = oldAnchor },
+                    ]);
+                ctx.Set<MtTenantedChild>()
+                    .AddRange([
+                        new MtTenantedChild
+                        {
+                            Id = 1,
+                            ParentId = 1,
+                            TenantId = tenantA,
+                            Anchor = null,
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 2,
+                            ParentId = 2,
+                            TenantId = tenantB,
+                            Anchor = null,
+                        },
+                        // Parent 3 has tenantA past LegalMin and tenantB (Zero LegalMin) with
+                        // NULL anchor, verifying tenantA's check stays scoped to tenantA.
+                        new MtTenantedChild
+                        {
+                            Id = 3,
+                            ParentId = 3,
+                            TenantId = tenantA,
+                            Anchor = oldAnchor,
+                        },
+                        new MtTenantedChild
+                        {
+                            Id = 4,
+                            ParentId = 3,
+                            TenantId = tenantB,
+                            Anchor = null,
+                        },
+                    ]);
+                await ctx.SaveChangesAsync();
+            }
+        );
+
+        await AssertProtectedAsync(
+            mtScenario.Guard,
+            RetainedRow.ForKey(_mtParentEntityId, null, 1)
+        );
+        await AssertExecutedDeleteAsync(
+            mtScenario.Guard,
+            mtScenario.Context,
+            RetainedRow.ForKey(_mtParentEntityId, null, 2),
+            """DELETE FROM public.hd_mt_parents WHERE "Id" = 2;"""
+        );
+        await AssertExecutedDeleteAsync(
+            mtScenario.Guard,
+            mtScenario.Context,
+            RetainedRow.ForKey(_mtParentEntityId, null, 3),
+            """DELETE FROM public.hd_mt_parents WHERE "Id" = 3;"""
+        );
+
+        // 3. Multi-tenant per-tenant descendant with NULL TenantId and NULL anchor -> Protected.
+        var ntProvider = new DelegateRuleProvider(ctx =>
+            ctx.Category switch
+            {
+                "hd-nt-parent" => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+                "hd-nt-child" when ctx.Tenant is null => new RetentionRule(
+                    RetentionPeriod.Zero,
+                    RetentionStrategy.Purge,
+                    RetentionPeriod.FromDays(30)
+                ),
+                _ => new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge),
+            }
+        );
+        await using var ntScenario =
+            await CreateFixedClockScenarioAsync<NullableTenantCascadeDbContext>(
+                ntProvider,
+                o => o.MultiTenant("TenantId"),
+                seedAsync: async ctx =>
+                {
+                    ctx.Set<NullTenantParent>()
+                        .Add(
+                            new NullTenantParent
+                            {
+                                Id = 1,
+                                TenantId = tenantA,
+                                Anchor = oldAnchor,
+                            }
+                        );
+                    ctx.Set<NullTenantChild>()
+                        .Add(
+                            new NullTenantChild
+                            {
+                                Id = 1,
+                                ParentId = 1,
+                                TenantId = null,
+                                Anchor = null,
+                            }
+                        );
+                    await ctx.SaveChangesAsync();
+                }
+            );
+
+        await AssertProtectedAsync(
+            ntScenario.Guard,
+            RetainedRow.ForKey(_nullTenantParentId, tenantA, 1),
+            new TenantContext(tenantA)
+        );
+    }
+
     // --- Shared helpers ---
 
     private static async Task AssertProtectedAsync(
@@ -3531,7 +3955,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         public int MidId { get; set; }
 
-        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? Anchor { get; set; }
     }
 
     [RetentionEntityId("6a000000-0000-0000-0000-000000000004")]
@@ -3708,7 +4132,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
     {
         public int Id { get; set; }
 
-        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? Anchor { get; set; }
     }
 
     private sealed class LegalMinBoundaryDbContext(
@@ -3914,7 +4338,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         public Guid TenantId { get; set; }
 
-        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? Anchor { get; set; }
     }
 
     private sealed class MtCascadeDbContext(DbContextOptions<MtCascadeDbContext> options)
@@ -4495,7 +4919,7 @@ public sealed class HostDeleteGuardTests(PostgresContainerFixture fixture)
 
         public Guid? TenantId { get; set; }
 
-        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? Anchor { get; set; }
     }
 
     private sealed class NullableTenantCascadeDbContext(

@@ -831,8 +831,8 @@ internal static class PostgresParameterBinder
         ArgumentNullException.ThrowIfNull(anchorColumn);
         ArgumentException.ThrowIfNullOrWhiteSpace(parameterName);
 
-        var underlyingClrType = Nullable.GetUnderlyingType(anchorColumn.ClrType)
-            ?? anchorColumn.ClrType;
+        var effectiveClrType = anchorColumn.ValueConverter?.ProviderClrType ?? anchorColumn.ClrType;
+        var underlyingClrType = Nullable.GetUnderlyingType(effectiveClrType) ?? effectiveClrType;
         var isTimestampWithoutTimeZone = IsTimestampWithoutTimeZone(anchorColumn.StoreType);
 
         object modelValue;

@@ -5,9 +5,19 @@ rows:
     where: Cohort/Abstractions/RetentionSystemWork.cs
     status: active
     when: 'A host or test reflects over the public enum RetentionSystemWork in Cohort.Application when naming system-level Cohort work.'
-    expect: 'The public enum RetentionSystemWork exposes exactly the members Readiness and TenantlessPass, and Readiness names startup or runtime readiness validation across registered entities and schema.'
+    expect: 'The public enum RetentionSystemWork exposes exactly the members Readiness, TenantlessPass, and TenantEnumeration, and Readiness names startup or runtime readiness validation across registered entities and schema.'
     source: written
-    sourceRef: docs/public-api.md:39
+    sourceRef: docs/public-api.md:37
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_enum_retention_system_work_tenant_enumeration
+    where: Cohort/Abstractions/RetentionSystemWork.cs
+    status: active
+    when: 'A host or test reflects over the public enum RetentionSystemWork in Cohort.Application when naming system-level Cohort work, and the worker enumerates tenants via IRetentionTenantSource.'
+    expect: 'The public enum RetentionSystemWork exposes exactly the members Readiness, TenantlessPass, and TenantEnumeration, and TenantEnumeration names system-level tenant discovery via IRetentionTenantSource inside IRetentionExecutionScope.'
+    source: written
+    sourceRef: docs/public-api.md:37
     shortfall: null
     reason: null
     question: null
@@ -15,9 +25,9 @@ rows:
     where: Cohort/Abstractions/RetentionSystemWork.cs
     status: active
     when: 'A host or test reflects over the public enum RetentionSystemWork in Cohort.Application when naming system-level Cohort work.'
-    expect: 'The public enum RetentionSystemWork exposes exactly the members Readiness and TenantlessPass, and TenantlessPass names a retention sweep pass over entities marked with RetentionTenantless.'
+    expect: 'The public enum RetentionSystemWork exposes exactly the members Readiness, TenantlessPass, and TenantEnumeration, and TenantlessPass names a retention sweep pass over entities marked with RetentionTenantless.'
     source: written
-    sourceRef: docs/public-api.md:39
+    sourceRef: docs/public-api.md:37
     shortfall: null
     reason: null
     question: null
@@ -75,7 +85,7 @@ rows:
     where: docs/capabilities.json#runtimeModes.caller-tx-begin-repeatable-read
     status: active
     when: 'The host opens a transaction with DbContext.Database.BeginTransactionAsync at REPEATABLE READ isolation and runs a Cohort sweep or erasure within it.'
-    expect: 'Cohort enlists its work in the caller transaction opened at REPEATABLE READ isolation, retires rows into that transaction, and leaves commit and rollback to the caller.'
+    expect: 'Cohort refuses to enlist in the REPEATABLE READ caller transaction with InvalidOperationException (because READ COMMITTED snapshot refresh is required to observe concurrent legal holds and foreign-key writes safely) and leaves all rows untouched.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-begin-repeatable-read
     shortfall: null
@@ -85,7 +95,7 @@ rows:
     where: docs/capabilities.json#runtimeModes.caller-tx-begin-serializable
     status: active
     when: 'The host opens a transaction with DbContext.Database.BeginTransactionAsync at SERIALIZABLE isolation and runs a Cohort sweep or erasure within it.'
-    expect: 'Cohort enlists its work in the caller transaction opened at SERIALIZABLE isolation, retires rows into that transaction, and leaves commit and rollback to the caller.'
+    expect: 'Cohort refuses to enlist in the SERIALIZABLE caller transaction with InvalidOperationException (because READ COMMITTED snapshot refresh is required to observe concurrent legal holds and foreign-key writes safely) and leaves all rows untouched.'
     source: written
     sourceRef: docs/capabilities.json#runtimeModes.caller-tx-begin-serializable
     shortfall: null

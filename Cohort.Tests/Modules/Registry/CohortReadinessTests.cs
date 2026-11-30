@@ -1342,7 +1342,16 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         var scope = new RecordingExecutionScope();
         var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
 
-        using (var txScope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        using (
+            var txScope = new TransactionScope(
+                TransactionScopeOption.Required,
+                new TransactionOptions
+                {
+                    IsolationLevel = System.Transactions.IsolationLevel.ReadCommitted,
+                },
+                TransactionScopeAsyncFlowOption.Enabled
+            )
+        )
         {
             await readiness.EnsureReadyAsync();
         }
@@ -1962,6 +1971,237 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         )
             .Should()
             .Be(0);
+    }
+
+    [Fact]
+    public async Task Anchor_ValueConverter_accepts_temporal_provider_types_and_refuses_non_temporal_provider_type()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+
+        await using (
+            var validContext = CreateContext<ValidAnchorConverterContext>(
+                UnreachableConnectionString,
+                interceptor
+            )
+        )
+        {
+            var options = BuildOptions(o => o.SingleTenant());
+            var errors = CohortReadinessValidator.Validate(
+                options,
+                isNpgsql: true,
+                CohortReadinessValidator.NpgsqlProviderName,
+                validContext.Model
+            );
+            errors.Should().BeEmpty();
+
+            var registry = EfRetentionRegistry.Build(validContext.Model, options);
+            registry
+                .Entities.Single(e => e.EntityType == typeof(ConvertedDateTimeOffsetAnchorEntity))
+                .AnchorColumn.ValueConverter.Should()
+                .NotBeNull();
+            registry
+                .Entities.Single(e => e.EntityType == typeof(ConvertedDateOnlyAnchorEntity))
+                .AnchorColumn.ValueConverter.Should()
+                .NotBeNull();
+            registry
+                .Entities.Single(e => e.EntityType == typeof(ConvertedDateTimeAnchorEntity))
+                .AnchorColumn.ValueConverter.Should()
+                .NotBeNull();
+        }
+
+        await using (
+            var invalidContext = CreateContext<InvalidAnchorConverterContext>(
+                UnreachableConnectionString,
+                interceptor
+            )
+        )
+        {
+            var readiness = CreateReadiness(invalidContext, o => o.SingleTenant(), scope);
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .ContainSingle(e =>
+                    e.Contains(nameof(StringProviderAnchorEntity), StringComparison.Ordinal)
+                    && e.Contains(
+                        nameof(StringProviderAnchorEntity.Anchor),
+                        StringComparison.Ordinal
+                    )
+                );
+        }
+
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Derived_ExemptFromRetention_under_Retain_base_is_refused_without_opening_connection()
+    {
+        var interceptor = new RecordingConnectionInterceptor();
+        var scope = new RecordingExecutionScope();
+
+        await using var context = CreateContext<ExemptDescendantContext>(
+            UnreachableConnectionString,
+            interceptor
+        );
+        var readiness = CreateReadiness(context, o => o.SingleTenant(), scope);
+
+        var ex = (
+            await readiness
+                .Invoking(r => r.EnsureReadyAsync())
+                .Should()
+                .ThrowAsync<CohortReadinessException>()
+        ).Which;
+
+        ex.Errors.Should()
+            .Contain(e =>
+                e.Contains(nameof(ExemptDescendantEntity), StringComparison.Ordinal)
+                && e.Contains(
+                    nameof(ExemptFromRetentionAttribute)
+                        .Replace("Attribute", "", StringComparison.Ordinal),
+                    StringComparison.Ordinal
+                )
+            );
+        interceptor.OpeningCount.Should().Be(0);
+        scope.Contexts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task MultiTenant_cross_tenancy_cascade_refuses_when_child_or_intermediate_has_rls_and_allows_without_rls()
+    {
+        // 1. Direct Tenantless -> Tenanted ON DELETE CASCADE with RLS on child -> refused.
+        await using (var directDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<CrossTenancyCascadeContext>(
+                directDb.MigratorConnectionString
+            );
+            await TestSqlHelpers.ExecuteSqlAsync(
+                directDb.MigratorConnectionString,
+                "ALTER TABLE public.ct_tenanted_children ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<CrossTenancyCascadeContext>(
+                directDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .Contain(e =>
+                    e.Contains(nameof(CtTenantlessParent), StringComparison.Ordinal)
+                    && e.Contains(nameof(CtTenantedChild), StringComparison.Ordinal)
+                    && e.Contains("public.ct_tenanted_children", StringComparison.Ordinal)
+                );
+        }
+
+        // 2. Indirect Tenantless -> Unmarked Intermediate (with RLS) -> Tenanted Child (no RLS)
+        // -> refused.
+        await using (var midRlsDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<CrossTenancyCascadeContext>(
+                midRlsDb.MigratorConnectionString
+            );
+            await TestSqlHelpers.ExecuteSqlAsync(
+                midRlsDb.MigratorConnectionString,
+                "ALTER TABLE public.ct_unmarked_intermediates ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<CrossTenancyCascadeContext>(
+                midRlsDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .Contain(e =>
+                    e.Contains(nameof(CtTenantlessParent), StringComparison.Ordinal)
+                    && e.Contains(nameof(CtTenantedChild), StringComparison.Ordinal)
+                    && e.Contains("public.ct_unmarked_intermediates", StringComparison.Ordinal)
+                );
+        }
+
+        // 3. Reverse direction Tenanted -> Tenantless with RLS on tenantless child -> refused.
+        await using (var reverseDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<ReverseCrossTenancyCascadeContext>(
+                reverseDb.MigratorConnectionString
+            );
+            await TestSqlHelpers.ExecuteSqlAsync(
+                reverseDb.MigratorConnectionString,
+                "ALTER TABLE public.rev_tenantless_children ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<ReverseCrossTenancyCascadeContext>(
+                reverseDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .Contain(e =>
+                    e.Contains(nameof(RevTenantedParent), StringComparison.Ordinal)
+                    && e.Contains(nameof(RevTenantlessChild), StringComparison.Ordinal)
+                    && e.Contains("public.rev_tenantless_children", StringComparison.Ordinal)
+                );
+        }
+
+        // 4. Non-RLS cross-tenancy cascade (even with RLS on parent only) -> passes readiness.
+        await using (var nonRlsDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<CrossTenancyCascadeContext>(
+                nonRlsDb.MigratorConnectionString
+            );
+            await TestSqlHelpers.ExecuteSqlAsync(
+                nonRlsDb.MigratorConnectionString,
+                "ALTER TABLE public.ct_tenantless_parents ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<CrossTenancyCascadeContext>(
+                nonRlsDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            await readiness.EnsureReadyAsync();
+        }
     }
 
     private static ServiceProvider BuildRestrictedRlsRuntimeProvider(
@@ -3187,6 +3427,233 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             parameter.ParameterName = "tenantId";
             parameter.Value = tenantId?.ToString() ?? string.Empty;
             command.Parameters.Add(parameter);
+        }
+    }
+
+    private readonly record struct MyAnchorDateOffset(DateTimeOffset Value);
+
+    private readonly record struct MyAnchorDateOnly(DateOnly Value);
+
+    private readonly record struct MyAnchorDateTime(DateTime Value);
+
+    [Retain("vc-dto", "Anchor")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000001")]
+    private sealed class ConvertedDateTimeOffsetAnchorEntity
+    {
+        public int Id { get; set; }
+
+        public MyAnchorDateOffset Anchor { get; set; }
+    }
+
+    [Retain("vc-dateonly", "Anchor")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000002")]
+    private sealed class ConvertedDateOnlyAnchorEntity
+    {
+        public int Id { get; set; }
+
+        public MyAnchorDateOnly Anchor { get; set; }
+    }
+
+    [Retain("vc-datetime", "Anchor")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000009")]
+    private sealed class ConvertedDateTimeAnchorEntity
+    {
+        public int Id { get; set; }
+
+        public MyAnchorDateTime Anchor { get; set; }
+    }
+
+    private sealed class ValidAnchorConverterContext(
+        DbContextOptions<ValidAnchorConverterContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ConvertedDateTimeOffsetAnchorEntity>(e =>
+            {
+                e.ToTable("vc_dto_items");
+                e.Property(x => x.Anchor)
+                    .HasConversion(v => v.Value, v => new MyAnchorDateOffset(v));
+            });
+            modelBuilder.Entity<ConvertedDateOnlyAnchorEntity>(e =>
+            {
+                e.ToTable("vc_dateonly_items");
+                e.Property(x => x.Anchor).HasConversion(v => v.Value, v => new MyAnchorDateOnly(v));
+            });
+            modelBuilder.Entity<ConvertedDateTimeAnchorEntity>(e =>
+            {
+                e.ToTable("vc_datetime_items");
+                e.Property(x => x.Anchor).HasConversion(v => v.Value, v => new MyAnchorDateTime(v));
+            });
+        }
+    }
+
+    [Retain("vc-bad-str", "Anchor")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000003")]
+    private sealed class StringProviderAnchorEntity
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class InvalidAnchorConverterContext(
+        DbContextOptions<InvalidAnchorConverterContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<StringProviderAnchorEntity>(e =>
+            {
+                e.ToTable("vc_bad_str_items");
+                e.Property(x => x.Anchor)
+                    .HasConversion(
+                        v => v.ToString("O"),
+                        s =>
+                            DateTimeOffset.Parse(
+                                s,
+                                System.Globalization.CultureInfo.InvariantCulture
+                            )
+                    );
+            });
+        }
+    }
+
+    [Retain("exempt-base", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000004")]
+    private class RetainedHierarchyBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [ExemptFromRetention("cannot opt out under retained base")]
+    private sealed class ExemptDescendantEntity : RetainedHierarchyBase
+    {
+        public string Note { get; set; } = string.Empty;
+    }
+
+    private sealed class ExemptDescendantContext(DbContextOptions<ExemptDescendantContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<RetainedHierarchyBase>(e =>
+            {
+                e.ToTable("retained_hierarchy_items");
+                e.HasDiscriminator<string>("Kind")
+                    .HasValue<RetainedHierarchyBase>("base")
+                    .HasValue<ExemptDescendantEntity>("exempt");
+            });
+        }
+    }
+
+    [Retain("ct-parent", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000005")]
+    [RetentionTenantless]
+    private sealed class CtTenantlessParent
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class CtUnmarkedIntermediate
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+    }
+
+    [Retain("ct-child", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000006")]
+    private sealed class CtTenantedChild
+    {
+        public int Id { get; set; }
+
+        public int? DirectParentId { get; set; }
+
+        public int? IntermediateId { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class CrossTenancyCascadeContext(
+        DbContextOptions<CrossTenancyCascadeContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<CtTenantlessParent>().ToTable("ct_tenantless_parents");
+            modelBuilder.Entity<CtUnmarkedIntermediate>(e =>
+            {
+                e.ToTable("ct_unmarked_intermediates");
+                e.HasOne<CtTenantlessParent>()
+                    .WithMany()
+                    .HasForeignKey(x => x.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+            modelBuilder.Entity<CtTenantedChild>(e =>
+            {
+                e.ToTable("ct_tenanted_children");
+                e.HasOne<CtTenantlessParent>()
+                    .WithMany()
+                    .HasForeignKey(x => x.DirectParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                e.HasOne<CtUnmarkedIntermediate>()
+                    .WithMany()
+                    .HasForeignKey(x => x.IntermediateId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+        }
+    }
+
+    [Retain("rev-parent", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000007")]
+    private sealed class RevTenantedParent
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("rev-child", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000008")]
+    [RetentionTenantless]
+    private sealed class RevTenantlessChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class ReverseCrossTenancyCascadeContext(
+        DbContextOptions<ReverseCrossTenancyCascadeContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<RevTenantedParent>().ToTable("rev_tenanted_parents");
+            modelBuilder.Entity<RevTenantlessChild>(e =>
+            {
+                e.ToTable("rev_tenantless_children");
+                e.HasOne<RevTenantedParent>()
+                    .WithMany()
+                    .HasForeignKey(x => x.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
         }
     }
 }

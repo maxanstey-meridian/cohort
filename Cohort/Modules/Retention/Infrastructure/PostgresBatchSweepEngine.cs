@@ -1511,7 +1511,7 @@ internal static class PostgresBatchSweepEngine
             if (erasureFilter.HasLegalMinCutoff)
             {
                 primaryPredicate =
-                    $"({rowSource.AnchorExpr} IS NULL OR {rowSource.AnchorExpr} <= @cutoff)\n  AND {subjectPredicate}";
+                    $"({rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} <= @cutoff)\n  AND {subjectPredicate}";
             }
             else
             {
@@ -1702,12 +1702,15 @@ internal static class PostgresBatchSweepEngine
         var nullAnchorSelect = erasureFilter is not null
             ? "0::bigint"
             : $"COUNT(*) FILTER (WHERE {rowSource.AnchorExpr} IS NULL)";
+        var retainedSelect = erasureFilter is not null
+            ? $"COUNT(*) FILTER (WHERE {rowSource.AnchorExpr} IS NULL OR {rowSource.AnchorExpr} > @cutoff)"
+            : $"COUNT(*) FILTER (WHERE {rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} > @cutoff)";
 
         var cmd = new NpgsqlCommand(
             $"""
             SELECT
                 {nullAnchorSelect},
-                COUNT(*) FILTER (WHERE {rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} > @cutoff)
+                {retainedSelect}
             FROM {rowSource.QualifiedOwningTable} t
             {rowSource.AncestorJoinClause}
             {descendantLeftJoinClause}

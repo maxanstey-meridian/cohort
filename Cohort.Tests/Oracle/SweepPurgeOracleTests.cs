@@ -8,6 +8,7 @@ using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 using static Cohort.Tests.Support.TestSqlHelpers;
 
@@ -26,6 +27,264 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
     private static readonly DateTimeOffset _notDueAnchor = _sweepAt.AddDays(-9);
 
     // --- Active rows: delivered rule-provider port and value types. ---
+
+    [Fact]
+    public async Task Api_Port_Retention_Preview_Preview_Erasure_Async()
+    {
+        var capture = new StatementLogCapture(fixture);
+        var stepCounter = new PreviewStepCounter();
+
+        await using var scenario = await OracleScenario.CreateAsync<PreviewErasureContext>(
+            fixture,
+            RuleProvider(
+                (
+                    "preview-erasure",
+                    new RetentionRule(
+                        RetentionPeriod.FromYears(10),
+                        RetentionStrategy.SoftDelete,
+                        LegalMin: RetentionPeriod.FromYears(2)
+                    )
+                )
+            ),
+            options => options.SingleTenant().SoftDeleteFlagAndTimestamp("IsDeleted", "DeletedAt"),
+            seedAsync: async context =>
+            {
+                context
+                    .Set<PreviewErasureEntity>()
+                    .AddRange([
+                        new PreviewErasureEntity
+                        {
+                            Id = 1,
+                            Anchor = _sweepAt.AddYears(-3),
+                            SubjectEmail = "gone@example.com",
+                        },
+                        new PreviewErasureEntity
+                        {
+                            Id = 2,
+                            Anchor = _sweepAt.AddYears(-3),
+                            SubjectEmail = "gone@example.com",
+                        },
+                        new PreviewErasureEntity
+                        {
+                            Id = 3,
+                            Anchor = _sweepAt.AddYears(-1),
+                            SubjectEmail = "gone@example.com",
+                        },
+                        new PreviewErasureEntity
+                        {
+                            Id = 4,
+                            Anchor = _sweepAt.AddYears(-3),
+                            SubjectEmail = "kept@example.com",
+                        },
+                    ]);
+                await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(stepCounter);
+                services.AddRetirementStep<PreviewErasureEntity, PreviewRecordingErasureStep>();
+            },
+            connectionStringTransform: capture.BuildCapturedConnectionString
+        );
+
+        await scenario.PlaceHoldAsync(
+            RetainedRow.ForKey(Guid.Parse("30000000-0000-0000-0000-000000000030"), null, 2),
+            "erasure preview hold"
+        );
+        await scenario
+            .Scope.ServiceProvider.GetRequiredService<IRetentionReadiness>()
+            .EnsureReadyAsync();
+
+        var statementsBefore = await capture.ReadStatementsAsync();
+        var preview = scenario.Scope.ServiceProvider.GetRequiredService<IRetentionPreview>();
+        var result = await preview.PreviewErasureAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("preview-email", "gone@example.com"),
+                at: _sweepAt
+            )
+        );
+        var statementsAfter = await capture.ReadStatementsAsync();
+        var previewStatements = statementsAfter.Skip(statementsBefore.Count).ToList();
+
+        result.EntityFailures.Should().BeEmpty();
+        result.Caveats.Should().NotBeEmpty();
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(PreviewErasureEntity))
+            .Subject;
+        count.Strategy.Should().Be(RetentionStrategy.Purge);
+        count.WouldAffect.Should().Be(1);
+        count.HeldCount.Should().Be(1);
+        count.CurrentlyBlockedCount.Should().Be(0);
+        count.SkippedCount.Should().Be(0);
+        count.NullAnchorCount.Should().Be(0);
+        count.RetainedCount.Should().Be(1);
+
+        stepCounter.Invocations.Should().Be(0, "preview must never invoke retirement steps");
+        previewStatements
+            .Should()
+            .NotContain(sql =>
+                sql.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("DELETE ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("UPDATE ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("INSERT ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("SAVEPOINT", StringComparison.OrdinalIgnoreCase)
+            );
+
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_preview_erasure",
+            [
+                PresentRow(
+                    Row(1),
+                    Columns(("SubjectEmail", "gone@example.com"), ("IsDeleted", false))
+                ),
+                PresentRow(
+                    Row(2),
+                    Columns(("SubjectEmail", "gone@example.com"), ("IsDeleted", false))
+                ),
+                PresentRow(
+                    Row(3),
+                    Columns(("SubjectEmail", "gone@example.com"), ("IsDeleted", false))
+                ),
+                PresentRow(
+                    Row(4),
+                    Columns(("SubjectEmail", "kept@example.com"), ("IsDeleted", false))
+                ),
+            ],
+            strictRowCount: true
+        );
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "cohort.retention_runs"))
+            .Should()
+            .Be(0);
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "cohort.retention_run_rows"))
+            .Should()
+            .Be(0);
+    }
+
+    [Fact]
+    public async Task Api_Port_Retention_Preview_Preview_Sweep_Async()
+    {
+        var capture = new StatementLogCapture(fixture);
+        var stepCounter = new PreviewStepCounter();
+
+        await using var scenario = await OracleScenario.CreateAsync<PreviewSweepContext>(
+            fixture,
+            RuleProvider(
+                (
+                    "preview-parent",
+                    new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "preview-child",
+                    new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant(),
+            seedAsync: async context =>
+            {
+                context
+                    .Set<PreviewParentEntity>()
+                    .AddRange([
+                        new PreviewParentEntity { Id = 1, Anchor = _dueAnchor },
+                        new PreviewParentEntity { Id = 2, Anchor = _dueAnchor },
+                        new PreviewParentEntity { Id = 3, Anchor = _dueAnchor },
+                        new PreviewParentEntity { Id = 4, Anchor = _notDueAnchor },
+                        new PreviewParentEntity { Id = 5, Anchor = null },
+                    ]);
+                context
+                    .Set<PreviewChildEntity>()
+                    .Add(
+                        new PreviewChildEntity
+                        {
+                            Id = 101,
+                            ParentId = 3,
+                            Anchor = _notDueAnchor,
+                        }
+                    );
+                await context.SaveChangesAsync();
+            },
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(stepCounter);
+                services.AddRetirementStep<PreviewParentEntity, PreviewRecordingParentStep>();
+            },
+            connectionStringTransform: capture.BuildCapturedConnectionString
+        );
+
+        await scenario.PlaceHoldAsync(
+            RetainedRow.ForKey(Guid.Parse("30000000-0000-0000-0000-000000000028"), null, 2),
+            "sweep preview hold"
+        );
+        await scenario
+            .Scope.ServiceProvider.GetRequiredService<IRetentionReadiness>()
+            .EnsureReadyAsync();
+
+        var statementsBefore = await capture.ReadStatementsAsync();
+        var preview = scenario.Scope.ServiceProvider.GetRequiredService<IRetentionPreview>();
+        var result = await preview.PreviewSweepAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        var statementsAfter = await capture.ReadStatementsAsync();
+        var previewStatements = statementsAfter.Skip(statementsBefore.Count).ToList();
+
+        result.EntityFailures.Should().BeEmpty();
+        result.Caveats.Should().HaveCountGreaterThanOrEqualTo(2);
+
+        var parentCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(PreviewParentEntity))
+            .Subject;
+        parentCount.Strategy.Should().Be(RetentionStrategy.Purge);
+        parentCount.WouldAffect.Should().Be(1);
+        parentCount.HeldCount.Should().Be(1);
+        parentCount.CurrentlyBlockedCount.Should().Be(1);
+        parentCount.SkippedCount.Should().Be(0);
+        parentCount.NullAnchorCount.Should().Be(1);
+        parentCount.RetainedCount.Should().Be(1);
+
+        var childCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(PreviewChildEntity))
+            .Subject;
+        childCount.WouldAffect.Should().Be(0);
+        childCount.RetainedCount.Should().Be(1);
+
+        stepCounter.Invocations.Should().Be(0, "preview must never invoke retirement steps");
+        previewStatements
+            .Should()
+            .NotContain(sql =>
+                sql.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("DELETE ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("UPDATE ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("INSERT ", StringComparison.OrdinalIgnoreCase)
+                || sql.Contains("SAVEPOINT", StringComparison.OrdinalIgnoreCase)
+            );
+
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_preview_parents",
+            [
+                PresentRow(Row(1)),
+                PresentRow(Row(2)),
+                PresentRow(Row(3)),
+                PresentRow(Row(4)),
+                PresentRow(Row(5)),
+            ],
+            strictRowCount: true
+        );
+        await AssertTableStateAsync(
+            scenario.Judge,
+            "oracle_preview_children",
+            [PresentRow(Row(101))],
+            strictRowCount: true
+        );
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "cohort.retention_runs"))
+            .Should()
+            .Be(0);
+        (await CountRowsAsync(scenario.Database.AdminConnectionString, "cohort.retention_run_rows"))
+            .Should()
+            .Be(0);
+    }
 
     [Fact]
     public async Task Api_Port_Retention_Rule_Provider_Resolve_Async()
@@ -2498,5 +2757,110 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         }
 
         protected abstract void MapEntities(ModelBuilder modelBuilder);
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000028")]
+    [Retain("preview-parent", "Anchor")]
+    private sealed class PreviewParentEntity
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset? Anchor { get; set; }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000029")]
+    [Retain("preview-child", "Anchor")]
+    private sealed class PreviewChildEntity
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class PreviewSweepContext(DbContextOptions<PreviewSweepContext> options)
+        : SweepDbContextBase(options)
+    {
+        protected override void MapEntities(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PreviewParentEntity>(entity =>
+            {
+                entity.ToTable("oracle_preview_parents");
+                entity.HasKey(e => e.Id);
+            });
+            modelBuilder.Entity<PreviewChildEntity>(entity =>
+            {
+                entity.ToTable("oracle_preview_children");
+                entity.HasKey(e => e.Id);
+                entity
+                    .HasOne<PreviewParentEntity>()
+                    .WithMany()
+                    .HasForeignKey(e => e.ParentId)
+                    .OnDelete(DeleteBehavior.Restrict);
+            });
+        }
+    }
+
+    [RetentionEntityId("30000000-0000-0000-0000-000000000030")]
+    [Retain("preview-erasure", "Anchor")]
+    private sealed class PreviewErasureEntity
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [ErasureSubject("preview-email")]
+        public string SubjectEmail { get; set; } = string.Empty;
+
+        public bool IsDeleted { get; set; }
+
+        public DateTimeOffset? DeletedAt { get; set; }
+    }
+
+    private sealed class PreviewErasureContext(DbContextOptions<PreviewErasureContext> options)
+        : SweepDbContextBase(options)
+    {
+        protected override void MapEntities(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PreviewErasureEntity>(entity =>
+            {
+                entity.ToTable("oracle_preview_erasure");
+                entity.HasKey(e => e.Id);
+            });
+        }
+    }
+
+    private sealed class PreviewStepCounter
+    {
+        public int Invocations { get; set; }
+    }
+
+    private sealed class PreviewRecordingParentStep(PreviewStepCounter counter)
+        : IRetentionStep<PreviewParentEntity>
+    {
+        public Task ExecuteAsync(
+            PreviewParentEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Invocations++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class PreviewRecordingErasureStep(PreviewStepCounter counter)
+        : IRetentionStep<PreviewErasureEntity>
+    {
+        public Task ExecuteAsync(
+            PreviewErasureEntity row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Invocations++;
+            return Task.CompletedTask;
+        }
     }
 }

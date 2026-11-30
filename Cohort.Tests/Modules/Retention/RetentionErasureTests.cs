@@ -251,6 +251,121 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
     }
 
     [Fact]
+    public async Task ExecuteAsync_retains_null_anchor_rows_under_positive_LegalMin_and_erases_under_Zero_LegalMin()
+    {
+        await using var positiveScenario = await OracleScenario.CreateAsync<ErasureBasicContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "erasure-svc-plain",
+                    new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        LegalMin: RetentionPeriod.FromYears(6)
+                    )
+                ),
+                (
+                    "erasure-svc-anon",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
+            async context =>
+            {
+                context
+                    .Set<PlainCustomer>()
+                    .Add(
+                        new PlainCustomer
+                        {
+                            Id = 1,
+                            Anchor = null,
+                            Email = "open-null-anchor@example.com",
+                        }
+                    );
+                await context.SaveChangesAsync();
+            }
+        );
+
+        var positiveResult = await positiveScenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "open-null-anchor@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        positiveResult.Complete.Should().BeFalse();
+        positiveResult.EntityFailures.Should().BeEmpty();
+        var positiveCount = positiveResult.Counts.Single(c =>
+            c.EntityType == typeof(PlainCustomer)
+        );
+        positiveCount.Affected.Should().Be(0);
+        positiveCount.RetainedCount.Should().Be(1);
+        positiveCount.NullAnchorCount.Should().Be(0);
+        await TestSqlHelpers.AssertTableStateAsync(
+            positiveScenario.Judge,
+            "es_plain_customers",
+            [
+                RowExpectation.Present(
+                    TestSqlHelpers.Row(1),
+                    TestSqlHelpers.Columns(("Email", "open-null-anchor@example.com"))
+                ),
+            ]
+        );
+
+        await using var zeroScenario = await OracleScenario.CreateAsync<ErasureBasicContext>(
+            fixture,
+            new StaticRuleProvider(
+                (
+                    "erasure-svc-plain",
+                    new RetentionRule(
+                        RetentionPeriod.Zero,
+                        RetentionStrategy.Purge,
+                        LegalMin: RetentionPeriod.Zero
+                    )
+                ),
+                (
+                    "erasure-svc-anon",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().Anonymise("AnonymisedAt"),
+            async context =>
+            {
+                context
+                    .Set<PlainCustomer>()
+                    .Add(
+                        new PlainCustomer
+                        {
+                            Id = 1,
+                            Anchor = null,
+                            Email = "open-zero-legalmin@example.com",
+                        }
+                    );
+                await context.SaveChangesAsync();
+            }
+        );
+
+        var zeroResult = await zeroScenario.Erasure.ExecuteAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("email", "open-zero-legalmin@example.com"),
+                at: _erasureAt
+            )
+        );
+
+        zeroResult.Complete.Should().BeTrue();
+        zeroResult.EntityFailures.Should().BeEmpty();
+        var zeroCount = zeroResult.Counts.Single(c => c.EntityType == typeof(PlainCustomer));
+        zeroCount.Affected.Should().Be(1);
+        zeroCount.RetainedCount.Should().Be(0);
+        zeroCount.NullAnchorCount.Should().Be(0);
+        await TestSqlHelpers.AssertTableStateAsync(
+            zeroScenario.Judge,
+            "es_plain_customers",
+            [RowExpectation.Purged(TestSqlHelpers.Row(1))]
+        );
+    }
+
+    [Fact]
     public async Task ExecuteAsync_sets_Complete_false_when_row_is_skipped_by_lock_contention()
     {
         await using var scenario = await OracleScenario.CreateAsync<ErasureBasicContext>(
@@ -845,7 +960,7 @@ public sealed class RetentionErasureTests(PostgresContainerFixture fixture)
     private sealed class PlainCustomer
     {
         public int Id { get; set; }
-        public DateTimeOffset Anchor { get; set; }
+        public DateTimeOffset? Anchor { get; set; }
 
         [ErasureSubject("email")]
         public string Email { get; set; } = string.Empty;

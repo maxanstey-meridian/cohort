@@ -103,9 +103,12 @@ internal sealed class HostDeleteGuardService(
                             entity.IsTenantless ? null : effectiveTenantContext,
                             asOf
                         );
-                        var rule = await ruleProvider
-                            .ResolveAsync(resolutionContext, cancellationToken)
-                            .ConfigureAwait(false);
+                        var rule = RequireRule(
+                            await ruleProvider
+                                .ResolveAsync(resolutionContext, cancellationToken)
+                                .ConfigureAwait(false),
+                            entity
+                        );
 
                         cutoffsByEntityId[entity.EntityId] = ComputeLegalMinCutoff(
                             rule,
@@ -148,9 +151,12 @@ internal sealed class HostDeleteGuardService(
                             tenantContext,
                             asOf
                         );
-                        var rule = await ruleProvider
-                            .ResolveAsync(resolutionContext, ct)
-                            .ConfigureAwait(false);
+                        var rule = RequireRule(
+                            await ruleProvider
+                                .ResolveAsync(resolutionContext, ct)
+                                .ConfigureAwait(false),
+                            targetEntity
+                        );
 
                         var computed = ComputeLegalMinCutoff(rule, asOf, timeZone);
                         perTenantCutoffCache[cacheKey] = computed;
@@ -339,12 +345,18 @@ internal sealed class HostDeleteGuardService(
         return ordered;
     }
 
+    private static RetentionRule RequireRule(RetentionRule? rule, RetainedEntityMetadata entity) =>
+        rule
+        ?? throw new InvalidOperationException(
+            $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}')."
+        );
+
     private static HostDeleteLegalMinCutoff? ComputeLegalMinCutoff(
-        RetentionRule? rule,
+        RetentionRule rule,
         DateTimeOffset asOf,
         TimeZoneInfo timeZone
     ) =>
-        rule?.LegalMin is { } legalMin && legalMin != RetentionPeriod.Zero
+        rule.LegalMin is { } legalMin && legalMin != RetentionPeriod.Zero
             ? new HostDeleteLegalMinCutoff(
                 CalendarCutoff.Compute(asOf, legalMin, timeZone),
                 CalendarCutoff.ComputeDate(asOf, legalMin, timeZone)

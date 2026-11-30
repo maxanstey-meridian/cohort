@@ -179,8 +179,7 @@ public sealed class PostgresUnitOfWorkTests(
 
     [Theory]
     [InlineData(DataIsolationLevel.ReadCommitted)]
-    [InlineData(DataIsolationLevel.RepeatableRead)]
-    [InlineData(DataIsolationLevel.Serializable)]
+    [InlineData(DataIsolationLevel.ReadUncommitted)]
     public async Task EfBeginTransactionAsync_EnlistsRestoresLockTimeoutAndPreservesCallerCommitAndRollback(
         DataIsolationLevel isolationLevel
     )
@@ -429,21 +428,54 @@ public sealed class PostgresUnitOfWorkTests(
         (await ReadItemLabelsAsync(db.MigratorConnectionString)).Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task RollbackAsync_ToleratesAbortedOuterSerializableTransaction()
+    [Theory]
+    [InlineData(DataIsolationLevel.RepeatableRead)]
+    [InlineData(DataIsolationLevel.Serializable)]
+    public async Task BeginAsync_RefusesUnsafeCallerIsolationLevel_WithoutCorruptingTransaction(
+        DataIsolationLevel isolationLevel
+    )
     {
         await using var db = await CreateTestDatabaseAsync();
-        var rowId = Guid.NewGuid();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
 
-        await using (var seedConn = new NpgsqlConnection(db.MigratorConnectionString))
+        var idBefore = Guid.NewGuid();
+        var idAfter = Guid.NewGuid();
+
+        await using var efTx = await context.Database.BeginTransactionAsync(isolationLevel);
+        var conn = (NpgsqlConnection)context.Database.GetDbConnection();
+        var rawTx = (NpgsqlTransaction)context.Database.CurrentTransaction!.GetDbTransaction();
+
+        await ExecuteNonQueryAsync(conn, rawTx, "SET LOCAL lock_timeout = '4200ms';");
+        await InsertItemAsync(conn, rawTx, idBefore, "before-refusal");
+
+        await using (var lease = await CohortConnectionLease.AcquireAsync(context))
         {
-            await seedConn.OpenAsync();
-            await InsertItemAsync(seedConn, null, rowId, "initial");
+            var thrown = await FluentActions
+                .Awaiting(() =>
+                    PostgresUnitOfWork.BeginAsync(context, lease, TimeSpan.FromMilliseconds(150))
+                )
+                .Should()
+                .ThrowAsync<InvalidOperationException>();
+            thrown.Which.Message.Should().Contain("READ COMMITTED");
         }
 
+        // Caller lock_timeout and transaction health remain intact, with no stray savepoint.
+        (await ReadLockTimeoutAsync(conn, rawTx)).Should().Be("4200ms");
+        await InsertItemAsync(conn, rawTx, idAfter, "after-refusal");
+        await efTx.CommitAsync();
+
+        var labels = await ReadItemLabelsAsync(db.MigratorConnectionString);
+        labels.Should().ContainKey(idBefore).WhoseValue.Should().Be("before-refusal");
+        labels.Should().ContainKey(idAfter).WhoseValue.Should().Be("after-refusal");
+    }
+
+    [Fact]
+    public async Task RollbackAsync_ToleratesAbortedOuterReadCommittedTransaction()
+    {
+        await using var db = await CreateTestDatabaseAsync();
         await using var context = CreateDbContext(db.MigratorConnectionString);
-        await using var serializableTx = await context.Database.BeginTransactionAsync(
-            DataIsolationLevel.Serializable
+        await using var efTx = await context.Database.BeginTransactionAsync(
+            DataIsolationLevel.ReadCommitted
         );
 
         await using var lease = await CohortConnectionLease.AcquireAsync(context);
@@ -453,50 +485,52 @@ public sealed class PostgresUnitOfWorkTests(
             TimeSpan.FromSeconds(1)
         );
 
-        // Read the row inside the SERIALIZABLE transaction.
-        await using (
-            var readCmd = new NpgsqlCommand(
-                "SELECT label FROM public.uow_items WHERE id = @id;",
-                uow.Connection,
-                uow.Transaction
-            )
-        )
-        {
-            readCmd.Parameters.AddWithValue("id", rowId);
-            await readCmd.ExecuteScalarAsync();
-        }
-
-        // Concurrent transaction updates and commits the same row.
-        await using (var otherConn = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await otherConn.OpenAsync();
-            await using var updateCmd = new NpgsqlCommand(
-                "UPDATE public.uow_items SET label = 'concurrent' WHERE id = @id;",
-                otherConn
-            );
-            updateCmd.Parameters.AddWithValue("id", rowId);
-            await updateCmd.ExecuteNonQueryAsync();
-        }
-
-        // Updating the row in the SERIALIZABLE transaction triggers 40001 and aborts the tx.
-        var serializationEx = await FluentActions
+        // Execute an aborting statement inside the READ COMMITTED caller transaction.
+        var divEx = await FluentActions
             .Awaiting(async () =>
             {
-                await using var updateCmd = new NpgsqlCommand(
-                    "UPDATE public.uow_items SET label = 'conflict' WHERE id = @id;",
+                await using var divCmd = new NpgsqlCommand(
+                    "SELECT 1 / 0;",
                     uow.Connection,
                     uow.Transaction
                 );
-                updateCmd.Parameters.AddWithValue("id", rowId);
-                await updateCmd.ExecuteNonQueryAsync();
+                await divCmd.ExecuteScalarAsync();
             })
             .Should()
             .ThrowAsync<PostgresException>();
+        divEx.Which.SqlState.Should().Be(PostgresErrorCodes.DivisionByZero);
 
-        serializationEx.Which.SqlState.Should().Be(PostgresErrorCodes.SerializationFailure);
+        // Confirm the transaction is currently in 25P02 aborted state before RollbackAsync.
+        var abortedEx = await FluentActions
+            .Awaiting(async () =>
+            {
+                await using var probeCmd = new NpgsqlCommand(
+                    "SELECT 1;",
+                    uow.Connection,
+                    uow.Transaction
+                );
+                await probeCmd.ExecuteScalarAsync();
+            })
+            .Should()
+            .ThrowAsync<PostgresException>();
+        abortedEx.Which.SqlState.Should().Be(PostgresErrorCodes.InFailedSqlTransaction);
 
-        // RollbackAsync must tolerate 25P02 without masking the original 40001.
+        // RollbackAsync must tolerate 25P02 without throwing and recover the caller transaction.
         await FluentActions.Awaiting(() => uow.RollbackAsync()).Should().NotThrowAsync();
+
+        await using (
+            var afterCmd = new NpgsqlCommand(
+                "SELECT 1;",
+                (NpgsqlConnection)context.Database.GetDbConnection(),
+                (NpgsqlTransaction)context.Database.CurrentTransaction!.GetDbTransaction()
+            )
+        )
+        {
+            var probe = await afterCmd.ExecuteScalarAsync();
+            Convert.ToInt32(probe, CultureInfo.InvariantCulture).Should().Be(1);
+        }
+
+        await efTx.RollbackAsync();
     }
 
     [Fact]

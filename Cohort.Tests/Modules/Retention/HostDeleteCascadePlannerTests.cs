@@ -1143,7 +1143,7 @@ public sealed class HostDeleteCascadePlannerTests
     }
 
     [Fact]
-    public async Task Service_treats_zero_or_null_legal_min_and_missing_rule_as_no_cutoff_and_deduplicates_resolution()
+    public async Task Service_treats_zero_or_null_legal_min_as_no_cutoff_deduplicates_resolution_and_throws_on_missing_rule()
     {
         var entityZero = PlainEntity(_idA, "cat-zero", "public", "items_zero");
         var entityNullMin = PlainEntity(_idB, "cat-null-min", "public", "items_null_min");
@@ -1177,7 +1177,6 @@ public sealed class HostDeleteCascadePlannerTests
                 RetainedRow.ForKey(_idA, null, 1),
                 RetainedRow.ForKey(_idA, null, 2),
                 RetainedRow.ForKey(_idB, null, 1),
-                RetainedRow.ForKey(_idC, null, 1),
             ],
             _ => Task.CompletedTask
         );
@@ -1190,11 +1189,27 @@ public sealed class HostDeleteCascadePlannerTests
             .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
 
         // Each distinct entity is resolved exactly once even though _idA has 2 rows.
-        ruleProvider.ReceivedContexts.Should().HaveCount(3);
+        ruleProvider.ReceivedContexts.Should().HaveCount(2);
 
         var call = harness.Store.Calls.Should().ContainSingle().Subject;
-        call.Targets.Should().HaveCount(4);
+        call.Targets.Should().HaveCount(3);
         call.Targets.Should().OnlyContain(t => t.LegalMinCutoff == null);
+
+        // Missing rule (cat-no-rule) fails closed with InvalidOperationException without calling
+        // store or deleteAction.
+        var deleteRuns = 0;
+        var missingAct = () =>
+            harness.Service.ExecuteAsync([RetainedRow.ForKey(_idC, null, 1)], _ =>
+            {
+                deleteRuns++;
+                return Task.CompletedTask;
+            });
+        await missingAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*No retention rule resolved for category 'cat-no-rule'*");
+        deleteRuns.Should().Be(0);
+        harness.Store.Calls.Should().ContainSingle();
     }
 
     [Fact]

@@ -14,7 +14,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Npgsql;
+using NSubstitute;
 using Xunit;
 using static Cohort.Tests.Support.TestCountHelpers;
 using static Cohort.Tests.Support.TestSqlHelpers;
@@ -145,6 +147,83 @@ public sealed class RuntimeOracleTests(
     }
 
     [Fact]
+    public async Task Api_Enum_Retention_System_Work_Tenant_Enumeration()
+    {
+        string[] expectedMembers = ["Readiness", "TenantlessPass", "TenantEnumeration"];
+
+        Enum.GetNames<RetentionSystemWork>()
+            .Should()
+            .BeEquivalentTo(expectedMembers, "the locked enum exposes exactly these members");
+
+        await using var db = await CreateRuntimeDatabaseAsync();
+        var tenantId = Guid.NewGuid();
+        var rowId = Guid.NewGuid();
+        await SeedTenantRowsAsync(
+            db.AdminConnectionString,
+            (rowId, tenantId, Guid.NewGuid(), "tenant-enum")
+        );
+
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var tenantSource = Substitute.For<IRetentionTenantSource>();
+        tenantSource
+            .GetTenantsAsync(Arg.Any<CancellationToken>())
+            .Returns([new TenantContext(tenantId)]);
+        var recordingScope = new RecordingExecutionScope();
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddLogging();
+        services.AddDbContext<RuntimeOracleDbContext>(o =>
+            o.UseNpgsql(db.MigratorConnectionString)
+        );
+        services.AddCohort<RuntimeOracleDbContext>(o =>
+            o.MultiTenant("TenantId").Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddCohortWorker();
+        services.AddSingleton<IRetentionRuleProvider>(RuleProviderForPurge());
+        services.AddSingleton(tenantSource);
+        services.AddSingleton<IRetentionExecutionScope>(recordingScope);
+
+        await using var provider = services.BuildServiceProvider();
+        var worker = provider.GetServices<IHostedService>().Single();
+        using var lifetime = new CancellationTokenSource();
+        await worker.StartAsync(lifetime.Token);
+        try
+        {
+            await clock.WaitForTimerRegistrationAsync(1, TimeSpan.FromSeconds(30));
+            var timersBeforeTick = clock.TimerRegistrations;
+            clock.Advance(TimeSpan.FromMinutes(6));
+            await clock.WaitForTimerRegistrationAsync(
+                timersBeforeTick + 1,
+                TimeSpan.FromSeconds(30)
+            );
+        }
+        finally
+        {
+            await lifetime.CancelAsync();
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        recordingScope
+            .Contexts.OfType<RetentionExecutionContext.System>()
+            .Should()
+            .Contain(
+                system => system.Work == RetentionSystemWork.TenantEnumeration,
+                "worker tenant discovery must execute inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration)"
+            );
+        recordingScope
+            .Contexts.IndexOf(
+                new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration)
+            )
+            .Should()
+            .BeLessThan(
+                recordingScope.Contexts.IndexOf(new RetentionExecutionContext.Tenant(tenantId)),
+                "tenant enumeration runs before the enumerated tenant sweep"
+            );
+    }
+
+    [Fact]
     public async Task Api_Ext_Retention_Execution_Scope_Unisolated()
     {
         IRetentionExecutionScope scope = RetentionExecutionScope.Unisolated;
@@ -264,11 +343,11 @@ public sealed class RuntimeOracleTests(
 
     [Fact]
     public async Task Cap_Runtime_Caller_Tx_Begin_Repeatable_Read() =>
-        await ProveSweepEnlistsInCallerEfTransactionAsync(DataIsolationLevel.RepeatableRead);
+        await ProveSweepRefusesCallerEfTransactionAsync(DataIsolationLevel.RepeatableRead);
 
     [Fact]
     public async Task Cap_Runtime_Caller_Tx_Begin_Serializable() =>
-        await ProveSweepEnlistsInCallerEfTransactionAsync(DataIsolationLevel.Serializable);
+        await ProveSweepRefusesCallerEfTransactionAsync(DataIsolationLevel.Serializable);
 
     [Fact]
     public async Task Cap_Runtime_Caller_Tx_Raw_Connection() =>
@@ -447,30 +526,10 @@ public sealed class RuntimeOracleTests(
         await using (var scope = provider.CreateAsyncScope())
         {
             var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
-            RetentionSweepResult? result = null;
-            Exception? thrown = null;
-            try
-            {
-                result = await sweep.ExecuteAsync(
-                    RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow)
-                );
-            }
-            catch (Exception error)
-            {
-                thrown = error;
-            }
-
-            thrown
-                .Should()
-                .NotBeOfType<NotImplementedException>(
-                    "a NotImplementedException stub means Cohort opens and commits no transaction of its own, so the locked expect is unmet"
-                );
-            if (result is not null)
-            {
-                result
-                    .EntityFailures.Should()
-                    .NotBeEmpty("the failed batch is recorded, not silently swallowed");
-            }
+            var act = () =>
+                sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow));
+            var thrown = (await act.Should().ThrowAsync<PostgresException>()).Which;
+            thrown.SqlState.Should().Be("CH900");
         }
 
         await AssertTableStateAsync(
@@ -479,6 +538,73 @@ public sealed class RuntimeOracleTests(
             [PresentRow(firstRowId), PresentRow(failingRowId), PresentRow(thirdRowId)],
             strictRowCount: true
         );
+
+        // Half three: multi-statement rollback proof using a throwing IRetentionStep after DELETE
+        // and retention_run_rows INSERT have already executed in the same batch transaction.
+        await using var multiStmtDb = await CreateRuntimeDatabaseAsync();
+        var stepRowOneId = Guid.NewGuid();
+        var stepRowTwoId = Guid.NewGuid();
+        await SeedTenantRowsAsync(
+            multiStmtDb.AdminConnectionString,
+            (stepRowOneId, Guid.NewGuid(), Guid.NewGuid(), "step-one"),
+            (stepRowTwoId, Guid.NewGuid(), Guid.NewGuid(), "step-two")
+        );
+
+        var stepCounter = new ThrowingStepCounter();
+        await using var multiStmtProvider = BuildCohort(
+            o => o.UseNpgsql(multiStmtDb.MigratorConnectionString),
+            o =>
+            {
+                o.SingleTenant();
+                o.BatchSize(1000);
+            },
+            services =>
+            {
+                services.AddSingleton(stepCounter);
+                services.AddRetirementStep<RuntimeTenantRecord, ThrowingRuntimeTenantStep>();
+            }
+        );
+
+        await using (var scope = multiStmtProvider.CreateAsyncScope())
+        {
+            var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            var act = () =>
+                sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow));
+            await act.Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("injected multi-statement batch step failure");
+        }
+
+        stepCounter
+            .Invocations.Should()
+            .Be(
+                2,
+                "DELETE and retention_run_rows INSERT executed for the batch and the step ran once before throwing on the second row"
+            );
+
+        await AssertTableStateAsync(
+            new TablePostStateJudge(multiStmtDb.AdminConnectionString),
+            "public.runtime_records",
+            [PresentRow(stepRowOneId), PresentRow(stepRowTwoId)],
+            strictRowCount: true
+        );
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                multiStmtDb.AdminConnectionString,
+                "public.retention_run_rows"
+            )
+        )
+            .Should()
+            .Be(0, "rolling back the batch transaction must also roll back retention_run_rows");
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                multiStmtDb.AdminConnectionString,
+                "public.retention_runs",
+                "status = 'failed' AND completed_at IS NOT NULL"
+            )
+        )
+            .Should()
+            .Be(1, "the run ledger must record the unhandled batch failure as failed");
     }
 
     [Fact]
@@ -1005,6 +1131,71 @@ public sealed class RuntimeOracleTests(
             }
         );
 
+    private async Task ProveSweepRefusesCallerEfTransactionAsync(DataIsolationLevel isolationLevel)
+    {
+        await using var db = await CreateRuntimeDatabaseAsync();
+        var rowId = Guid.NewGuid();
+        var isolationName = IsolationLevelName(isolationLevel);
+        await SeedTenantRowsAsync(
+            db.AdminConnectionString,
+            (rowId, Guid.NewGuid(), Guid.NewGuid(), $"refused-{isolationName}")
+        );
+
+        await using var provider = BuildCohort(
+            o => o.UseNpgsql(db.MigratorConnectionString),
+            o =>
+            {
+                o.SingleTenant();
+                o.LockTimeout(TimeSpan.FromSeconds(5));
+            }
+        );
+        await using var scope = provider.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<RuntimeOracleDbContext>();
+        await using var transaction = await context.Database.BeginTransactionAsync(isolationLevel);
+        var callerConnection = (NpgsqlConnection)context.Database.GetDbConnection();
+        var callerTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+
+        (
+            await ScalarStringAsync(
+                callerConnection,
+                callerTransaction,
+                "SHOW transaction_isolation;"
+            )
+        )
+            .Should()
+            .Be(isolationName, $"the caller transaction is opened at {isolationName} isolation");
+
+        var sweep = scope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+        var act = () => sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(DateTimeOffset.UtcNow));
+        var thrown = (await act.Should().ThrowAsync<InvalidOperationException>()).Which;
+        thrown
+            .Message.Should()
+            .Contain(isolationName, "the refusal must identify the unsafe isolation level")
+            .And.Contain("READ COMMITTED");
+
+        (
+            await ScalarStringAsync(
+                callerConnection,
+                callerTransaction,
+                "SHOW transaction_isolation;"
+            )
+        )
+            .Should()
+            .Be(isolationName, "refusing enlistment must leave the caller transaction intact");
+
+        await transaction.RollbackAsync();
+
+        await AssertTableStateAsync(
+            new TablePostStateJudge(db.AdminConnectionString),
+            "public.runtime_records",
+            [PresentRow(rowId)],
+            strictRowCount: true
+        );
+        (await TestSqlHelpers.CountRowsAsync(db.AdminConnectionString, "public.retention_runs"))
+            .Should()
+            .Be(0, "refusing enlistment must not write a run ledger row");
+    }
+
     private async Task ProveCallerTransactionAsync(
         Func<
             TestPostgresDatabase,
@@ -1439,6 +1630,30 @@ public sealed class RuntimeOracleTests(
             }
 
             await work();
+        }
+    }
+
+    private sealed class ThrowingStepCounter
+    {
+        public int Invocations { get; set; }
+    }
+
+    private sealed class ThrowingRuntimeTenantStep(ThrowingStepCounter counter)
+        : IRetentionStep<RuntimeTenantRecord>
+    {
+        public Task ExecuteAsync(
+            RuntimeTenantRecord row,
+            RetirementStepContext context,
+            CancellationToken cancellationToken = default
+        )
+        {
+            counter.Invocations++;
+            if (counter.Invocations >= 2)
+            {
+                throw new InvalidOperationException("injected multi-statement batch step failure");
+            }
+
+            return Task.CompletedTask;
         }
     }
 }

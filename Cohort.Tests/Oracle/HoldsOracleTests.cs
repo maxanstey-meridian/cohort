@@ -8,6 +8,8 @@ using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using Xunit;
 using static Cohort.Tests.Support.TestCountHelpers;
@@ -106,6 +108,14 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
 
         (await place()).Should().Be(PlaceHoldOutcome.Placed);
         (await place()).Should().Be(PlaceHoldOutcome.HoldIdInUse);
+
+        await scenario.Holds.RemoveAsync(holdId);
+        (await place())
+            .Should()
+            .Be(
+                PlaceHoldOutcome.HoldIdInUse,
+                "soft-removed holds retain their HoldId in retention_holds, so reusing a removed HoldId still returns HoldIdInUse"
+            );
     }
 
     [Fact]
@@ -212,6 +222,121 @@ public sealed class HoldsOracleTests(PostgresContainerFixture fixture)
     }
 
     // Active rows: the port calls.
+
+    [Fact]
+    public async Task Api_Port_Retention_Holds_List_Active_Async()
+    {
+        var clock = new FakeTimeProvider(_sweepAt);
+        await using var scenario = await OracleScenario.CreateAsync<HoldsRowsDbContext>(
+            fixture,
+            new StaticRuleProvider(),
+            o => o.SingleTenant(),
+            extraRegistrations: services => services.AddSingleton<TimeProvider>(clock)
+        );
+        await SeedRowAsync(scenario.Context, 1);
+
+        var row = RetainedRow.ForKey(_holdsRowEntityId, null, 1);
+        var removedHoldId = Guid.Parse("11111111-0000-0000-0000-000000000010");
+        var expiredBeforeId = Guid.Parse("11111111-0000-0000-0000-000000000011");
+        var expiredBoundaryId = Guid.Parse("11111111-0000-0000-0000-000000000012");
+        var earlierActiveId = Guid.Parse("11111111-0000-0000-0000-000000000099");
+        var tieLowId = Guid.Parse("11111111-0000-0000-0000-000000000001");
+        var tieHighId = Guid.Parse("11111111-0000-0000-0000-000000000002");
+
+        (await scenario.Holds.PlaceAsync(new PlaceHoldRequest(removedHoldId, row, "removed")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        await scenario.Holds.RemoveAsync(removedHoldId);
+
+        (
+            await scenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(expiredBeforeId, row, "expired-before", _sweepAt.AddMinutes(5))
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await scenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    expiredBoundaryId,
+                    row,
+                    "expired-at-boundary",
+                    _sweepAt.AddMinutes(10)
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await scenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(
+                    earlierActiveId,
+                    row,
+                    "earlier-active",
+                    _sweepAt.AddMinutes(15)
+                )
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var tieTime = clock.GetUtcNow();
+        (await scenario.Holds.PlaceAsync(new PlaceHoldRequest(tieHighId, row, "tie-high", null)))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (
+            await scenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(tieLowId, row, "tie-low", _sweepAt.AddMinutes(20))
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // Advance to exactly +10m so expiredBefore and expiredBoundary (== now) are excluded.
+        clock.Advance(TimeSpan.FromMinutes(9));
+
+        var active = await scenario.Holds.ListActiveAsync(row);
+        active
+            .Should()
+            .Equal(
+                new RetentionHold(
+                    earlierActiveId,
+                    row,
+                    "earlier-active",
+                    _sweepAt,
+                    _sweepAt.AddMinutes(15)
+                ),
+                new RetentionHold(tieLowId, row, "tie-low", tieTime, _sweepAt.AddMinutes(20)),
+                new RetentionHold(tieHighId, row, "tie-high", tieTime, null)
+            );
+
+        // MultiTenant mode enforces tenant isolation on ListActiveAsync.
+        var otherTenantId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        await using var mtScenario = await CreateRowsScenarioAsync(o => o.MultiTenant("TenantId"));
+        await SeedRowAsync(mtScenario.Context, 1, _tenantId);
+
+        var mtRow = RetainedRow.ForKey(_holdsRowEntityId, _tenantId, 1);
+        var mtHoldId = Guid.NewGuid();
+        (
+            await mtScenario.Holds.PlaceAsync(
+                new PlaceHoldRequest(mtHoldId, mtRow, "tenant-scoped hold")
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        (await mtScenario.Holds.ListActiveAsync(mtRow))
+            .Should()
+            .ContainSingle(h => h.HoldId == mtHoldId && h.Reason == "tenant-scoped hold");
+        (
+            await mtScenario.Holds.ListActiveAsync(
+                RetainedRow.ForKey(_holdsRowEntityId, otherTenantId, 1)
+            )
+        )
+            .Should()
+            .BeEmpty("another tenant must not see holds belonging to a different tenant");
+    }
 
     [Fact]
     public async Task Api_Port_Retention_Holds_Place_Async()

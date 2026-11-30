@@ -604,7 +604,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
     }
 
     [Fact]
-    public async Task Positive_LegalMin_protects_rows_after_cutoff_while_erasing_boundary_null_and_zero_legal_min_rows()
+    public async Task Positive_LegalMin_protects_rows_after_cutoff_and_null_anchors_while_erasing_boundary_and_zero_legal_min_rows()
     {
         var subjectId = Guid.Parse("55555555-5555-5555-5555-555555555555");
         var otherId = Guid.Parse("66666666-6666-6666-6666-666666666666");
@@ -676,7 +676,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                     UserId = subjectId,
                     Anchor = cutoffUtc.AddSeconds(1),
                 },
-                // NULL anchor with positive LegalMin -> erased (NullAnchorCount must stay 0).
+                // NULL anchor with positive LegalMin -> protected (RetainedCount).
                 new LegalMinTimestampRow
                 {
                     Id = 3,
@@ -778,10 +778,11 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
         );
 
         result.EntityFailures.Should().BeEmpty();
+        result.Complete.Should().BeFalse();
 
         var tsCount = result.Counts.Single(c => c.EntityType == typeof(LegalMinTimestampRow));
-        tsCount.Affected.Should().Be(2);
-        tsCount.RetainedCount.Should().Be(1);
+        tsCount.Affected.Should().Be(1);
+        tsCount.RetainedCount.Should().Be(2);
         tsCount.NullAnchorCount.Should().Be(0);
         (
             await host
@@ -792,7 +793,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                 .ToListAsync()
         )
             .Should()
-            .Equal([2, 4]);
+            .Equal([2, 3, 4]);
 
         var zeroCount = result.Counts.Single(c => c.EntityType == typeof(LegalMinZeroRow));
         zeroCount.Affected.Should().Be(2);
@@ -803,8 +804,8 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
             .Equal([3]);
 
         var dateCount = result.Counts.Single(c => c.EntityType == typeof(LegalMinDateOnlyRow));
-        dateCount.Affected.Should().Be(2);
-        dateCount.RetainedCount.Should().Be(1);
+        dateCount.Affected.Should().Be(1);
+        dateCount.RetainedCount.Should().Be(2);
         dateCount.NullAnchorCount.Should().Be(0);
         (
             await host
@@ -815,11 +816,11 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                 .ToListAsync()
         )
             .Should()
-            .Equal([2, 4]);
+            .Equal([2, 3, 4]);
 
         var tptCount = result.Counts.Single(c => c.EntityType == typeof(LegalMinTptChild));
-        tptCount.Affected.Should().Be(2);
-        tptCount.RetainedCount.Should().Be(1);
+        tptCount.Affected.Should().Be(1);
+        tptCount.RetainedCount.Should().Be(2);
         tptCount.NullAnchorCount.Should().Be(0);
         (
             await host
@@ -830,7 +831,7 @@ public sealed class RetentionErasurePipelineTests(PostgresContainerFixture fixtu
                 .ToListAsync()
         )
             .Should()
-            .Equal([2, 4]);
+            .Equal([2, 3, 4]);
 
         (
             await CountRunRowsByRunIdAsync(

@@ -996,6 +996,192 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         updated.AnonymisedAt.Should().Be(_sweepAt);
     }
 
+    [Fact]
+    public async Task Anchor_ValueConverter_entities_pass_readiness_and_sweep_due_rows_accurately()
+    {
+        // 2026-06-15T02:00:00Z is 2026-06-14T22:00:00-04:00 in America/New_York:
+        // 30-day cutoff is 2026-05-16T02:00:00Z (DateTimeOffset) and 2026-05-15 (DateOnly).
+        var asOf = new DateTimeOffset(2026, 6, 15, 2, 0, 0, TimeSpan.Zero);
+        var dtoCutoff = new DateTimeOffset(2026, 5, 16, 2, 0, 0, TimeSpan.Zero);
+        var dateCutoff = new DateOnly(2026, 5, 15);
+
+        await using var host = await CreateHostAsync<AnchorConverterSweepDbContext>(
+            new StaticRuleProvider(
+                (
+                    "vc-dto",
+                    new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+                ),
+                (
+                    "vc-dateonly",
+                    new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+                ),
+                (
+                    "vc-nullable-dateonly",
+                    new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant().TimeZone("America/New_York")
+        );
+
+        var readiness = host.Services.GetRequiredService<IRetentionReadiness>();
+        await readiness.EnsureReadyAsync();
+
+        host.Context.Set<ConvertedDtoAnchorRow>()
+            .AddRange([
+                new ConvertedDtoAnchorRow { Id = 1, Anchor = new MyAnchorDto(dtoCutoff) },
+                new ConvertedDtoAnchorRow
+                {
+                    Id = 2,
+                    Anchor = new MyAnchorDto(dtoCutoff.AddSeconds(1)),
+                },
+            ]);
+        host.Context.Set<ConvertedDateOnlyAnchorRow>()
+            .AddRange([
+                new ConvertedDateOnlyAnchorRow
+                {
+                    Id = 1,
+                    Anchor = new MyAnchorDateOnly(dateCutoff),
+                },
+                new ConvertedDateOnlyAnchorRow
+                {
+                    Id = 2,
+                    Anchor = new MyAnchorDateOnly(dateCutoff.AddDays(1)),
+                },
+            ]);
+        host.Context.Set<ConvertedNullableDateOnlyAnchorRow>()
+            .AddRange([
+                new ConvertedNullableDateOnlyAnchorRow
+                {
+                    Id = 1,
+                    Anchor = new MyAnchorDateOnly(dateCutoff),
+                },
+                new ConvertedNullableDateOnlyAnchorRow { Id = 2, Anchor = null },
+                new ConvertedNullableDateOnlyAnchorRow
+                {
+                    Id = 3,
+                    Anchor = new MyAnchorDateOnly(dateCutoff.AddDays(1)),
+                },
+            ]);
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
+        result.EntityFailures.Should().BeEmpty();
+
+        var dtoCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(ConvertedDtoAnchorRow))
+            .Subject;
+        dtoCount.Affected.Should().Be(1);
+
+        var dateCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(ConvertedDateOnlyAnchorRow))
+            .Subject;
+        dateCount.Affected.Should().Be(1);
+
+        var nullableDateCount = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(ConvertedNullableDateOnlyAnchorRow))
+            .Subject;
+        nullableDateCount.Affected.Should().Be(1);
+        nullableDateCount.NullAnchorCount.Should().Be(1);
+
+        var remainingDtoIds = await host
+            .Context.Set<ConvertedDtoAnchorRow>()
+            .AsNoTracking()
+            .Select(r => r.Id)
+            .ToListAsync();
+        remainingDtoIds.Should().Equal(2);
+
+        var remainingDateIds = await host
+            .Context.Set<ConvertedDateOnlyAnchorRow>()
+            .AsNoTracking()
+            .Select(r => r.Id)
+            .ToListAsync();
+        remainingDateIds.Should().Equal(2);
+
+        var remainingNullableDateIds = await host
+            .Context.Set<ConvertedNullableDateOnlyAnchorRow>()
+            .AsNoTracking()
+            .OrderBy(r => r.Id)
+            .Select(r => r.Id)
+            .ToListAsync();
+        remainingNullableDateIds.Should().Equal(2, 3);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Purge_blocks_parent_referenced_by_on_delete_set_default_child_without_crashing(
+        bool useDanglingDefaultValue
+    )
+    {
+        await using var host = await CreateHostAsync<SetDefaultFkDbContext>(
+            new StaticRuleProvider(
+                (
+                    "set-default-parent",
+                    new RetentionRule(RetentionPeriod.Zero, RetentionStrategy.Purge)
+                )
+            ),
+            options => options.SingleTenant(),
+            beforeEnsureCreatedAsync: null
+        );
+
+        var alterSql = useDanglingDefaultValue
+            ? """
+                ALTER TABLE public.it_set_default_children
+                    ALTER COLUMN "ParentId" SET DEFAULT -1,
+                    DROP CONSTRAINT fk_set_default_child_parent,
+                    ADD CONSTRAINT fk_set_default_child_parent
+                        FOREIGN KEY ("ParentId")
+                        REFERENCES public.it_set_default_parents ("Id")
+                        ON DELETE SET DEFAULT;
+                """
+            : """
+                ALTER TABLE public.it_set_default_children
+                    DROP CONSTRAINT fk_set_default_child_parent,
+                    ADD CONSTRAINT fk_set_default_child_parent
+                        FOREIGN KEY ("ParentId")
+                        REFERENCES public.it_set_default_parents ("Id")
+                        ON DELETE SET DEFAULT;
+                """;
+        await TestSqlHelpers.ExecuteSqlAsync(host.Database.MigratorConnectionString, alterSql);
+
+        host.Context.Set<SetDefaultParentRow>()
+            .AddRange([
+                new SetDefaultParentRow { Id = 1, Anchor = _dueAnchor },
+                new SetDefaultParentRow { Id = 2, Anchor = _dueAnchor },
+            ]);
+        host.Context.Set<SetDefaultChildRow>()
+            .Add(new SetDefaultChildRow { Id = 10, ParentId = 1 });
+        await host.Context.SaveChangesAsync();
+
+        var result = await host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(_sweepAt));
+        result.EntityFailures.Should().BeEmpty();
+
+        var count = result
+            .Counts.Should()
+            .ContainSingle(c => c.EntityType == typeof(SetDefaultParentRow))
+            .Subject;
+        count.Strategy.Should().Be(RetentionStrategy.Purge);
+        count.Affected.Should().Be(1);
+        count.BlockedCount.Should().Be(1);
+
+        var remainingParents = await host
+            .Context.Set<SetDefaultParentRow>()
+            .AsNoTracking()
+            .Select(p => p.Id)
+            .ToListAsync();
+        remainingParents.Should().Equal(1);
+
+        var remainingChildren = await host
+            .Context.Set<SetDefaultChildRow>()
+            .AsNoTracking()
+            .Select(c => c.Id)
+            .ToListAsync();
+        remainingChildren.Should().Equal(10);
+    }
+
     private async Task<IntegrationHost<TContext>> CreateHostAsync<TContext>(
         IRetentionRuleProvider ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
@@ -1045,6 +1231,7 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
         where TContext : DbContext
     {
         public TestPostgresDatabase Database => database;
+        public IServiceProvider Services => scope.ServiceProvider;
         public TContext Context => context;
         public IRetentionSweep Sweep => sweep;
 
@@ -1716,6 +1903,109 @@ public sealed class SweepStrategiesIntegrationTests(PostgresContainerFixture fix
                 e.Property(x => x.Emails).HasColumnType("citext[]");
                 e.Property(x => x.Tags).HasColumnType("varchar(50)[]");
                 e.Property(x => x.Stamps).HasColumnType("timestamp(6) with time zone[]");
+            });
+        }
+    }
+
+    private readonly record struct MyAnchorDto(DateTimeOffset Value);
+
+    private readonly record struct MyAnchorDateOnly(DateOnly Value);
+
+    [Retain("vc-dto", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000d")]
+    private sealed class ConvertedDtoAnchorRow
+    {
+        public int Id { get; set; }
+        public MyAnchorDto Anchor { get; set; }
+    }
+
+    [Retain("vc-dateonly", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000e")]
+    private sealed class ConvertedDateOnlyAnchorRow
+    {
+        public int Id { get; set; }
+        public MyAnchorDateOnly Anchor { get; set; }
+    }
+
+    [Retain("vc-nullable-dateonly", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-00000000000f")]
+    private sealed class ConvertedNullableDateOnlyAnchorRow
+    {
+        public int Id { get; set; }
+        public MyAnchorDateOnly? Anchor { get; set; }
+    }
+
+    private sealed class AnchorConverterSweepDbContext(
+        DbContextOptions<AnchorConverterSweepDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<ConvertedDtoAnchorRow>(e =>
+            {
+                e.ToTable("it_vc_dto_rows", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.Property(x => x.Anchor).HasConversion(v => v.Value, v => new MyAnchorDto(v));
+            });
+            modelBuilder.Entity<ConvertedDateOnlyAnchorRow>(e =>
+            {
+                e.ToTable("it_vc_dateonly_rows", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.Property(x => x.Anchor).HasConversion(v => v.Value, v => new MyAnchorDateOnly(v));
+            });
+            modelBuilder.Entity<ConvertedNullableDateOnlyAnchorRow>(e =>
+            {
+                e.ToTable("it_vc_nullable_dateonly_rows", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.Property(x => x.Anchor)
+                    .HasConversion(
+                        v => v.HasValue ? v.Value.Value : (DateOnly?)null,
+                        v => v.HasValue ? new MyAnchorDateOnly(v.Value) : null
+                    );
+            });
+        }
+    }
+
+    [Retain("set-default-parent", "Anchor")]
+    [RetentionEntityId("d6000000-0000-0000-0000-000000000010")]
+    private sealed class SetDefaultParentRow
+    {
+        public int Id { get; set; }
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    private sealed class SetDefaultChildRow
+    {
+        public int Id { get; set; }
+        public int ParentId { get; set; }
+    }
+
+    private sealed class SetDefaultFkDbContext(DbContextOptions<SetDefaultFkDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<SetDefaultParentRow>(e =>
+            {
+                e.ToTable("it_set_default_parents", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+            });
+            modelBuilder.Entity<SetDefaultChildRow>(e =>
+            {
+                e.ToTable("it_set_default_children", "public");
+                e.HasKey(x => x.Id);
+                e.Property(x => x.Id).ValueGeneratedNever();
+                e.HasOne<SetDefaultParentRow>()
+                    .WithMany()
+                    .HasForeignKey(x => x.ParentId)
+                    .HasConstraintName("fk_set_default_child_parent")
+                    .OnDelete(DeleteBehavior.Restrict);
             });
         }
     }

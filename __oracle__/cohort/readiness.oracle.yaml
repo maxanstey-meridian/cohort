@@ -202,6 +202,16 @@ rows:
     shortfall: null
     reason: null
     question: null
+  - id: api_port_retention_readiness_ensure_ready_async
+    where: Cohort/Abstractions/IRetentionReadiness.cs
+    status: active
+    when: "A host resolves IRetentionReadiness from AddCohort<TestDbContext>'s container and calls EnsureReadyAsync against a valid database and against a misconfigured host."
+    expect: "EnsureReadyAsync validates Cohort's model, options, and PostgreSQL schema readiness inside IRetentionExecutionScope with RetentionExecutionContext.System(RetentionSystemWork.Readiness), installs any missing hold-guard functions and triggers, and throws CohortReadinessException on misconfiguration."
+    source: written
+    sourceRef: "docs/public-api.md:46"
+    shortfall: null
+    reason: null
+    question: null
   - id: api_type_cohort_readiness_exception
     where: Cohort/Abstractions/CohortReadinessException.cs
     status: active
@@ -396,7 +406,7 @@ rows:
     where: docs/rulings.json#ruling-api-baseline
     status: active
     when: "The Cohort public API surface is inspected (docs/public-api.md pinned against Cohort/PublicAPI.Unshipped.txt under PublicApiAnalyzers)."
-    expect: "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionPreview, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
+    expect: "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IRetentionReadiness, IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, IRetentionPreview, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
     source: ruling
     sourceRef: docs/rulings.json#ruling-api-baseline
     shortfall: null

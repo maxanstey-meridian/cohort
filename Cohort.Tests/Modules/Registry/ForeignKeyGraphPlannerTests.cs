@@ -1140,7 +1140,7 @@ public sealed class ForeignKeyGraphPlannerTests
     }
 
     [Fact]
-    public void SetNull_and_SetDefault_order_child_first_without_emitting_blocking_paths()
+    public void SetNull_stays_non_blocking_while_SetDefault_emits_blocking_restrict_terminal_and_both_order_child_first()
     {
         var parent = Entity(_idA, "public", "parents");
         var setNullChild = Entity(_idB, "public", "set_null_children");
@@ -1175,7 +1175,15 @@ public sealed class ForeignKeyGraphPlannerTests
         var graph = ForeignKeyGraphPlanner.Build([parent, setNullChild, setDefaultChild], edges);
 
         graph.ChildFirstEntityOrder.Should().Equal(_idC, _idB, _idA);
-        graph.EntityPlans[_idA].BlockingGraphs.Should().BeEmpty();
+
+        var blockingGraph = graph.EntityPlans[_idA].BlockingGraphs.Should().ContainSingle().Subject;
+        blockingGraph.HasCascadeIntermediates.Should().BeFalse();
+        blockingGraph.CascadeEdges.Should().BeEmpty();
+        blockingGraph.RetainedTerminals.Should().BeEmpty();
+        var restrictTerminal = blockingGraph.RestrictTerminals.Should().ContainSingle().Subject;
+        restrictTerminal.FromNodeId.Should().Be(blockingGraph.TargetNodeId);
+        restrictTerminal.TriggeringAction.Should().Be(ForeignKeyDeleteAction.SetDefault);
+        restrictTerminal.Hop.ChildTable.Should().Be("set_default_children");
     }
 
     [Fact]

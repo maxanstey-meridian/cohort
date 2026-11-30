@@ -1,6 +1,26 @@
 kind: cli
 slice: sweep-purge
 rows:
+  - id: api_port_retention_preview_preview_erasure_async
+    where: Cohort/Abstractions/IRetentionPreview.cs
+    status: active
+    when: "A host resolves IRetentionPreview from AddCohort<TestDbContext>'s container and calls PreviewErasureAsync with a RetentionErasureRequest."
+    expect: "exit 0; PreviewErasureAsync returns a RetentionPreviewResult carrying projected per-entity counts (respecting active holds and positive LegalMin while overriding SoftDelete to Purge) and Cohort-owned caveats, without modifying data, writing ledger rows, acquiring row locks, or invoking retirement steps."
+    source: written
+    sourceRef: "docs/public-api.md:48"
+    shortfall: null
+    reason: null
+    question: null
+  - id: api_port_retention_preview_preview_sweep_async
+    where: Cohort/Abstractions/IRetentionPreview.cs
+    status: active
+    when: "A host resolves IRetentionPreview from AddCohort<TestDbContext>'s container and calls PreviewSweepAsync with a RetentionSweepRequest."
+    expect: "exit 0; PreviewSweepAsync returns a RetentionPreviewResult carrying projected per-entity counts (WouldAffect, HeldCount, CurrentlyBlockedCount, SkippedCount, NullAnchorCount, RetainedCount) and Cohort-owned caveats, without modifying data, writing ledger rows, acquiring row locks, or invoking retirement steps."
+    source: written
+    sourceRef: "docs/public-api.md:48"
+    shortfall: null
+    reason: null
+    question: null
   - id: api_port_retention_rule_provider_resolve_async
     where: Cohort/Abstractions/IRetentionRuleProvider.cs
     status: active

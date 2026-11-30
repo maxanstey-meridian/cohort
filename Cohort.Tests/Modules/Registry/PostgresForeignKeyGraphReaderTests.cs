@@ -160,8 +160,8 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         // Child entity runs before parent entity
         graph.ChildFirstEntityOrder.Should().Equal(_childEntityId, _parentEntityId);
 
-        // Parent has 1 direct blocking graph: 1 cascade edge (retained child) and 2
-        // restrict/no-action terminals.
+        // Parent has 1 direct blocking graph: 1 cascade edge (retained child) and 3
+        // restrict/no-action/set-default terminals.
         var parentPlan = graph.EntityPlans[_parentEntityId];
         var parentGraph = parentPlan.BlockingGraphs.Should().ContainSingle().Subject;
         parentGraph.HasCascadeIntermediates.Should().BeFalse();
@@ -170,7 +170,11 @@ public sealed class PostgresForeignKeyGraphReaderTests(PostgresContainerFixture 
         parentGraph
             .RestrictTerminals.Select(r => r.TriggeringAction)
             .Should()
-            .BeEquivalentTo([ForeignKeyDeleteAction.NoAction, ForeignKeyDeleteAction.Restrict]);
+            .BeEquivalentTo([
+                ForeignKeyDeleteAction.NoAction,
+                ForeignKeyDeleteAction.Restrict,
+                ForeignKeyDeleteAction.SetDefault,
+            ]);
     }
 
     [Fact]

@@ -831,7 +831,7 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
     }
 
     [Fact]
-    public async Task CallerSerializableTransaction_40001_PropagatesOriginalPostgresException()
+    public async Task CallerSerializableTransaction_RefusesWithInvalidOperationException_AndLeavesRowsUntouched()
     {
         await using var db = await postgres.CreateDatabaseAsync();
         await using var context = CreateDbContext(db.MigratorConnectionString);
@@ -860,20 +860,6 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
             IsolationLevel.Serializable
         );
 
-        // Establish the SERIALIZABLE snapshot before a concurrent writer updates the due row.
-        (await context.FlagRecords.CountAsync()).Should().Be(1);
-
-        await using (var writerConn = new NpgsqlConnection(db.MigratorConnectionString))
-        {
-            await writerConn.OpenAsync();
-            await using var updateCmd = new NpgsqlCommand(
-                "UPDATE public.flag_records SET version = version + 1 WHERE id = @id;",
-                writerConn
-            );
-            updateCmd.Parameters.AddWithValue("id", dueId);
-            await updateCmd.ExecuteNonQueryAsync();
-        }
-
         var workItem = CreateWorkItem(
             entity,
             nameof(FlagSoftDeleteRecord.IsDeleted),
@@ -882,10 +868,13 @@ public sealed class PostgresSoftDeleteBatchStoreTests(PostgresContainerFixture p
 
         var act = () =>
             store.ExecuteEntityAsync(registry.CohortSchema, runId, null, _asOf, workItem);
-        var thrown = await act.Should().ThrowAsync<PostgresException>();
-        thrown.Which.SqlState.Should().Be(PostgresErrorCodes.SerializationFailure);
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Message.Should().Contain("serializable");
 
-        await callerTx.RollbackAsync();
+        await callerTx.CommitAsync();
+
+        var persisted = await context.FlagRecords.AsNoTracking().SingleAsync(r => r.Id == dueId);
+        persisted.IsDeleted.Should().BeFalse();
     }
 
     [Fact]

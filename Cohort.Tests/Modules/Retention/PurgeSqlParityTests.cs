@@ -2954,7 +2954,7 @@ public sealed class PurgeSqlParityTests(
     }
 
     [Fact]
-    public async Task Caller_serializable_40001_propagates_original_PostgresException_instead_of_25P02()
+    public async Task Caller_serializable_transaction_refuses_purge_with_InvalidOperationException_and_leaves_rows_untouched()
     {
         var asOf = new DateTimeOffset(2025, 6, 30, 0, 0, 0, TimeSpan.Zero);
         var rule = new RetentionRule(RetentionPeriod.FromDays(10), RetentionStrategy.Purge);
@@ -2980,25 +2980,16 @@ public sealed class PurgeSqlParityTests(
             IsolationLevel.Serializable
         );
 
-        // Establish the SERIALIZABLE snapshot before a concurrent writer modifies the due row.
-        var initialCount = await host.Context.Set<TimestampParityRow>().CountAsync();
-        initialCount.Should().Be(1);
-
-        await ExecuteSqlAsync(
-            host.Database.AdminConnectionString,
-            """
-            UPDATE public.parity_timestamp_rows
-            SET "Anchor" = "Anchor" - interval '1 second'
-            WHERE "Id" = 1;
-            """
-        );
-
         var act = () => host.Sweep.ExecuteAsync(RetentionSweepRequest.Untenanted(asOf));
-        var thrown = await act.Should().ThrowAsync<PostgresException>();
-        thrown.Which.SqlState.Should().Be(PostgresErrorCodes.SerializationFailure);
-        thrown.Which.SqlState.Should().NotBe(PostgresErrorCodes.InFailedSqlTransaction);
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Message.Should().Contain("serializable");
 
-        await callerTx.RollbackAsync();
+        await callerTx.CommitAsync();
+        await AssertRemainingIdsAsync(
+            host.Database.AdminConnectionString,
+            "parity_timestamp_rows",
+            1
+        );
     }
 
     [Fact]

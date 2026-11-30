@@ -666,7 +666,7 @@ public sealed class RetentionPreviewTests(PostgresContainerFixture fixture)
                     UserId = subjectId,
                     Anchor = _asOf.AddDays(-90),
                 },
-                // Subject match, null anchor -> due under erasure -> WouldAffect (NullAnchor == 0)
+                // Subject match, null anchor under positive LegalMin -> RetainedCount
                 new ErasurePurgeParent
                 {
                     Id = 2,
@@ -782,12 +782,12 @@ public sealed class RetentionPreviewTests(PostgresContainerFixture fixture)
 
         var parentCount = result.Counts.Single(c => c.EntityType == typeof(ErasurePurgeParent));
         parentCount.Strategy.Should().Be(RetentionStrategy.Purge);
-        parentCount.WouldAffect.Should().Be(2);
+        parentCount.WouldAffect.Should().Be(1);
         parentCount.HeldCount.Should().Be(1);
         parentCount.CurrentlyBlockedCount.Should().Be(1);
         parentCount.SkippedCount.Should().Be(0);
         parentCount.NullAnchorCount.Should().Be(0);
-        parentCount.RetainedCount.Should().Be(1);
+        parentCount.RetainedCount.Should().Be(2);
 
         var anonCount = result.Counts.Single(c => c.EntityType == typeof(ErasureAnonRow));
         anonCount.Strategy.Should().Be(RetentionStrategy.Anonymise);

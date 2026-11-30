@@ -346,14 +346,17 @@ internal sealed class PostgresRetentionPreviewStore(
         var isNullAnchorSql = erasureFilter is not null
             ? "FALSE"
             : $"({rowSource.AnchorExpr} IS NULL)";
-        var isRetainedSql = erasureFilter is { HasLegalMinCutoff: false }
-            ? "FALSE"
-            : $"({rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} > @cutoff)";
+        var isRetainedSql = erasureFilter switch
+        {
+            null => $"({rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} > @cutoff)",
+            { HasLegalMinCutoff: true } =>
+                $"({rowSource.AnchorExpr} IS NULL OR {rowSource.AnchorExpr} > @cutoff)",
+            _ => "FALSE",
+        };
         var isDueSql = erasureFilter switch
         {
-            null => $"({rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} <= @cutoff)",
-            { HasLegalMinCutoff: true } =>
-                $"({rowSource.AnchorExpr} IS NULL OR {rowSource.AnchorExpr} <= @cutoff)",
+            null or { HasLegalMinCutoff: true } =>
+                $"({rowSource.AnchorExpr} IS NOT NULL AND {rowSource.AnchorExpr} <= @cutoff)",
             _ => "TRUE",
         };
 

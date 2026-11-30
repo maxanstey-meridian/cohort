@@ -867,7 +867,7 @@ internal sealed class PostgresHostDeleteGuardStore(
             "asOf"
         );
         var protectionPredicate = legalMinCutoff is not null
-            ? $"({activeHoldPredicate}) OR ({anchorExpr} IS NOT NULL AND {anchorExpr} > @legalMinCutoff)"
+            ? $"({activeHoldPredicate}) OR ({anchorExpr} IS NULL OR {anchorExpr} > @legalMinCutoff)"
             : activeHoldPredicate;
 
         await using var cmd = new NpgsqlCommand(
@@ -1155,13 +1155,13 @@ internal sealed class PostgresHostDeleteGuardStore(
                         predBuilder.Append(clause.TenantExpr);
                         predBuilder.Append(" = @lmTenant");
                         predBuilder.Append(idx);
-                        predBuilder.Append(" AND ");
+                        predBuilder.Append(" AND (");
                         predBuilder.Append(clause.AnchorExpr);
-                        predBuilder.Append(" IS NOT NULL AND ");
+                        predBuilder.Append(" IS NULL OR ");
                         predBuilder.Append(clause.AnchorExpr);
                         predBuilder.Append(" > @lmCutoff");
                         predBuilder.Append(idx);
-                        predBuilder.Append(')');
+                        predBuilder.Append("))");
                     }
                 }
 
@@ -1169,11 +1169,11 @@ internal sealed class PostgresHostDeleteGuardStore(
                 {
                     predBuilder.Append(" OR (");
                     predBuilder.Append(clause.TenantExpr);
-                    predBuilder.Append(" IS NULL AND ");
+                    predBuilder.Append(" IS NULL AND (");
                     predBuilder.Append(clause.AnchorExpr);
-                    predBuilder.Append(" IS NOT NULL AND ");
+                    predBuilder.Append(" IS NULL OR ");
                     predBuilder.Append(clause.AnchorExpr);
-                    predBuilder.Append(" > @lmNullCutoff)");
+                    predBuilder.Append(" > @lmNullCutoff))");
                 }
 
                 protectionPredicate = predBuilder.ToString();
@@ -1186,7 +1186,7 @@ internal sealed class PostgresHostDeleteGuardStore(
         else
         {
             protectionPredicate = descendant.LegalMinCutoff is not null
-                ? $"({clause.ActiveHoldPredicate}) OR ({clause.AnchorExpr} IS NOT NULL AND {clause.AnchorExpr} > @legalMinCutoff)"
+                ? $"({clause.ActiveHoldPredicate}) OR ({clause.AnchorExpr} IS NULL OR {clause.AnchorExpr} > @legalMinCutoff)"
                 : clause.ActiveHoldPredicate;
         }
 

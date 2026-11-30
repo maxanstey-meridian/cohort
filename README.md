@@ -7,12 +7,12 @@
 
 **Your schema is the retention contract.** Cohort enforces data retention, legal holds, and data-subject erasure directly inside your PostgreSQL database from attributes on your EF Core entities. You mark each entity with a retention category, a stable GUID identity, and a timestamp anchor; Cohort reads your live foreign-key graph, installs PostgreSQL hold-guard triggers, and retires due rows in locked batches across plain tables, table splitting, TPH (table-per-hierarchy), TPT (table-per-type), TPC (table-per-concrete-type), and declaratively partitioned tables.
 
-It gives you the same outcome as a folder of nightly SQL cleanup jobs, except the rules sit next to the entities they govern, holds are enforced in PostgreSQL itself (blocking even direct `DELETE` and `TRUNCATE` statements with SQLSTATE `CH001`), and `Purge` sweeps never cascade-delete a retained descendant without its own retirement decision. On first use, readiness validates your EF Core model, options, and PostgreSQL version before issuing any DDL and throws `CohortReadinessException` with every misconfiguration rather than running half-configured. PostgreSQL 15+ only.
+It gives you the same outcome as a folder of nightly SQL cleanup jobs, except the rules sit next to the entities they govern, holds are enforced in PostgreSQL itself (blocking even direct `DELETE` and `TRUNCATE` statements with SQLSTATE `CH001`), and `Purge` sweeps never cascade-delete a retained descendant without its own retirement decision. On first use, readiness validates your EF Core model, options, and PostgreSQL version before issuing any DDL (Data Definition Language) and throws `CohortReadinessException` with every misconfiguration rather than running half-configured. PostgreSQL 15+ only.
 
 ## Prerequisites
 
 - **.NET 10** (`net10.0`, SDK `10.0.100` or later)
-- **EF Core 10** with `Npgsql.EntityFrameworkCore.PostgreSQL` 10
+- **EF Core 10** (`10.0.0` or later) with `Npgsql.EntityFrameworkCore.PostgreSQL` `10.0.0` or later
 - **PostgreSQL 15 or later** (required for statement-level transition-table triggers and `pg_catalog.pg_inherits` partition traversal)
 
 ## Install
@@ -69,6 +69,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<Currency>().HasKey(c => c.Code);
         modelBuilder.ConfigureCohortTables();
     }
 }
@@ -132,11 +133,11 @@ Invoices older than seven calendar years (and past the six-year legal minimum, e
 - **Soft delete, anonymisation, and retirement steps:** Configure `SoftDeleteTimestampOnly`, `SoftDeleteFlagAndTimestamp`, or a custom `ISoftDeleteWriter`; redact columns with `[Anonymise]`, `[AnonymiseWith(typeof(TFactory))]`, `[RetentionAnonymisedAt]`, and `IAnonymiseUpdateHook`; and run in-transaction side effects (such as outbox writes) via `AddRetirementStep<TEntity, TStep>()`.
 - **Foreign-key graph safety:** Reads `pg_catalog.pg_constraint` live per run, orders entities child-first (breaking cycles deterministically), and blocks `Purge` across `RESTRICT`, `NO ACTION`, `CASCADE` onto retained rows, self-references, and cyclic unretained or partial-TPH intermediates.
 - **Scheduled background worker (`AddCohortWorker`):** Runs a Cronos-backed cron loop on `CohortOptions.Schedule` and `CohortOptions.TimeZone`, iterating tenants from `IRetentionTenantSource` in multi-tenant mode plus a tenantless pass.
-- **Transactions and connection pooling:** Works inside caller-owned EF Core, `TransactionScope`, or raw `NpgsqlTransaction` transactions via savepoints, runs under PgBouncer transaction pooling, and enters `IRetentionExecutionScope` around every database call.
+- **Transactions and connection pooling:** Works inside caller-owned EF Core, `TransactionScope`, or raw `NpgsqlTransaction` transactions via savepoints, runs under PgBouncer transaction pooling, and enters `IRetentionExecutionScope` around every database call and tenant enumeration.
 
 ## Documentation
 
-[Public API](docs/public-api.md) · [Roadmap](docs/roadmap.md) · [Rulings](docs/rulings.json) · [Capabilities](docs/capabilities.json)
+[Public API](docs/public-api.md) · [Roadmap](docs/roadmap.md) · [Capabilities](docs/capabilities.json) · [Rulings](docs/rulings.json) (architectural decisions and deliberate omissions)
 
 ## License
 

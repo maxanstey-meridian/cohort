@@ -12,6 +12,8 @@
         <Version>1.0.0-rc.1</Version>
         <Authors>Max Anstey</Authors>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageProjectUrl>https://maxanstey-meridian.github.io/cohort/</PackageProjectUrl>
+        <RepositoryUrl>https://github.com/maxanstey-meridian/cohort</RepositoryUrl>
         <IncludeSymbols>true</IncludeSymbols>
         <SymbolPackageFormat>snupkg</SymbolPackageFormat>
         <IsPackable>false</IsPackable>

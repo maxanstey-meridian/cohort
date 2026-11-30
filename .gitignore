@@ -9,3 +9,6 @@ TestResults/
 *.sln.docstates
 .DS_Store
 .plans/
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

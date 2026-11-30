@@ -980,7 +980,10 @@ public sealed class CohortCliTests
                 ["cohort", "dry-run"]
             );
             exitCode.Should().Be(1);
-            stderr.Should().Contain("Unconfigured");
+            stderr
+                .Should()
+                .Contain("Unconfigured")
+                .And.Contain("call SingleTenant() or MultiTenant(...) in AddCohort<TContext>(...)");
         }
 
         await using (var noPreviewProvider = BuildSingleTenantProvider(preview: null))

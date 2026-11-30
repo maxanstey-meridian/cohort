@@ -762,7 +762,7 @@ internal static class CohortCliRunner
         )
         {
             stderr.WriteLine(
-                $"Cohort TenancyMode '{resolvedOptions.TenancyMode}' is not configured; call UseSingleTenant() or UseMultiTenant(...) in AddCohort<TContext>(...)."
+                $"Cohort TenancyMode '{resolvedOptions.TenancyMode}' is not configured; call SingleTenant() or MultiTenant(...) in AddCohort<TContext>(...)."
             );
             options = null!;
             scopeFactory = null!;

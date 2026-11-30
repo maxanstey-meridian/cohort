@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   publish:
@@ -36,6 +37,12 @@ jobs:
             dotnet pack Cohort.slnx -c Release --no-build -o ./artifacts
           fi
 
+      - name: NuGet Login (Trusted Publishing)
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: meridianwebsolutions
+
       - name: Push to NuGet.org
         run: |
           dotnet nuget push "./artifacts/*.nupkg" \
@@ -43,4 +50,4 @@ jobs:
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}

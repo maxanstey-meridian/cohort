@@ -342,25 +342,7 @@ internal static class HostDeleteCascadePlanner
             return false;
         }
 
-        if (!selfOwnedTptTables.Contains((edge.ChildRootSchema, edge.ChildRootTable)))
-        {
-            return false;
-        }
-
-        for (var i = 0; i < links.Count; i++)
-        {
-            var link = links[i];
-            if (
-                (edge.ChildSchema, edge.ChildTable) == (link.ChildSchema, link.ChildTable)
-                && (edge.ParentSchema, edge.ParentTable) == (link.ParentSchema, link.ParentTable)
-                && edge.ChildColumns.SequenceEqual(link.ChildPkColumns, StringComparer.Ordinal)
-                && edge.ParentColumns.SequenceEqual(link.ParentPkColumns, StringComparer.Ordinal)
-            )
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return selfOwnedTptTables.Contains((edge.ChildRootSchema, edge.ChildRootTable))
+            && TptInheritanceLink.MatchesAny(links, edge);
     }
 }

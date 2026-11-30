@@ -73,7 +73,27 @@ internal sealed record TptInheritanceLink(
     string ParentSchema,
     string ParentTable,
     IReadOnlyList<string> ParentPkColumns
-);
+)
+{
+    internal bool Matches(ForeignKeyEdge edge) =>
+        (edge.ChildSchema, edge.ChildTable) == (ChildSchema, ChildTable)
+        && (edge.ParentSchema, edge.ParentTable) == (ParentSchema, ParentTable)
+        && edge.ChildColumns.SequenceEqual(ChildPkColumns, StringComparer.Ordinal)
+        && edge.ParentColumns.SequenceEqual(ParentPkColumns, StringComparer.Ordinal);
+
+    internal static bool MatchesAny(IReadOnlyList<TptInheritanceLink> links, ForeignKeyEdge edge)
+    {
+        for (var i = 0; i < links.Count; i++)
+        {
+            if (links[i].Matches(edge))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
 
 internal sealed record TptHierarchyMetadata(
     IReadOnlyList<PhysicalTableTarget> AncestorTables,
@@ -104,6 +124,11 @@ internal sealed record RetainedEntityMetadata(
     IReadOnlyList<ErasureSubjectColumnMetadata> ErasureSubjectColumns
 )
 {
+    internal bool IsEmptyPartialTph =>
+        MappingKind == EntityMappingKind.Tph
+        && TphFilter is { MatchesAllRows: false } filter
+        && filter.IncludedDiscriminatorValues.Count == 0;
+
     internal IEnumerable<(string Schema, string Table)> EnumerateOwnedTables()
     {
         if (TptHierarchy is not null)

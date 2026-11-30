@@ -14,7 +14,7 @@ namespace Cohort.Modules.Registry.Infrastructure;
 internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbContextAccessor)
     : IForeignKeyGraphReader
 {
-    private const string ReadForeignKeysSql = """
+    internal const string TableRootsCteSql = """
         WITH RECURSIVE table_roots AS (
             SELECT
                 c.oid AS rel_oid,
@@ -40,6 +40,10 @@ internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbC
               ON tr.rel_oid = i.inhparent
             WHERE p.relkind = 'p'
         )
+        """;
+
+    private static readonly string _readForeignKeysSql = $"""
+        {TableRootsCteSql}
         SELECT
             con.oid AS constraint_oid,
             con.conname::text AS constraint_name,
@@ -105,13 +109,19 @@ internal sealed class PostgresForeignKeyGraphReader(ICohortDbContextAccessor dbC
         var currentTransaction =
             dbContext.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
 
+        return await ReadEdgesAsync(lease.Connection, currentTransaction, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal static async Task<IReadOnlyList<ForeignKeyEdge>> ReadEdgesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        CancellationToken cancellationToken = default
+    )
+    {
         var edges = new List<ForeignKeyEdge>();
 
-        await using var cmd = new NpgsqlCommand(
-            ReadForeignKeysSql,
-            lease.Connection,
-            currentTransaction
-        );
+        await using var cmd = new NpgsqlCommand(_readForeignKeysSql, connection, transaction);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
 

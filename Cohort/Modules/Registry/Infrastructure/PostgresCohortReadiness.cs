@@ -771,6 +771,27 @@ internal sealed class PostgresCohortReadiness(
         }
     }
 
+    private static readonly string _readRlsTablesByRootSql = $"""
+        {PostgresForeignKeyGraphReader.TableRootsCteSql}
+        SELECT
+            root_ns.nspname::text AS root_schema,
+            root_cls.relname::text AS root_table,
+            pc_ns.nspname::text AS rls_schema,
+            pc.relname::text AS rls_table
+        FROM table_roots pt
+        JOIN pg_catalog.pg_class root_cls
+          ON root_cls.oid = pt.root_oid
+        JOIN pg_catalog.pg_namespace root_ns
+          ON root_ns.oid = root_cls.relnamespace
+        JOIN pg_catalog.pg_class pc
+          ON pc.oid = pt.rel_oid
+        JOIN pg_catalog.pg_namespace pc_ns
+          ON pc_ns.oid = pc.relnamespace
+        WHERE pc.relrowsecurity
+          AND root_ns.nspname NOT IN ('pg_catalog', 'information_schema')
+        ORDER BY root_ns.nspname, root_cls.relname, pc_ns.nspname, pc.relname;
+        """;
+
     private static async Task VerifyCrossTenancyRlsCascadesAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
@@ -782,6 +803,11 @@ internal sealed class PostgresCohortReadiness(
         var hasTenanted = false;
         for (var i = 0; i < entities.Count; i++)
         {
+            if (entities[i].IsEmptyPartialTph)
+            {
+                continue;
+            }
+
             if (entities[i].IsTenantless)
             {
                 hasTenantless = true;
@@ -802,143 +828,42 @@ internal sealed class PostgresCohortReadiness(
             return;
         }
 
+        var allEdges = await PostgresForeignKeyGraphReader
+            .ReadEdgesAsync(connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
+
         var edgesByParentRoot =
-            new Dictionary<(string Schema, string Table), List<CascadeRlsEdge>>();
-        await using (
-            var cmd = new NpgsqlCommand(
-                """
-                WITH RECURSIVE table_roots AS (
-                    SELECT
-                        c.oid AS rel_oid,
-                        c.oid AS root_oid
-                    FROM pg_catalog.pg_class c
-                    WHERE c.relkind IN ('r', 'p')
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM pg_catalog.pg_inherits i
-                          JOIN pg_catalog.pg_class p
-                            ON p.oid = i.inhparent
-                          WHERE i.inhrelid = c.oid
-                            AND p.relkind = 'p'
-                      )
-                    UNION ALL
-                    SELECT
-                        i.inhrelid AS rel_oid,
-                        tr.root_oid AS root_oid
-                    FROM pg_catalog.pg_inherits i
-                    JOIN pg_catalog.pg_class p
-                      ON p.oid = i.inhparent
-                    JOIN table_roots tr
-                      ON tr.rel_oid = i.inhparent
-                    WHERE p.relkind = 'p'
-                )
-                SELECT
-                    child_ns.nspname::text AS child_schema,
-                    child_cls.relname::text AS child_table,
-                    child_root_ns.nspname::text AS child_root_schema,
-                    child_root_cls.relname::text AS child_root_table,
-                    (
-                        SELECT array_agg(a.attname::text ORDER BY u.ord)
-                        FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
-                        JOIN pg_catalog.pg_attribute a
-                          ON a.attrelid = con.conrelid
-                         AND a.attnum = u.attnum
-                    ) AS child_cols,
-                    parent_ns.nspname::text AS parent_schema,
-                    parent_cls.relname::text AS parent_table,
-                    parent_root_ns.nspname::text AS parent_root_schema,
-                    parent_root_cls.relname::text AS parent_root_table,
-                    (
-                        SELECT array_agg(a.attname::text ORDER BY u.ord)
-                        FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord)
-                        JOIN pg_catalog.pg_attribute a
-                          ON a.attrelid = con.confrelid
-                         AND a.attnum = u.attnum
-                    ) AS parent_cols,
-                    COALESCE(
-                        CASE
-                            WHEN child_root_cls.relrowsecurity
-                                THEN child_root_ns.nspname::text || '.' || child_root_cls.relname::text
-                        END,
-                        CASE
-                            WHEN child_cls.relrowsecurity
-                                THEN child_ns.nspname::text || '.' || child_cls.relname::text
-                        END,
-                        (
-                            SELECT pc_ns.nspname::text || '.' || pc.relname::text
-                            FROM table_roots pt
-                            JOIN pg_catalog.pg_class pc
-                              ON pc.oid = pt.rel_oid
-                            JOIN pg_catalog.pg_namespace pc_ns
-                              ON pc_ns.oid = pc.relnamespace
-                            WHERE pt.root_oid = child_root_cls.oid
-                              AND pc.relrowsecurity
-                            ORDER BY pc_ns.nspname, pc.relname
-                            LIMIT 1
-                        )
-                    ) AS rls_table_name
-                FROM pg_catalog.pg_constraint con
-                JOIN pg_catalog.pg_class child_cls
-                  ON child_cls.oid = con.conrelid
-                JOIN pg_catalog.pg_namespace child_ns
-                  ON child_ns.oid = child_cls.relnamespace
-                LEFT JOIN table_roots child_tr
-                  ON child_tr.rel_oid = con.conrelid
-                JOIN pg_catalog.pg_class child_root_cls
-                  ON child_root_cls.oid = COALESCE(child_tr.root_oid, con.conrelid)
-                JOIN pg_catalog.pg_namespace child_root_ns
-                  ON child_root_ns.oid = child_root_cls.relnamespace
-                JOIN pg_catalog.pg_class parent_cls
-                  ON parent_cls.oid = con.confrelid
-                JOIN pg_catalog.pg_namespace parent_ns
-                  ON parent_ns.oid = parent_cls.relnamespace
-                LEFT JOIN table_roots parent_tr
-                  ON parent_tr.rel_oid = con.confrelid
-                JOIN pg_catalog.pg_class parent_root_cls
-                  ON parent_root_cls.oid = COALESCE(parent_tr.root_oid, con.confrelid)
-                JOIN pg_catalog.pg_namespace parent_root_ns
-                  ON parent_root_ns.oid = parent_root_cls.relnamespace
-                WHERE con.contype = 'f'
-                  AND con.conparentid = 0
-                  AND con.confdeltype = 'c'
-                  AND child_ns.nspname NOT IN ('pg_catalog', 'information_schema')
-                ORDER BY con.oid;
-                """,
-                connection,
-                transaction
-            )
-        )
+            new Dictionary<(string Schema, string Table), List<ForeignKeyEdge>>();
+        foreach (var edge in allEdges)
         {
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-                .ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            if (edge.DeleteAction != ForeignKeyDeleteAction.Cascade)
             {
-                var edge = new CascadeRlsEdge(
-                    reader.GetString(0),
-                    reader.GetString(1),
-                    reader.GetString(2),
-                    reader.GetString(3),
-                    reader.GetFieldValue<string[]>(4),
-                    reader.GetString(5),
-                    reader.GetString(6),
-                    reader.GetString(7),
-                    reader.GetString(8),
-                    reader.GetFieldValue<string[]>(9),
-                    reader.IsDBNull(10) ? null : reader.GetString(10)
-                );
-
-                var parentRoot = (edge.ParentRootSchema, edge.ParentRootTable);
-                if (!edgesByParentRoot.TryGetValue(parentRoot, out var list))
-                {
-                    list = [];
-                    edgesByParentRoot[parentRoot] = list;
-                }
-
-                list.Add(edge);
+                continue;
             }
+
+            var parentRoot = (edge.ParentRootSchema, edge.ParentRootTable);
+            if (!edgesByParentRoot.TryGetValue(parentRoot, out var list))
+            {
+                list = [];
+                edgesByParentRoot[parentRoot] = list;
+            }
+
+            list.Add(edge);
         }
 
         if (edgesByParentRoot.Count == 0)
+        {
+            return;
+        }
+
+        var rlsTablesByRoot = await ReadRlsTablesByRootAsync(
+                connection,
+                transaction,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        if (rlsTablesByRoot.Count == 0)
         {
             return;
         }
@@ -947,6 +872,11 @@ internal sealed class PostgresCohortReadiness(
             new Dictionary<(string Schema, string Table), List<RetainedEntityMetadata>>();
         foreach (var entity in entities)
         {
+            if (entity.IsEmptyPartialTph)
+            {
+                continue;
+            }
+
             var seenOwned = new HashSet<(string Schema, string Table)>();
             foreach (var ownedTable in entity.EnumerateOwnedTables())
             {
@@ -977,7 +907,24 @@ internal sealed class PostgresCohortReadiness(
 
         foreach (var parentEntity in entities)
         {
+            if (parentEntity.IsEmptyPartialTph)
+            {
+                continue;
+            }
+
             var tptLinks = parentEntity.TptHierarchy?.InheritanceLinks ?? [];
+            HashSet<(string Schema, string Table)>? ancestorTables = null;
+            if (parentEntity.TptHierarchy is { AncestorTables.Count: > 0 } tpt)
+            {
+                ancestorTables = new HashSet<(string Schema, string Table)>(
+                    tpt.AncestorTables.Count
+                );
+                foreach (var ancestor in tpt.AncestorTables)
+                {
+                    ancestorTables.Add((ancestor.Schema, ancestor.TableName));
+                }
+            }
+
             var queue = new Queue<((string Schema, string Table) Table, string? FirstRlsTable)>();
             var visited = new HashSet<((string Schema, string Table) Table, bool HasRls)>();
 
@@ -1001,13 +948,17 @@ internal sealed class PostgresCohortReadiness(
 
                 foreach (var edge in outgoing)
                 {
-                    if (MatchesAnyTptInheritanceLink(tptLinks, edge))
+                    if (
+                        ancestorTables is not null
+                        && ancestorTables.Contains((edge.ParentRootSchema, edge.ParentRootTable))
+                        && TptInheritanceLink.MatchesAny(tptLinks, edge)
+                    )
                     {
                         continue;
                     }
 
                     var nextTable = (edge.ChildRootSchema, edge.ChildRootTable);
-                    var nextRlsTable = firstRlsTable ?? edge.RlsTableName;
+                    var nextRlsTable = firstRlsTable ?? ResolveRlsTableName(rlsTablesByRoot, edge);
 
                     if (
                         nextRlsTable is not null
@@ -1077,26 +1028,61 @@ internal sealed class PostgresCohortReadiness(
         throw new CohortReadinessException(errors);
     }
 
-    private static bool MatchesAnyTptInheritanceLink(
-        IReadOnlyList<TptInheritanceLink> links,
-        CascadeRlsEdge edge
+    private static async Task<
+        Dictionary<(string Schema, string Table), List<(string Schema, string Table)>>
+    > ReadRlsTablesByRootAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        CancellationToken cancellationToken
     )
     {
-        for (var i = 0; i < links.Count; i++)
+        var rlsTablesByRoot =
+            new Dictionary<(string Schema, string Table), List<(string Schema, string Table)>>();
+
+        await using var cmd = new NpgsqlCommand(_readRlsTablesByRootSql, connection, transaction);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            var link = links[i];
-            if (
-                (edge.ChildSchema, edge.ChildTable) == (link.ChildSchema, link.ChildTable)
-                && (edge.ParentSchema, edge.ParentTable) == (link.ParentSchema, link.ParentTable)
-                && edge.ChildColumns.SequenceEqual(link.ChildPkColumns, StringComparer.Ordinal)
-                && edge.ParentColumns.SequenceEqual(link.ParentPkColumns, StringComparer.Ordinal)
-            )
+            var rootKey = (reader.GetString(0), reader.GetString(1));
+            var rlsTable = (reader.GetString(2), reader.GetString(3));
+            if (!rlsTablesByRoot.TryGetValue(rootKey, out var list))
             {
-                return true;
+                list = [];
+                rlsTablesByRoot[rootKey] = list;
             }
+
+            list.Add(rlsTable);
         }
 
-        return false;
+        return rlsTablesByRoot;
+    }
+
+    private static string? ResolveRlsTableName(
+        Dictionary<(string Schema, string Table), List<(string Schema, string Table)>> rlsByRoot,
+        ForeignKeyEdge edge
+    )
+    {
+        var childRoot = (edge.ChildRootSchema, edge.ChildRootTable);
+        if (!rlsByRoot.TryGetValue(childRoot, out var rlsTables) || rlsTables.Count == 0)
+        {
+            return null;
+        }
+
+        if (rlsTables.Contains(childRoot))
+        {
+            return $"{childRoot.Item1}.{childRoot.Item2}";
+        }
+
+        var childConcrete = (edge.ChildSchema, edge.ChildTable);
+        if (rlsTables.Contains(childConcrete))
+        {
+            return $"{childConcrete.Item1}.{childConcrete.Item2}";
+        }
+
+        var first = rlsTables[0];
+        return $"{first.Schema}.{first.Table}";
     }
 
     private readonly record struct TriggerState(
@@ -1115,18 +1101,4 @@ internal sealed class PostgresCohortReadiness(
     private readonly record struct TableIdentity(uint Oid, string RelKind);
 
     private readonly record struct PartitionDescendant(uint Oid, string RelKind);
-
-    private sealed record CascadeRlsEdge(
-        string ChildSchema,
-        string ChildTable,
-        string ChildRootSchema,
-        string ChildRootTable,
-        IReadOnlyList<string> ChildColumns,
-        string ParentSchema,
-        string ParentTable,
-        string ParentRootSchema,
-        string ParentRootTable,
-        IReadOnlyList<string> ParentColumns,
-        string? RlsTableName
-    );
 }

@@ -2204,6 +2204,102 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task MultiTenant_dual_marked_TPT_cross_tenancy_cascade_refuses_when_derived_has_rls_and_allows_without_rls()
+    {
+        await using (var rlsDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<DualTptRlsContext>(rlsDb.MigratorConnectionString);
+            await TestSqlHelpers.ExecuteSqlAsync(
+                rlsDb.MigratorConnectionString,
+                "ALTER TABLE public.dual_tpt_rls_derived ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<DualTptRlsContext>(
+                rlsDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            var ex = (
+                await readiness
+                    .Invoking(r => r.EnsureReadyAsync())
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .Contain(e =>
+                    e.Contains(nameof(DualTptRlsBase), StringComparison.Ordinal)
+                    && e.Contains(nameof(DualTptRlsDerived), StringComparison.Ordinal)
+                    && e.Contains("public.dual_tpt_rls_derived", StringComparison.Ordinal)
+                );
+        }
+
+        await using (var nonRlsDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<DualTptRlsContext>(nonRlsDb.MigratorConnectionString);
+
+            await using var context = CreateContext<DualTptRlsContext>(
+                nonRlsDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            await readiness.EnsureReadyAsync();
+        }
+
+        await using (var siblingDb = await fixture.CreateDatabaseAsync())
+        {
+            await EnsureSchemaCreatedAsync<DisjointSiblingTptRlsContext>(
+                siblingDb.MigratorConnectionString
+            );
+            await TestSqlHelpers.ExecuteSqlAsync(
+                siblingDb.MigratorConnectionString,
+                "ALTER TABLE public.disjoint_tpt_tenanted ENABLE ROW LEVEL SECURITY;"
+            );
+
+            await using var context = CreateContext<DisjointSiblingTptRlsContext>(
+                siblingDb.MigratorConnectionString
+            );
+            var readiness = CreateReadiness(
+                context,
+                o => o.MultiTenant("TenantId"),
+                new RecordingExecutionScope()
+            );
+
+            await readiness.EnsureReadyAsync();
+        }
+    }
+
+    [Fact]
+    public async Task MultiTenant_empty_abstract_TPH_base_with_all_concrete_subtypes_retained_does_not_false_positive_rls_cascade()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+        await EnsureSchemaCreatedAsync<EmptyPartialTphRlsContext>(db.MigratorConnectionString);
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.MigratorConnectionString,
+            "ALTER TABLE public.empty_tph_rls_children ENABLE ROW LEVEL SECURITY;"
+        );
+
+        await using var context = CreateContext<EmptyPartialTphRlsContext>(
+            db.MigratorConnectionString
+        );
+        var readiness = CreateReadiness(
+            context,
+            o => o.MultiTenant("TenantId"),
+            new RecordingExecutionScope()
+        );
+
+        await readiness.EnsureReadyAsync();
+    }
+
     private static ServiceProvider BuildRestrictedRlsRuntimeProvider(
         TestPostgresDatabase database,
         IRetentionRuleProvider ruleProvider
@@ -3650,6 +3746,119 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             {
                 e.ToTable("rev_tenantless_children");
                 e.HasOne<RevTenantedParent>()
+                    .WithMany()
+                    .HasForeignKey(x => x.ParentId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+        }
+    }
+
+    [Retain("dual-tpt-rls-base", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000009")]
+    [RetentionTenantless]
+    private class DualTptRlsBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("dual-tpt-rls-derived", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000010")]
+    private sealed class DualTptRlsDerived : DualTptRlsBase
+    {
+        public Guid TenantId { get; set; }
+    }
+
+    private sealed class DualTptRlsContext(DbContextOptions<DualTptRlsContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<DualTptRlsBase>().ToTable("dual_tpt_rls_base");
+            modelBuilder.Entity<DualTptRlsDerived>().ToTable("dual_tpt_rls_derived");
+        }
+    }
+
+    private abstract class DisjointSiblingTptBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("disjoint-tpt-tenantless", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000011")]
+    [RetentionTenantless]
+    private sealed class DisjointSiblingTenantlessTpt : DisjointSiblingTptBase;
+
+    [Retain("disjoint-tpt-tenanted", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000012")]
+    private sealed class DisjointSiblingTenantedTpt : DisjointSiblingTptBase
+    {
+        public Guid TenantId { get; set; }
+    }
+
+    private sealed class DisjointSiblingTptRlsContext(
+        DbContextOptions<DisjointSiblingTptRlsContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<DisjointSiblingTptBase>().ToTable("disjoint_tpt_base");
+            modelBuilder.Entity<DisjointSiblingTenantlessTpt>().ToTable("disjoint_tpt_tenantless");
+            modelBuilder.Entity<DisjointSiblingTenantedTpt>().ToTable("disjoint_tpt_tenanted");
+        }
+    }
+
+    [Retain("empty-tph-base", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000013")]
+    [RetentionTenantless]
+    private abstract class EmptyPartialTphBase
+    {
+        public int Id { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    [Retain("empty-tph-sub", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000014")]
+    private sealed class ConcreteTenantedTphSub : EmptyPartialTphBase
+    {
+        public Guid TenantId { get; set; }
+    }
+
+    [Retain("empty-tph-rls-child", "CreatedAt")]
+    [RetentionEntityId("f2000000-0000-0000-0000-000000000015")]
+    private sealed class EmptyTphRlsChild
+    {
+        public int Id { get; set; }
+
+        public int ParentId { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class EmptyPartialTphRlsContext(
+        DbContextOptions<EmptyPartialTphRlsContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<EmptyPartialTphBase>(e =>
+            {
+                e.ToTable("empty_partial_tph_items");
+                e.HasDiscriminator<string>("Kind").HasValue<ConcreteTenantedTphSub>("sub");
+            });
+            modelBuilder.Entity<EmptyTphRlsChild>(e =>
+            {
+                e.ToTable("empty_tph_rls_children");
+                e.HasOne<EmptyPartialTphBase>()
                     .WithMany()
                     .HasForeignKey(x => x.ParentId)
                     .OnDelete(DeleteBehavior.Cascade);

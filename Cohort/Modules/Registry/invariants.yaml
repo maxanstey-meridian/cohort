@@ -1,8 +1,8 @@
 invariants:
   - id: REG-001
     title: Cohort owns only the connections it opens and always uses EF Core Database APIs under IRetentionExecutionScope
-    rule: Every Cohort database operation enters IRetentionExecutionScope.RunAsync, opens a closed connection via DbContext.Database.OpenConnectionAsync, closes it via DbContext.Database.CloseConnectionAsync only when Cohort opened it, and coordinates owned transactions or caller-transaction savepoints with lock_timeout restoration through PostgresUnitOfWork.
-    why: Opening and closing through EF Core ensures host DbConnectionInterceptor hooks (such as RLS role switching and session resets) run without prematurely closing caller-owned connections or clobbering caller transactions, savepoints, or lock_timeout.
+    rule: Every Cohort database operation enters IRetentionExecutionScope.RunAsync, opens a closed connection via DbContext.Database.OpenConnectionAsync, closes it via DbContext.Database.CloseConnectionAsync only when Cohort opened it, and coordinates owned transactions or caller-transaction savepoints with lock_timeout restoration through PostgresUnitOfWork, refusing non-READ COMMITTED / non-READ UNCOMMITTED caller transactions (REPEATABLE READ and SERIALIZABLE) with InvalidOperationException before creating a savepoint.
+    why: Opening and closing through EF Core ensures host DbConnectionInterceptor hooks (such as RLS role switching and session resets) run without prematurely closing caller-owned connections or clobbering caller transactions, savepoints, or lock_timeout, and refusing REPEATABLE READ / SERIALIZABLE prevents stale snapshots between Statement 1 (FOR UPDATE) and Statement 2 or cohort_guard_delete from missing concurrent legal holds or foreign-key child writes.
     owner:
       - CohortConnectionLease.AcquireAsync
       - CohortConnectionLease.DisposeAsync
@@ -15,9 +15,13 @@ invariants:
       - CohortReadinessTests.Happy_path_auto_installs_hold_guards_on_plain_and_partitioned_tables_and_caches_plain_per_scope
       - PostgresUnitOfWorkTests.OwnedTransaction_CommitAndRollback_AndConnectionLifetime
       - PostgresUnitOfWorkTests.CallerOpenConnectionWithoutTransaction_StaysOpenAndUsesOwnedTx
+      - PostgresUnitOfWorkTests.BeginAsync_RefusesUnsafeCallerIsolationLevel_WithoutCorruptingTransaction
+      - PostgresUnitOfWorkTests.RollbackAsync_ToleratesAbortedOuterReadCommittedTransaction
+      - PurgeSqlParityTests.Caller_serializable_transaction_refuses_purge_with_InvalidOperationException_and_leaves_rows_untouched
+      - PostgresSoftDeleteBatchStoreTests.CallerSerializableTransaction_RefusesWithInvalidOperationException_AndLeavesRowsUntouched
   - id: REG-002
     title: Readiness refuses invalid providers, options, and EF models before opening a connection, and gates PostgreSQL 15+ and missing tables before issuing DDL
-    rule: Readiness validates the EF Core provider, CohortOptions, and EF Core IModel (including Guid/Guid? tenant CLR or ValueConverter provider types, concrete ToView/tableless entity refusal, RetentionTenant/RetentionTenantless conflicts, inherited private RetentionTenant properties, and unioned Cohort table columns) with zero database connections, then checks PostgreSQL major version >= 15 and missing retained tables before executing trigger DDL.
+    rule: Readiness validates the EF Core provider, CohortOptions, and EF Core IModel (including DateTime/DateTimeOffset/DateOnly anchor CLR or ValueConverter provider types, Guid/Guid? tenant CLR or ValueConverter provider types, concrete ToView/tableless entity refusal, RetentionTenant/RetentionTenantless conflicts, [ExemptFromRetention] refusal on descendants of [Retain] ancestors, inherited private RetentionTenant properties, and unioned Cohort table columns) with zero database connections, then checks PostgreSQL major version >= 15 and missing retained tables before executing trigger DDL.
     why: Failing fast with zero I/O keeps misconfigured hosts from touching the database, and gating PostgreSQL 15+ and missing tables prevents unsupported catalog SQL or raw 42P01 crashes partway through readiness.
     owner:
       - CohortReadinessValidator.ValidateNonPostgresProvider
@@ -29,6 +33,8 @@ invariants:
       - CohortReadinessTests.PreSql_model_refusals_collect_all_errors_without_opening_connection
       - CohortReadinessTests.PreSql_altered_or_missing_cohort_tables_in_model_refuses_without_opening_connection
       - CohortReadinessTests.PreSql_validator_hardening_refuses_bad_tenant_types_ToView_and_conflicts_and_accepts_converter_and_private_base_tenant
+      - CohortReadinessTests.Anchor_ValueConverter_accepts_temporal_provider_types_and_refuses_non_temporal_provider_type
+      - CohortReadinessTests.Derived_ExemptFromRetention_under_Retain_base_is_refused_without_opening_connection
       - CohortReadinessTests.ValidateCohortTables_unions_columns_across_duplicate_table_snapshots
       - ReadinessOracleTests.Cap_Readiness_Postgresql_Below_15
       - CohortReadinessTests.Missing_retained_table_throws_CohortReadinessException_listing_missing_table
@@ -55,8 +61,8 @@ invariants:
       - CohortHoldGuardSqlTests.GuardHeldRows_attaches_recursively_to_subpartitioned_hierarchy_and_enforces_CH001
   - id: REG-004
     title: Foreign-key graph discovery reads pg_constraint live per sweep run with partition root resolution and deterministic child-first ordering
-    rule: PostgresForeignKeyGraphReader.ReadEdgesAsync reads pg_catalog.pg_constraint (WHERE contype = 'f' AND conparentid = 0) fresh on every call via CohortConnectionLease with zero cross-run caching, resolving child and parent tables up pg_catalog.pg_inherits to their root partitioned tables while preserving concrete edge table names; ReadAsync delegates directly to ForeignKeyGraphPlanner.Build (in Registry/Application) over contract types for deterministic child-first topological ordering (breaking multi-entity cycles deterministically via Tarjan SCC source components and omitting self-references from ordering cycles) and per-entity blocking-graph computation (forward BFS over ON DELETE CASCADE plus reverse-reachability pruning to retained and RESTRICT/NO ACTION terminals).
-    why: Live per-run catalog reads ensure host schema migrations altering ON DELETE actions take effect immediately, conparentid = 0 plus pg_inherits root resolution prevents duplicate partition constraints and maps leaf-targeted FKs onto partitioned retained entities, deterministic child-first ordering lets due children retire before their parents without non-deterministic sweep order or infinite loops, and graph-based blocking avoids exponential simple-path explosion while preserving self-references and cyclic intermediates.
+    rule: PostgresForeignKeyGraphReader.ReadEdgesAsync reads pg_catalog.pg_constraint (WHERE contype = 'f' AND conparentid = 0) fresh on every call via CohortConnectionLease with zero cross-run caching, resolving child and parent tables up pg_catalog.pg_inherits to their root partitioned tables while preserving concrete edge table names; ReadAsync delegates directly to ForeignKeyGraphPlanner.Build (in Registry/Application) over contract types for deterministic child-first topological ordering (breaking multi-entity cycles deterministically via Tarjan SCC source components and omitting self-references from ordering cycles) and per-entity blocking-graph computation (forward BFS over ON DELETE CASCADE plus reverse-reachability pruning to retained and RESTRICT, NO ACTION, and SET DEFAULT terminals).
+    why: Live per-run catalog reads ensure host schema migrations altering ON DELETE actions take effect immediately, conparentid = 0 plus pg_inherits root resolution prevents duplicate partition constraints and maps leaf-targeted FKs onto partitioned retained entities, deterministic child-first ordering lets due children retire before their parents without non-deterministic sweep order or infinite loops, blocking SET DEFAULT terminals avoids 23502/23503 batch aborts on non-null or missing default references, and graph-based blocking avoids exponential simple-path explosion while preserving self-references and cyclic intermediates.
     owner:
       - PostgresForeignKeyGraphReader.ReadEdgesAsync
       - PostgresForeignKeyGraphReader.ReadAsync
@@ -64,3 +70,14 @@ invariants:
     proof:
       - ForeignKeyGraphPlannerTests
       - PostgresForeignKeyGraphReaderTests
+  - id: REG-005
+    title: MultiTenant readiness refuses cross-tenancy ON DELETE CASCADE paths traversing RLS-enabled tables
+    rule: In TenancyMode.MultiTenant, when non-empty retained entities include both [RetentionTenantless] and tenanted entities, PostgresCohortReadiness.EnsureReadyAsync reads live ON DELETE CASCADE edges via PostgresForeignKeyGraphReader.ReadEdgesAsync and pg_class.relrowsecurity via table_roots, skips empty partial-TPH entities and TPT inheritance links whose parent is in AncestorTables, and throws CohortReadinessException whenever any cascade path between [RetentionTenantless] and tenanted entities traverses or terminates at a table or partition with relrowsecurity = true.
+    why: PostgreSQL ON DELETE CASCADE bypasses row-level security, so cascading deletes from a tenantless parent into a tenanted RLS-enabled table (or vice versa) would silently erase rows hidden from the active execution role; refusing only when relrowsecurity = true blocks the silent cross-scope deletion hazard without breaking non-RLS multi-tenant schemas or disjoint sibling TPT subtypes.
+    owner:
+      - PostgresCohortReadiness.EnsureReadyAsync
+      - PostgresForeignKeyGraphReader.ReadEdgesAsync
+    proof:
+      - CohortReadinessTests.MultiTenant_cross_tenancy_cascade_refuses_when_child_or_intermediate_has_rls_and_allows_without_rls
+      - CohortReadinessTests.MultiTenant_dual_marked_TPT_cross_tenancy_cascade_refuses_when_derived_has_rls_and_allows_without_rls
+      - CohortReadinessTests.MultiTenant_empty_abstract_TPH_base_with_all_concrete_subtypes_retained_does_not_false_positive_rls_cascade

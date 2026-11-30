@@ -134,4 +134,58 @@ public sealed class PostgresParameterBinderCutoffTests
             .Which.Should()
             .Be(new DateTimeOffset(2026, 3, 15, 12, 30, 0, TimeSpan.Zero));
     }
+
+    [Fact]
+    public void CreateCutoffParameter_with_same_type_ValueConverter_does_not_double_convert_provider_cutoff()
+    {
+        var strictUtcConverter = new ValueConverter<DateTime, DateTime>(
+            v => ConvertStrictUtc(v),
+            v => DateTime.SpecifyKind(v, DateTimeKind.Utc)
+        );
+        var cutoffUtc = new DateTimeOffset(2026, 3, 15, 14, 30, 0, TimeSpan.FromHours(2));
+        var cutoffDate = new DateOnly(2026, 3, 15);
+
+        var timestampNoTzCol = new ColumnMetadata(
+            "created_at",
+            typeof(DateTime),
+            "timestamp without time zone",
+            strictUtcConverter
+        );
+        var tsParam = PostgresParameterBinder.CreateCutoffParameter(
+            timestampNoTzCol,
+            cutoffUtc,
+            cutoffDate
+        );
+
+        tsParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Timestamp);
+        var tsValue = tsParam.Value.Should().BeOfType<DateTime>().Subject;
+        tsValue.Kind.Should().Be(DateTimeKind.Unspecified);
+        tsValue.Should().Be(new DateTime(2026, 3, 15, 12, 30, 0, DateTimeKind.Unspecified));
+
+        var shiftingDateConverter = new ValueConverter<DateOnly, DateOnly>(
+            d => d.AddDays(7),
+            v => v.AddDays(-7)
+        );
+        var dateCol = new ColumnMetadata(
+            "created_on",
+            typeof(DateOnly),
+            "date",
+            shiftingDateConverter
+        );
+        var dateParam = PostgresParameterBinder.CreateCutoffParameter(
+            dateCol,
+            cutoffUtc,
+            cutoffDate
+        );
+
+        dateParam.NpgsqlDbType.Should().Be(NpgsqlDbType.Date);
+        dateParam.Value.Should().BeOfType<DateOnly>().Which.Should().Be(cutoffDate);
+    }
+
+    private static DateTime ConvertStrictUtc(DateTime value) =>
+        value.Kind == DateTimeKind.Unspecified
+            ? throw new InvalidOperationException(
+                "ConvertToProvider must not be invoked on an Unspecified provider cutoff."
+            )
+            : value.ToUniversalTime();
 }

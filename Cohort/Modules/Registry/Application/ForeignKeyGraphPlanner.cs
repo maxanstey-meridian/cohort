@@ -195,7 +195,7 @@ internal static class ForeignKeyGraphPlanner
 
             foreach (var edge in outgoing)
             {
-                if (MatchesAnyTptInheritanceLink(excludedTptLinks, edge))
+                if (TptInheritanceLink.MatchesAny(excludedTptLinks, edge))
                 {
                     continue;
                 }
@@ -435,7 +435,7 @@ internal static class ForeignKeyGraphPlanner
 
                 foreach (var edge in incomingEdges)
                 {
-                    if (MatchesAnyTptInheritanceLink(parentTptLinks, edge))
+                    if (TptInheritanceLink.MatchesAny(parentTptLinks, edge))
                     {
                         continue;
                     }
@@ -613,28 +613,6 @@ internal static class ForeignKeyGraphPlanner
         }
 
         return best!;
-    }
-
-    private static bool MatchesAnyTptInheritanceLink(
-        IReadOnlyList<TptInheritanceLink> links,
-        ForeignKeyEdge edge
-    )
-    {
-        for (var i = 0; i < links.Count; i++)
-        {
-            var link = links[i];
-            if (
-                (edge.ChildSchema, edge.ChildTable) == (link.ChildSchema, link.ChildTable)
-                && (edge.ParentSchema, edge.ParentTable) == (link.ParentSchema, link.ParentTable)
-                && edge.ChildColumns.SequenceEqual(link.ChildPkColumns, StringComparer.Ordinal)
-                && edge.ParentColumns.SequenceEqual(link.ParentPkColumns, StringComparer.Ordinal)
-            )
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static int CompareEntityOrder(RetainedEntityMetadata left, RetainedEntityMetadata right)

@@ -835,23 +835,23 @@ internal static class PostgresParameterBinder
         var underlyingClrType = Nullable.GetUnderlyingType(effectiveClrType) ?? effectiveClrType;
         var isTimestampWithoutTimeZone = IsTimestampWithoutTimeZone(anchorColumn.StoreType);
 
-        object modelValue;
+        object providerValue;
         if (underlyingClrType == typeof(DateOnly))
         {
-            modelValue = effectiveCutoffDate;
+            providerValue = effectiveCutoffDate;
         }
         else if (underlyingClrType == typeof(DateTime))
         {
-            modelValue = isTimestampWithoutTimeZone
+            providerValue = isTimestampWithoutTimeZone
                 ? DateTime.SpecifyKind(effectiveCutoffUtc.UtcDateTime, DateTimeKind.Unspecified)
                 : effectiveCutoffUtc.UtcDateTime;
         }
         else
         {
-            modelValue = effectiveCutoffUtc;
+            providerValue = effectiveCutoffUtc;
         }
 
-        return CreateTypedParameter(anchorColumn, parameterName, modelValue);
+        return CreateProviderParameter(anchorColumn, parameterName, providerValue);
     }
 
     internal static NpgsqlParameter CreateTenantParameter(

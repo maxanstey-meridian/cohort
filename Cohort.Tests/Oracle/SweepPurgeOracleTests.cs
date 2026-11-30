@@ -122,15 +122,7 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         count.RetainedCount.Should().Be(1);
 
         stepCounter.Invocations.Should().Be(0, "preview must never invoke retirement steps");
-        previewStatements
-            .Should()
-            .NotContain(sql =>
-                sql.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("DELETE ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("UPDATE ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("INSERT ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("SAVEPOINT", StringComparison.OrdinalIgnoreCase)
-            );
+        AssertReadOnlyStatements(previewStatements);
 
         await AssertTableStateAsync(
             scenario.Judge,
@@ -250,15 +242,7 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         childCount.RetainedCount.Should().Be(1);
 
         stepCounter.Invocations.Should().Be(0, "preview must never invoke retirement steps");
-        previewStatements
-            .Should()
-            .NotContain(sql =>
-                sql.Contains("FOR UPDATE", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("DELETE ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("UPDATE ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("INSERT ", StringComparison.OrdinalIgnoreCase)
-                || sql.Contains("SAVEPOINT", StringComparison.OrdinalIgnoreCase)
-            );
+        AssertReadOnlyStatements(previewStatements);
 
         await AssertTableStateAsync(
             scenario.Judge,
@@ -2861,6 +2845,20 @@ public sealed class SweepPurgeOracleTests(PostgresContainerFixture fixture)
         {
             counter.Invocations++;
             return Task.CompletedTask;
+        }
+    }
+
+    private static void AssertReadOnlyStatements(IReadOnlyList<string> statements)
+    {
+        statements.Should().NotBeEmpty();
+        foreach (var sql in statements)
+        {
+            var upper = sql.ToUpperInvariant();
+            upper.Should().NotContain("FOR UPDATE", $"preview emitted lock statement: {sql}");
+            upper.Should().NotContain("SAVEPOINT", $"preview emitted savepoint statement: {sql}");
+            upper.Should().NotContain("DELETE ", $"preview emitted DELETE statement: {sql}");
+            upper.Should().NotContain("UPDATE ", $"preview emitted UPDATE statement: {sql}");
+            upper.Should().NotContain("INSERT ", $"preview emitted INSERT statement: {sql}");
         }
     }
 }

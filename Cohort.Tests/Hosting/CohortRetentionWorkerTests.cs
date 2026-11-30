@@ -932,6 +932,115 @@ public sealed class CohortRetentionWorkerTests
         });
     }
 
+    [Fact]
+    public async Task MultiTenant_enumerates_tenants_inside_TenantEnumeration_execution_scope()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+        var recordingScope = new RecordingExecutionScope();
+        var ambientScope = new AmbientExecutionScope(recordingScope);
+        var observedContexts = new List<RetentionExecutionContext?>();
+        var tenantSource = new ScopeObservingTenantSource([new TenantContext(_tenantOneId)], () =>
+            observedContexts.Add(ambientScope.Current)
+        );
+
+        var services = new ServiceCollection();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<CohortRetentionWorker>>(logger);
+        services.AddSingleton<IRetentionExecutionScope>(ambientScope);
+        services.AddDbContext<TenantedOnlyContext>(options =>
+            options.UseNpgsql("Host=localhost;Database=cohort_unused")
+        );
+        services.AddCohort<TenantedOnlyContext>(options =>
+            options.MultiTenant("TenantId").Schedule("0 3 * * *").TimeZone("UTC")
+        );
+        services.AddSingleton<IRetentionTenantSource>(tenantSource);
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+        services.AddCohortWorker();
+
+        await using var provider = services.BuildServiceProvider();
+        await WithStartedWorkerAsync(provider, clock, recorder, async () =>
+        {
+            clock.Advance(TimeSpan.FromMinutes(6));
+
+            var call0 = await recorder.WaitForCallAsync(0, _timeout);
+            var timersBeforeRelease = clock.TimerRegistrations;
+            call0.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            var expectedContext = new RetentionExecutionContext.System(
+                RetentionSystemWork.TenantEnumeration
+            );
+            observedContexts.Should().Equal(expectedContext);
+            recordingScope.Contexts.Should().Equal(expectedContext);
+            ambientScope.Current.Should().BeNull();
+            call0
+                .Request.Should()
+                .BeOfType<RetentionSweepRequest.TenantedRequest>()
+                .Which.Tenant.Id.Should()
+                .Be(_tenantOneId);
+            logger.Entries.Should().BeEmpty();
+        });
+    }
+
+    [Fact]
+    public async Task MultiTenant_enumerates_tenants_when_no_execution_scope_is_registered()
+    {
+        var startUtc = new DateTimeOffset(2026, 6, 15, 2, 55, 0, TimeSpan.Zero);
+        var clock = new ObservableFakeTimeProvider(startUtc);
+        var recorder = new FakeSweepRecorder();
+        var logger = new CapturingLogger<CohortRetentionWorker>();
+        var tenantSource = new FakeTenantSource([new TenantContext(_tenantOneId)]);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IRetentionTenantSource>(tenantSource);
+        services.AddScoped<ScopeToken>();
+        services.AddScoped<IRetentionSweep>(sp => new ScopedFakeSweep(
+            recorder,
+            sp.GetRequiredService<ScopeToken>().Id
+        ));
+
+        await using var provider = services.BuildServiceProvider();
+        provider.GetService<IRetentionExecutionScope>().Should().BeNull();
+
+        var worker = new CohortRetentionWorker(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            BuildOptions(TenancyMode.MultiTenant, "0 3 * * *", "UTC"),
+            clock,
+            logger
+        );
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await clock.WaitForTimerRegistrationAsync(1, _timeout);
+            clock.Advance(TimeSpan.FromMinutes(6));
+
+            var call0 = await recorder.WaitForCallAsync(0, _timeout);
+            var timersBeforeRelease = clock.TimerRegistrations;
+            call0.Release.TrySetResult(EmptyResult(startUtc));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeRelease + 1, _timeout);
+
+            call0
+                .Request.Should()
+                .BeOfType<RetentionSweepRequest.TenantedRequest>()
+                .Which.Tenant.Id.Should()
+                .Be(_tenantOneId);
+            tenantSource.CallCount.Should().Be(1);
+            logger.Entries.Should().BeEmpty();
+        }
+        finally
+        {
+            recorder.ReleasePending(EmptyResult(clock.GetUtcNow()));
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
     private static async Task AssertDstPairAsync(
         DateTimeOffset startUtc,
         DateTimeOffset firstExpectedUtc,
@@ -1186,6 +1295,51 @@ public sealed class CohortRetentionWorkerTests
         {
             var current = _index < responses.Count ? responses[_index++] : [];
             return Task.FromResult(current);
+        }
+    }
+
+    private sealed class AmbientExecutionScope(RecordingExecutionScope recorder)
+        : IRetentionExecutionScope
+    {
+        private readonly AsyncLocal<RetentionExecutionContext?> _current = new();
+
+        public RetentionExecutionContext? Current => _current.Value;
+
+        public Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        ) =>
+            recorder.RunAsync(
+                context,
+                async () =>
+                {
+                    var previous = _current.Value;
+                    _current.Value = context;
+                    try
+                    {
+                        await work().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _current.Value = previous;
+                    }
+                },
+                cancellationToken
+            );
+    }
+
+    private sealed class ScopeObservingTenantSource(
+        IReadOnlyList<TenantContext> tenants,
+        Action onGetTenants
+    ) : IRetentionTenantSource
+    {
+        public Task<IReadOnlyList<TenantContext>> GetTenantsAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            onGetTenants();
+            return Task.FromResult(tenants);
         }
     }
 

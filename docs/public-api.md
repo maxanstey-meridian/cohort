@@ -34,7 +34,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `AnonymiseFactoryExecutionMode` | `Cohort.Application` | `Static`, `PerRow`, `PerRowWithOriginalValue` | `sweep-strategies` |
 | `PlaceHoldOutcome` | `Cohort.Application` | `Placed`, `RowNotFound`, `HoldIdInUse` | `holds` |
 | `HostDeleteOutcome` | `Cohort.Application` | `Executed`, `Protected` | `host-delete` |
-| `RetentionSystemWork` | `Cohort.Application` | `Readiness`, `TenantlessPass` | `runtime` |
+| `RetentionSystemWork` | `Cohort.Application` | `Readiness`, `TenantlessPass`, `TenantEnumeration` | `runtime` |
 | `ErasureTransaction` | `Cohort.Application` | `Owned`, `Caller` | `erasure` |
 | `TenancyMode` | `Cohort.Hosting` | `Unconfigured`, `SingleTenant`, `MultiTenant` | `readiness` |
 
@@ -42,7 +42,8 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 
 | Port | Members | Owning Slice |
 |---|---|---|
-| `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, TenantContext? tenant = null, CancellationToken cancellationToken = default)` | `holds` |
+| `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, TenantContext? tenant = null, CancellationToken cancellationToken = default)`<br>`Task<IReadOnlyList<RetentionHold>> ListActiveAsync(RetainedRow row, CancellationToken cancellationToken = default)` | `holds` |
+| `IRetentionReadiness` | `Task EnsureReadyAsync(CancellationToken cancellationToken = default)` | `readiness` |
 | `IRetentionSweep` | `Task<RetentionSweepResult> ExecuteAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionPreview` | `Task<RetentionPreviewResult> PreviewSweepAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)`<br>`Task<RetentionPreviewResult> PreviewErasureAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionRuleProvider` | `Task<RetentionRule?> ResolveAsync(RetentionResolutionContext context, CancellationToken cancellationToken = default)` | `sweep-purge` |
@@ -86,6 +87,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `RetentionEntityIds` | `public static class RetentionEntityIds` → `public static Guid Of<TEntity>()` | `readiness` |
 | `HoldGuard` | `public static class HoldGuard` → `public const string SqlState = "CH001"` | `holds` |
 | `PlaceHoldRequest` | `public sealed record PlaceHoldRequest(Guid HoldId, RetainedRow Row, string Reason, DateTimeOffset? ExpiresAt = null)` | `holds` |
+| `RetentionHold` | `public sealed record RetentionHold(Guid HoldId, RetainedRow Row, string Reason, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt)` | `holds` |
 | `TenantContext` | `public sealed record TenantContext(Guid id, string? jurisdiction = null, IReadOnlyDictionary<string, string>? tags = null)` with get-only `Guid Id`, `string? Jurisdiction`, `IReadOnlyDictionary<string, string> Tags` (empty when `tags` is null) | `sweep-purge` |
 | `RetentionPeriod` | `public sealed record RetentionPeriod(int Years, int Months, int Days)` with static `Zero`, `FromDays(int)`, `FromMonths(int)`, `FromYears(int)` | `sweep-purge` |
 | `RetentionResolutionContext` | `public sealed record RetentionResolutionContext(string Category, TenantContext? Tenant, DateTimeOffset Now)` | `sweep-purge` |

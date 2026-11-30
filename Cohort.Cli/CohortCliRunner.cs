@@ -446,7 +446,11 @@ internal static class CohortCliRunner
 
         if (!input.Apply)
         {
-            stdout.WriteLine(DryRunCompleteMessage);
+            if (!hasErrors)
+            {
+                stdout.WriteLine(DryRunCompleteMessage);
+            }
+
             return hasErrors ? 1 : 0;
         }
 
@@ -678,7 +682,11 @@ internal static class CohortCliRunner
 
         if (!input.Apply)
         {
-            stdout.WriteLine(DryRunCompleteMessage);
+            if (!hasErrors)
+            {
+                stdout.WriteLine(DryRunCompleteMessage);
+            }
+
             return hasErrors ? 1 : 0;
         }
 
@@ -808,10 +816,22 @@ internal static class CohortCliRunner
                 );
             }
 
-            var tenants = await tenantSource
-                .GetTenantsAsync(cancellationToken)
-                .ConfigureAwait(false)
-                ?? [];
+            var executionScope = scope.ServiceProvider.GetService<IRetentionExecutionScope>()
+                ?? RetentionExecutionScope.Unisolated;
+            IReadOnlyList<TenantContext> tenants = [];
+            await executionScope
+                .RunAsync(
+                    new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration),
+                    async () =>
+                    {
+                        tenants = await tenantSource
+                            .GetTenantsAsync(cancellationToken)
+                            .ConfigureAwait(false)
+                            ?? [];
+                    },
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
             TenantContext? matched = null;
             foreach (var candidate in tenants)
             {
@@ -890,8 +910,23 @@ internal static class CohortCliRunner
                 return null;
             }
 
-            return await tenantSource.GetTenantsAsync(cancellationToken).ConfigureAwait(false)
-                ?? [];
+            var executionScope = scope.ServiceProvider.GetService<IRetentionExecutionScope>()
+                ?? RetentionExecutionScope.Unisolated;
+            IReadOnlyList<TenantContext> tenants = [];
+            await executionScope
+                .RunAsync(
+                    new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration),
+                    async () =>
+                    {
+                        tenants = await tenantSource
+                            .GetTenantsAsync(cancellationToken)
+                            .ConfigureAwait(false)
+                            ?? [];
+                    },
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            return tenants;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

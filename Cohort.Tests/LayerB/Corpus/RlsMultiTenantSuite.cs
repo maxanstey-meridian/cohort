@@ -1,16 +1,22 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Globalization;
 using Cohort.Application;
+using Cohort.Cli;
 using Cohort.Domain;
 using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Judge;
 using Cohort.Tests.Support.Postgres;
+using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Time.Testing;
+using Npgsql;
 using Xunit;
 
 namespace Cohort.Tests.LayerB.Corpus;
@@ -25,6 +31,11 @@ public sealed class RlsMultiTenantTemplateFixture(PostgresContainerFixture postg
 
     protected override string TemplateDdl { get; } =
         """
+            CREATE TABLE public.tenants (
+                id uuid NOT NULL,
+                CONSTRAINT pk_tenants PRIMARY KEY (id)
+            );
+
             CREATE TABLE public.cases (
                 id uuid NOT NULL,
                 organisation_id uuid NOT NULL,
@@ -121,10 +132,22 @@ public sealed class RlsMultiTenantTemplateFixture(PostgresContainerFixture postg
                 FOR EACH ROW
                 EXECUTE FUNCTION public.reject_history_rewrite();
 
+            ALTER TABLE public.tenants ENABLE ROW LEVEL SECURITY;
             ALTER TABLE public.cases ENABLE ROW LEVEL SECURITY;
             ALTER TABLE public.case_notes ENABLE ROW LEVEL SECURITY;
             ALTER TABLE public.payment_records ENABLE ROW LEVEL SECURITY;
             ALTER TABLE public.system_audit_entries ENABLE ROW LEVEL SECURITY;
+
+            CREATE POLICY tenants_tenant_isolation ON public.tenants
+                FOR SELECT TO cohort_app_tenant
+                USING (id = NULLIF(current_setting('app.current_organisation_id', true), '')::uuid);
+
+            CREATE POLICY tenants_system_read ON public.tenants
+                FOR SELECT TO cohort_app_system
+                USING (true);
+
+            GRANT SELECT ON public.tenants TO cohort_app_tenant, cohort_app_system;
+            GRANT INSERT, DELETE ON public.tenants TO cohort_app_system;
 
             CREATE POLICY cases_tenant_isolation ON public.cases
                 FOR ALL TO cohort_app_tenant
@@ -187,8 +210,10 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
     private const string SystemAuditEntryEntityIdText =
         RlsMultiTenantTemplateFixture.SystemAuditEntryEntityIdText;
 
+    private static readonly Guid _caseEntityId = Guid.Parse(CaseEntityIdText);
     private static readonly Guid _paymentRecordEntityId = Guid.Parse(PaymentRecordEntityIdText);
     private static readonly DateTimeOffset _sweepAt = new(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan _workerTimeout = TimeSpan.FromSeconds(15);
 
     [Fact]
     public async Task AnonymiseSweepPassesImmutableHistoryTriggerAsync()
@@ -724,9 +749,376 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
         );
     }
 
+    [Fact]
+    public async Task UnscopedTenantQueryReturnsZeroRowsUnderRlsAsync()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        var orgA = Guid.Parse("c6000000-0000-0000-0000-000000000001");
+        var orgB = Guid.Parse("c6000000-0000-0000-0000-000000000002");
+
+        await SeedTenantsAsync(db, orgA, orgB);
+
+        await using var provider = BuildServiceProvider(db, DefaultRules());
+
+        // Direct unscoped query as cohort_app_tenant (no app.current_organisation_id set)
+        // sees 0 rows.
+        await using (var unscopedScope = provider.CreateAsyncScope())
+        {
+            var tenantSource =
+                unscopedScope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
+            var unscopedTenants = await tenantSource.GetTenantsAsync();
+            unscopedTenants.Should().BeEmpty();
+        }
+
+        // Tenant-scoped query sees only that tenant's own row.
+        var executionScope = provider.GetRequiredService<IRetentionExecutionScope>();
+        IReadOnlyList<TenantContext> tenantScopedTenants = [];
+        await executionScope.RunAsync(new RetentionExecutionContext.Tenant(orgA), async () =>
+        {
+            await using var scope = provider.CreateAsyncScope();
+            var tenantSource = scope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
+            tenantScopedTenants = await tenantSource.GetTenantsAsync();
+        });
+        tenantScopedTenants.Select(t => t.Id).Should().Equal(orgA);
+
+        // System-scoped query (TenantEnumeration) sees all seeded tenants.
+        IReadOnlyList<TenantContext> systemTenants = [];
+        await executionScope.RunAsync(
+            new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration),
+            async () =>
+            {
+                await using var scope = provider.CreateAsyncScope();
+                var tenantSource =
+                    scope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
+                systemTenants = await tenantSource.GetTenantsAsync();
+            }
+        );
+        systemTenants.Select(t => t.Id).Should().BeEquivalentTo([orgA, orgB]);
+    }
+
+    [Fact]
+    public async Task WorkerDiscoversRlsProtectedTenantsAndSweepsEachTenantAsync()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        var orgA = Guid.Parse("c7000000-0000-0000-0000-000000000001");
+        var orgB = Guid.Parse("c7000000-0000-0000-0000-000000000002");
+        var orgADueCaseId = Guid.Parse("c7000000-0000-0000-0000-000000000101");
+        var orgAFreshCaseId = Guid.Parse("c7000000-0000-0000-0000-000000000102");
+        var orgBDueCaseId = Guid.Parse("c7000000-0000-0000-0000-000000000201");
+        var orgBFreshCaseId = Guid.Parse("c7000000-0000-0000-0000-000000000202");
+        var personA = Guid.Parse("c7000000-0000-0000-0000-000000000301");
+        var personB = Guid.Parse("c7000000-0000-0000-0000-000000000302");
+
+        await SeedTenantsAsync(db, orgA, orgB);
+
+        var clock = new ObservableFakeTimeProvider(_sweepAt.AddMinutes(-5));
+        await using var provider = BuildServiceProvider(
+            db,
+            DefaultRules(casesRule: new(RetentionPeriod.FromDays(90), RetentionStrategy.Purge)),
+            timeProvider: clock,
+            configureCohort: options => options.Schedule("0 0 * * *").TimeZone("UTC"),
+            configureServices: services => services.AddCohortWorker()
+        );
+
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.AddRange(
+                new CaseEntity
+                {
+                    Id = orgADueCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "WORKER-A-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                },
+                new CaseEntity
+                {
+                    Id = orgAFreshCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "WORKER-A-FRESH",
+                    ClosedAt = _sweepAt.AddDays(-10),
+                }
+            );
+        });
+
+        await SeedTenantAsync(provider, orgB, context =>
+        {
+            context.Cases.AddRange(
+                new CaseEntity
+                {
+                    Id = orgBDueCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "WORKER-B-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                },
+                new CaseEntity
+                {
+                    Id = orgBFreshCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "WORKER-B-FRESH",
+                    ClosedAt = _sweepAt.AddDays(-10),
+                }
+            );
+        });
+
+        var worker = provider.GetServices<IHostedService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await clock.WaitForTimerRegistrationAsync(1, _workerTimeout);
+            var timersBeforeTick = clock.TimerRegistrations;
+            clock.Advance(TimeSpan.FromMinutes(6));
+            await clock.WaitForTimerRegistrationAsync(timersBeforeTick + 1, _workerTimeout);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        var rlsScope = provider.GetRequiredService<PostgresRlsExecutionScope>();
+        rlsScope
+            .ObservedContexts.Should()
+            .Contain(new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration));
+        rlsScope.ObservedContexts.Should().Contain(new RetentionExecutionContext.Tenant(orgA));
+        rlsScope.ObservedContexts.Should().Contain(new RetentionExecutionContext.Tenant(orgB));
+
+        var tableJudge = new TablePostStateJudge(db.AdminConnectionString);
+        LayerBExecutionHelper.EnsureJudgeMatch(
+            await tableJudge.VerifyAsync(
+                SchemaName,
+                "cases",
+                [
+                    RowExpectation.Purged(IdKey(orgADueCaseId)),
+                    RowExpectation.Present(
+                        IdKey(orgAFreshCaseId),
+                        TestSqlHelpers.Columns(
+                            ("organisation_id", orgA),
+                            ("reference", "WORKER-A-FRESH")
+                        )
+                    ),
+                    RowExpectation.Purged(IdKey(orgBDueCaseId)),
+                    RowExpectation.Present(
+                        IdKey(orgBFreshCaseId),
+                        TestSqlHelpers.Columns(
+                            ("organisation_id", orgB),
+                            ("reference", "WORKER-B-FRESH")
+                        )
+                    ),
+                ],
+                strictRowCount: true
+            ),
+            "cases post-worker multi-tenant sweep under RLS"
+        );
+    }
+
+    [Fact]
+    public async Task CliDryRunDiscoversRlsProtectedTenantsWithoutAllowUnlistedTenantAsync()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        var orgA = Guid.Parse("c8000000-0000-0000-0000-000000000001");
+        var orgB = Guid.Parse("c8000000-0000-0000-0000-000000000002");
+        var orgADueCaseId = Guid.Parse("c8000000-0000-0000-0000-000000000101");
+        var orgBDueCaseId = Guid.Parse("c8000000-0000-0000-0000-000000000201");
+        var personA = Guid.Parse("c8000000-0000-0000-0000-000000000301");
+        var personB = Guid.Parse("c8000000-0000-0000-0000-000000000302");
+
+        await SeedTenantsAsync(db, orgA, orgB);
+
+        await using var provider = BuildServiceProvider(
+            db,
+            DefaultRules(casesRule: new(RetentionPeriod.FromDays(90), RetentionStrategy.Purge))
+        );
+
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.Add(
+                new CaseEntity
+                {
+                    Id = orgADueCaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "CLI-A-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                }
+            );
+        });
+
+        await SeedTenantAsync(provider, orgB, context =>
+        {
+            context.Cases.Add(
+                new CaseEntity
+                {
+                    Id = orgBDueCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "CLI-B-DUE",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                }
+            );
+        });
+
+        var host = new CliTestHost(provider);
+        var rlsScope = provider.GetRequiredService<PostgresRlsExecutionScope>();
+
+        // 1. cohort dry-run --all-tenants
+        var allTenantsStdout = new StringWriter(CultureInfo.InvariantCulture);
+        var allTenantsStderr = new StringWriter(CultureInfo.InvariantCulture);
+        var previousExitCode = Environment.ExitCode;
+        try
+        {
+            Environment.ExitCode = 0;
+            var handled = await host.TryRunCohortCliAsync(
+                ["cohort", "dry-run", "--all-tenants"],
+                allTenantsStdout,
+                allTenantsStderr,
+                new StringReader(string.Empty)
+            );
+
+            handled.Should().BeTrue();
+            Environment.ExitCode.Should().Be(0);
+            allTenantsStderr.ToString().Should().BeEmpty();
+            allTenantsStdout.ToString().Should().Contain(orgA.ToString());
+            allTenantsStdout.ToString().Should().Contain(orgB.ToString());
+            allTenantsStdout.ToString().Should().Contain("Dry run complete");
+        }
+        finally
+        {
+            Environment.ExitCode = previousExitCode;
+        }
+
+        // 2. cohort dry-run --tenant <id> (without --allow-unlisted-tenant)
+        var singleTenantStdout = new StringWriter(CultureInfo.InvariantCulture);
+        var singleTenantStderr = new StringWriter(CultureInfo.InvariantCulture);
+        previousExitCode = Environment.ExitCode;
+        try
+        {
+            Environment.ExitCode = 0;
+            var handled = await host.TryRunCohortCliAsync(
+                ["cohort", "dry-run", "--tenant", orgA.ToString()],
+                singleTenantStdout,
+                singleTenantStderr,
+                new StringReader(string.Empty)
+            );
+
+            handled.Should().BeTrue();
+            Environment.ExitCode.Should().Be(0);
+            singleTenantStderr.ToString().Should().BeEmpty();
+            singleTenantStdout.ToString().Should().Contain("CaseEntity");
+            singleTenantStdout.ToString().Should().Contain("rls-cases");
+            singleTenantStdout.ToString().Should().Contain("|           1 |");
+            singleTenantStdout.ToString().Should().Contain("Dry run complete");
+        }
+        finally
+        {
+            Environment.ExitCode = previousExitCode;
+        }
+
+        rlsScope
+            .ObservedContexts.Count(c =>
+                c.Equals(
+                    new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration)
+                )
+            )
+            .Should()
+            .BeGreaterThanOrEqualTo(2);
+    }
+
+    [Fact]
+    public async Task ListActiveHoldsIsolatesTenantsUnderRlsAsync()
+    {
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        var orgA = Guid.Parse("c9000000-0000-0000-0000-000000000001");
+        var orgB = Guid.Parse("c9000000-0000-0000-0000-000000000002");
+        var orgACaseId = Guid.Parse("c9000000-0000-0000-0000-000000000101");
+        var orgBCaseId = Guid.Parse("c9000000-0000-0000-0000-000000000201");
+        var personA = Guid.Parse("c9000000-0000-0000-0000-000000000301");
+        var personB = Guid.Parse("c9000000-0000-0000-0000-000000000302");
+        var holdAId = Guid.Parse("c9000000-0000-0000-0000-000000000401");
+        var holdBId = Guid.Parse("c9000000-0000-0000-0000-000000000402");
+
+        await using var provider = BuildServiceProvider(db, DefaultRules());
+
+        await SeedTenantAsync(provider, orgA, context =>
+        {
+            context.Cases.Add(
+                new CaseEntity
+                {
+                    Id = orgACaseId,
+                    OrganisationId = orgA,
+                    PersonId = personA,
+                    Reference = "HOLD-A-001",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                }
+            );
+        });
+
+        await SeedTenantAsync(provider, orgB, context =>
+        {
+            context.Cases.Add(
+                new CaseEntity
+                {
+                    Id = orgBCaseId,
+                    OrganisationId = orgB,
+                    PersonId = personB,
+                    Reference = "HOLD-B-001",
+                    ClosedAt = _sweepAt.AddDays(-120),
+                }
+            );
+        });
+
+        await using var scope = provider.CreateAsyncScope();
+        var holds = scope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+
+        var orgARow = RetainedRow.ForKey(_caseEntityId, orgA, orgACaseId);
+        var orgBRow = RetainedRow.ForKey(_caseEntityId, orgB, orgBCaseId);
+
+        (await holds.PlaceAsync(new PlaceHoldRequest(holdAId, orgARow, "Tenant A litigation hold")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        (await holds.PlaceAsync(new PlaceHoldRequest(holdBId, orgBRow, "Tenant B litigation hold")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // Tenant A sees its own active hold and cannot see Tenant B's hold.
+        var tenantAHolds = await holds.ListActiveAsync(orgARow);
+        tenantAHolds.Should().ContainSingle();
+        tenantAHolds[0].HoldId.Should().Be(holdAId);
+        tenantAHolds[0].Reason.Should().Be("Tenant A litigation hold");
+        tenantAHolds[0].Row.Should().Be(orgARow);
+        tenantAHolds[0].CreatedAt.Should().Be(_sweepAt);
+        tenantAHolds[0].ExpiresAt.Should().BeNull();
+
+        var tenantALookingAtB = await holds.ListActiveAsync(
+            RetainedRow.ForKey(_caseEntityId, orgA, orgBCaseId)
+        );
+        tenantALookingAtB.Should().BeEmpty();
+
+        // Tenant B sees its own active hold and cannot see Tenant A's hold.
+        var tenantBHolds = await holds.ListActiveAsync(orgBRow);
+        tenantBHolds.Should().ContainSingle();
+        tenantBHolds[0].HoldId.Should().Be(holdBId);
+        tenantBHolds[0].Reason.Should().Be("Tenant B litigation hold");
+
+        var tenantBLookingAtA = await holds.ListActiveAsync(
+            RetainedRow.ForKey(_caseEntityId, orgB, orgACaseId)
+        );
+        tenantBLookingAtA.Should().BeEmpty();
+    }
+
     private static ServiceProvider BuildServiceProvider(
         TestPostgresDatabase database,
-        IReadOnlyDictionary<string, RetentionRule?> rules
+        IReadOnlyDictionary<string, RetentionRule?> rules,
+        TimeProvider? timeProvider = null,
+        Action<CohortOptionsBuilder>? configureCohort = null,
+        Action<IServiceCollection>? configureServices = null
     )
     {
         var rlsScope = new PostgresRlsExecutionScope(
@@ -736,16 +1128,20 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
         var interceptor = new RlsSessionConnectionInterceptor(rlsScope);
 
         var services = new ServiceCollection();
-        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_sweepAt));
+        services.AddSingleton<TimeProvider>(timeProvider ?? new FakeTimeProvider(_sweepAt));
         services.AddSingleton(rlsScope);
         services.AddSingleton<IRetentionExecutionScope>(rlsScope);
         services.AddSingleton<IRetentionRuleProvider>(new StaticRuleProvider(rules));
+        services.AddScoped<IRetentionTenantSource, EfRlsTenantSource>();
         services.AddDbContext<RlsMultiTenantDbContext>(options =>
             options.UseNpgsql(database.TenantRoleConnectionString).AddInterceptors(interceptor)
         );
         services.AddCohort<RlsMultiTenantDbContext>(options =>
-            options.MultiTenant("OrganisationId").Anonymise("AnonymisedAt")
-        );
+        {
+            options.MultiTenant("OrganisationId").Anonymise("AnonymisedAt");
+            configureCohort?.Invoke(options);
+        });
+        configureServices?.Invoke(services);
         return services.BuildServiceProvider();
     }
 
@@ -802,6 +1198,24 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
             ),
         ];
 
+    private static async Task SeedTenantsAsync(
+        TestPostgresDatabase database,
+        params Guid[] tenantIds
+    )
+    {
+        await using var connection = new NpgsqlConnection(database.AdminConnectionString);
+        await connection.OpenAsync();
+        foreach (var tenantId in tenantIds)
+        {
+            await using var command = new NpgsqlCommand(
+                "INSERT INTO public.tenants (id) VALUES (@id);",
+                connection
+            );
+            command.Parameters.AddWithValue("id", tenantId);
+            await command.ExecuteNonQueryAsync();
+        }
+    }
+
     private static Task SeedTenantAsync(
         ServiceProvider provider,
         Guid organisationId,
@@ -834,6 +1248,9 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
     ) : IRetentionExecutionScope
     {
         private readonly AsyncLocal<ActiveRlsSession?> _current = new();
+        private readonly ConcurrentQueue<RetentionExecutionContext> _observedContexts = new();
+
+        public IReadOnlyCollection<RetentionExecutionContext> ObservedContexts => _observedContexts;
 
         public string ActiveConnectionString =>
             _current.Value?.ConnectionString ?? tenantRoleConnectionString;
@@ -849,6 +1266,7 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
             ArgumentNullException.ThrowIfNull(context);
             ArgumentNullException.ThrowIfNull(work);
 
+            _observedContexts.Enqueue(context);
             var previous = _current.Value;
             _current.Value = context switch
             {
@@ -998,9 +1416,37 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
         }
     }
 
+    private sealed class EfRlsTenantSource(RlsMultiTenantDbContext context) : IRetentionTenantSource
+    {
+        public async Task<IReadOnlyList<TenantContext>> GetTenantsAsync(
+            CancellationToken cancellationToken = default
+        )
+        {
+            var ids = await context
+                .Tenants.AsNoTracking()
+                .OrderBy(t => t.Id)
+                .Select(t => t.Id)
+                .ToListAsync(cancellationToken);
+            return ids.Select(id => new TenantContext(id)).ToList();
+        }
+    }
+
+    private sealed class CliTestHost(IServiceProvider services) : IHost
+    {
+        public IServiceProvider Services => services;
+
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public void Dispose() { }
+    }
+
     private sealed class RlsMultiTenantDbContext(DbContextOptions<RlsMultiTenantDbContext> options)
         : DbContext(options)
     {
+        public DbSet<TenantEntity> Tenants => Set<TenantEntity>();
+
         public DbSet<CaseEntity> Cases => Set<CaseEntity>();
 
         public DbSet<CaseNoteEntity> CaseNotes => Set<CaseNoteEntity>();
@@ -1011,6 +1457,13 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
+            modelBuilder.Entity<TenantEntity>(entity =>
+            {
+                entity.ToTable("tenants", SchemaName);
+                entity.HasKey(e => e.Id);
+                entity.Property(e => e.Id).HasColumnName("id");
+            });
+
             modelBuilder.Entity<CaseEntity>(entity =>
             {
                 entity.ToTable("cases", SchemaName);
@@ -1081,6 +1534,12 @@ public sealed class RlsMultiTenantSuite(RlsMultiTenantTemplateFixture fixture)
 
             modelBuilder.ConfigureCohortTables();
         }
+    }
+
+    [ExemptFromRetention("Tenant registry table")]
+    private sealed class TenantEntity
+    {
+        public Guid Id { get; set; }
     }
 
     [Retain("rls-cases", nameof(ClosedAt))]

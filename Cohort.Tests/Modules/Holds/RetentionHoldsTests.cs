@@ -2012,6 +2012,363 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task ListActiveAsync_in_single_tenant_mode_returns_active_holds_empty_when_none_rejects_tenant_and_uses_tenantless_scope()
+    {
+        var recordedContexts = new List<RetentionExecutionContext>();
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(
+            o => o.SingleTenant(),
+            timeProvider: clock,
+            extraRegistrations: s =>
+                s.AddScoped<IRetentionExecutionScope>(_ => new RecordingExecutionScope(
+                    recordedContexts
+                ))
+        );
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var row = RetainedRow.ForKey(_tenantedEntityId, null, 1);
+
+        var empty = await host.Holds.ListActiveAsync(row);
+        empty.Should().BeEmpty();
+
+        var holdId = Guid.NewGuid();
+        var expiresAt = _baseTime.AddDays(7);
+        (
+            await host.Holds.PlaceAsync(
+                new PlaceHoldRequest(holdId, row, "litigation hold", expiresAt)
+            )
+        )
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        recordedContexts.Clear();
+        var active = await host.Holds.ListActiveAsync(row);
+        active.Should().ContainSingle();
+        active[0]
+            .Should()
+            .Be(new RetentionHold(holdId, row, "litigation hold", _baseTime, expiresAt));
+        recordedContexts
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+
+        var wrongTenantAct = () =>
+            host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantedEntityId, _tenantA, 1));
+        await wrongTenantAct.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task ListActiveAsync_in_multi_tenant_mode_enforces_tenant_isolation_validates_tenant_and_uses_tenant_scope()
+    {
+        var recordedContexts = new List<RetentionExecutionContext>();
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(
+            o => o.MultiTenant("TenantId"),
+            timeProvider: clock,
+            extraRegistrations: s =>
+                s.AddScoped<IRetentionExecutionScope>(_ => new RecordingExecutionScope(
+                    recordedContexts
+                ))
+        );
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+        await SeedTenantedItemAsync(host.Context, 2, _tenantB);
+
+        var rowA = RetainedRow.ForKey(_tenantedEntityId, _tenantA, 1);
+        var rowB = RetainedRow.ForKey(_tenantedEntityId, _tenantB, 2);
+
+        var holdA = Guid.NewGuid();
+        var holdB = Guid.NewGuid();
+        (await host.Holds.PlaceAsync(new PlaceHoldRequest(holdA, rowA, "tenant A hold")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (await host.Holds.PlaceAsync(new PlaceHoldRequest(holdB, rowB, "tenant B hold")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // Insert a hold row for tenant B with row A's key directly to prove tenant_id predicate
+        // enforces isolation even when entity_id and record_key collide across tenants.
+        await using (var conn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                INSERT INTO public.retention_holds
+                    (hold_id, entity_id, record_key, tenant_id, reason, created_at)
+                VALUES
+                    (@holdId, @entityId, '1', @tenantId, 'cross-tenant collision', @createdAt);
+                """,
+                conn
+            );
+            cmd.Parameters.AddWithValue("holdId", Guid.NewGuid());
+            cmd.Parameters.AddWithValue("entityId", _tenantedEntityId);
+            cmd.Parameters.AddWithValue("tenantId", _tenantB);
+            cmd.Parameters.AddWithValue("createdAt", _baseTime);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        recordedContexts.Clear();
+        var tenantAHolds = await host.Holds.ListActiveAsync(rowA);
+        tenantAHolds.Should().ContainSingle();
+        tenantAHolds[0]
+            .Should()
+            .Be(new RetentionHold(holdA, rowA, "tenant A hold", _baseTime, null));
+        recordedContexts
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.Tenant(_tenantA));
+
+        // Tenant A cannot see Tenant B's hold on row 2.
+        var crossTenantLookup = await host.Holds.ListActiveAsync(
+            RetainedRow.ForKey(_tenantedEntityId, _tenantA, 2)
+        );
+        crossTenantLookup.Should().BeEmpty();
+
+        var nullTenantAct = () =>
+            host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantedEntityId, null, 1));
+        await nullTenantAct.Should().ThrowAsync<ArgumentException>();
+
+        var emptyTenantAct = () =>
+            host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantedEntityId, Guid.Empty, 1));
+        await emptyTenantAct.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task ListActiveAsync_for_tenantless_entity_in_multi_tenant_mode_uses_tenantless_scope_and_rejects_tenant()
+    {
+        var recordedContexts = new List<RetentionExecutionContext>();
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(
+            o => o.MultiTenant("TenantId"),
+            timeProvider: clock,
+            extraRegistrations: s =>
+                s.AddScoped<IRetentionExecutionScope>(_ => new RecordingExecutionScope(
+                    recordedContexts
+                ))
+        );
+        host.Context.Set<TenantlessHoldItem>()
+            .Add(new TenantlessHoldItem { Id = 1, CreatedAt = _baseTime });
+        await host.Context.SaveChangesAsync();
+
+        var row = RetainedRow.ForKey(_tenantlessEntityId, null, 1);
+        var holdId = Guid.NewGuid();
+        (await host.Holds.PlaceAsync(new PlaceHoldRequest(holdId, row, "tenantless hold")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        // Insert a hold row with a non-null tenant_id for the same key to verify tenant_id IS NULL.
+        await using (var conn = new NpgsqlConnection(host.Database.AdminConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                """
+                INSERT INTO public.retention_holds
+                    (hold_id, entity_id, record_key, tenant_id, reason, created_at)
+                VALUES
+                    (@holdId, @entityId, '1', @tenantId, 'stray tenanted hold', @createdAt);
+                """,
+                conn
+            );
+            cmd.Parameters.AddWithValue("holdId", Guid.NewGuid());
+            cmd.Parameters.AddWithValue("entityId", _tenantlessEntityId);
+            cmd.Parameters.AddWithValue("tenantId", _tenantA);
+            cmd.Parameters.AddWithValue("createdAt", _baseTime);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        recordedContexts.Clear();
+        var active = await host.Holds.ListActiveAsync(row);
+        active.Should().ContainSingle();
+        active[0].Should().Be(new RetentionHold(holdId, row, "tenantless hold", _baseTime, null));
+        recordedContexts
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .Be(new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass));
+
+        var nonNullTenantAct = () =>
+            host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantlessEntityId, _tenantA, 1));
+        await nonNullTenantAct.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task ListActiveAsync_supports_composite_primary_keys_without_false_matches()
+    {
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(o => o.SingleTenant(), timeProvider: clock);
+        host.Context.Set<CompositeHoldItem>()
+            .AddRange(
+                new CompositeHoldItem
+                {
+                    PartA = new TypedKey("a,b"),
+                    PartB = 1,
+                    CreatedAt = _baseTime,
+                },
+                new CompositeHoldItem
+                {
+                    PartA = new TypedKey("a"),
+                    PartB = 2,
+                    CreatedAt = _baseTime,
+                },
+                new CompositeHoldItem
+                {
+                    PartA = new TypedKey("a,b"),
+                    PartB = 2,
+                    CreatedAt = _baseTime,
+                }
+            );
+        await host.Context.SaveChangesAsync();
+
+        var rowOne = RetainedRow.ForKey(_compositeEntityId, null, new TypedKey("a,b"), 1);
+        var rowTwo = RetainedRow.ForKey(_compositeEntityId, null, new TypedKey("a"), 2);
+        var rowUnheld = RetainedRow.ForKey(_compositeEntityId, null, new TypedKey("a,b"), 2);
+
+        var holdOne = Guid.NewGuid();
+        var holdTwo = Guid.NewGuid();
+        (await host.Holds.PlaceAsync(new PlaceHoldRequest(holdOne, rowOne, "composite one")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+        (await host.Holds.PlaceAsync(new PlaceHoldRequest(holdTwo, rowTwo, "composite two")))
+            .Should()
+            .Be(PlaceHoldOutcome.Placed);
+
+        var activeOne = await host.Holds.ListActiveAsync(rowOne);
+        activeOne.Should().ContainSingle();
+        activeOne[0].HoldId.Should().Be(holdOne);
+        activeOne[0].Row.Should().Be(rowOne);
+
+        var activeTwo = await host.Holds.ListActiveAsync(rowTwo);
+        activeTwo.Should().ContainSingle();
+        activeTwo[0].HoldId.Should().Be(holdTwo);
+
+        (await host.Holds.ListActiveAsync(rowUnheld)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ListActiveAsync_excludes_removed_and_expired_holds_and_orders_deterministically()
+    {
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(o => o.SingleTenant(), timeProvider: clock);
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var row = RetainedRow.ForKey(_tenantedEntityId, null, 1);
+
+        var removedHoldId = Guid.Parse("00000000-0000-0000-0000-000000000010");
+        var expiredBeforeHoldId = Guid.Parse("00000000-0000-0000-0000-000000000011");
+        var expiredExactHoldId = Guid.Parse("00000000-0000-0000-0000-000000000012");
+        var earlierActiveHoldId = Guid.Parse("00000000-0000-0000-0000-000000000099");
+        var tieHoldLowId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        var tieHoldHighId = Guid.Parse("00000000-0000-0000-0000-000000000002");
+
+        await host.Holds.PlaceAsync(new PlaceHoldRequest(removedHoldId, row, "removed"));
+        await host.Holds.RemoveAsync(removedHoldId);
+
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                expiredBeforeHoldId,
+                row,
+                "expired before",
+                _baseTime.AddMinutes(5)
+            )
+        );
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(
+                expiredExactHoldId,
+                row,
+                "expired at boundary",
+                _baseTime.AddMinutes(10)
+            )
+        );
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(earlierActiveHoldId, row, "earlier", _baseTime.AddMinutes(15))
+        );
+
+        // Advance 1 minute and place two holds with the same CreatedAt in reverse HoldId order.
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var tieTime = clock.GetUtcNow();
+        await host.Holds.PlaceAsync(new PlaceHoldRequest(tieHoldHighId, row, "tie high", null));
+        await host.Holds.PlaceAsync(
+            new PlaceHoldRequest(tieHoldLowId, row, "tie low", _baseTime.AddMinutes(20))
+        );
+
+        // Advance to exactly +10 minutes from _baseTime so expiredBefore (< now) and expiredExact
+        // (== now) are excluded while earlier (+15m), tieLow (+20m), and tieHigh (null) remain.
+        clock.Advance(TimeSpan.FromMinutes(9));
+
+        var active = await host.Holds.ListActiveAsync(row);
+        active
+            .Should()
+            .Equal(
+                new RetentionHold(
+                    earlierActiveHoldId,
+                    row,
+                    "earlier",
+                    _baseTime,
+                    _baseTime.AddMinutes(15)
+                ),
+                new RetentionHold(tieHoldLowId, row, "tie low", tieTime, _baseTime.AddMinutes(20)),
+                new RetentionHold(tieHoldHighId, row, "tie high", tieTime, null)
+            );
+    }
+
+    [Fact]
+    public async Task ListActiveAsync_handles_null_row_unknown_entity_wrong_arity_null_key_empty_tpc_and_caller_transaction()
+    {
+        var clock = new FakeTimeProvider(_baseTime);
+        await using var host = await CreateHostAsync(o => o.SingleTenant(), timeProvider: clock);
+        await SeedTenantedItemAsync(host.Context, 1, _tenantA);
+
+        var nullRowAct = () => host.Holds.ListActiveAsync(null!);
+        await nullRowAct.Should().ThrowAsync<ArgumentNullException>();
+
+        (await host.Holds.ListActiveAsync(RetainedRow.ForKey(Guid.NewGuid(), null, 1)))
+            .Should()
+            .BeEmpty();
+        (await host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantedEntityId, null, 1, 2)))
+            .Should()
+            .BeEmpty();
+        (await host.Holds.ListActiveAsync(RetainedRow.ForKey(_tenantedEntityId, null, [null!])))
+            .Should()
+            .BeEmpty();
+
+        // Enlists in caller transaction without opening a write transaction.
+        var row = RetainedRow.ForKey(_tenantedEntityId, null, 1);
+        var txHoldId = Guid.NewGuid();
+        await using (var tx = await host.Context.Database.BeginTransactionAsync())
+        {
+            (await host.Holds.PlaceAsync(new PlaceHoldRequest(txHoldId, row, "in caller tx")))
+                .Should()
+                .Be(PlaceHoldOutcome.Placed);
+
+            var visibleInTx = await host.Holds.ListActiveAsync(row);
+            visibleInTx.Should().ContainSingle().Which.HoldId.Should().Be(txHoldId);
+
+            await tx.RollbackAsync();
+        }
+
+        (await host.Holds.ListActiveAsync(row)).Should().BeEmpty();
+
+        // Empty PhysicalTables (abstract TPC base whose subtypes are separately retained) returns
+        // an empty list.
+        await using var tpcDb = await fixture.CreateDatabaseAsync();
+        var tpcServices = new ServiceCollection();
+        tpcServices.AddDbContext<TpcEmptyHoldsTestDbContext>(o =>
+            o.UseNpgsql(tpcDb.MigratorConnectionString)
+        );
+        tpcServices.AddCohort<TpcEmptyHoldsTestDbContext>(o => o.MultiTenant("TenantId"));
+        await using var tpcProvider = tpcServices.BuildServiceProvider();
+        await using var tpcScope = tpcProvider.CreateAsyncScope();
+        var tpcContext = tpcScope.ServiceProvider.GetRequiredService<TpcEmptyHoldsTestDbContext>();
+        await tpcContext.Database.EnsureCreatedAsync();
+
+        var tpcHolds = tpcScope.ServiceProvider.GetRequiredService<IRetentionHolds>();
+        (await tpcHolds.ListActiveAsync(RetainedRow.ForKey(_tpcEmptyBaseEntityId, _tenantA, 1)))
+            .Should()
+            .BeEmpty();
+    }
+
     private async Task<HoldsTestHost> CreateHostAsync(
         Action<CohortOptionsBuilder> configureOptions,
         TimeProvider? timeProvider = null,
@@ -2081,6 +2438,14 @@ public sealed class RetentionHoldsTests(PostgresContainerFixture fixture)
             Guid holdId,
             Guid? tenantId,
             DateTimeOffset removedAt,
+            CancellationToken cancellationToken = default
+        ) => throw new NotImplementedException();
+
+        public Task<IReadOnlyList<RetentionHold>> ListActiveAsync(
+            string cohortSchema,
+            RetainedEntityMetadata entity,
+            RetainedRow row,
+            DateTimeOffset now,
             CancellationToken cancellationToken = default
         ) => throw new NotImplementedException();
     }

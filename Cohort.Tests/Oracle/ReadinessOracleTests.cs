@@ -266,6 +266,7 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .Should()
             .BeSameAs(RetentionExecutionScope.Unisolated);
         scope.ServiceProvider.GetRequiredService<IRetentionHolds>().Should().NotBeNull();
+        scope.ServiceProvider.GetRequiredService<IRetentionReadiness>().Should().NotBeNull();
         scope.ServiceProvider.GetRequiredService<IRetentionSweep>().Should().NotBeNull();
         scope.ServiceProvider.GetRequiredService<IHostDeleteGuard>().Should().NotBeNull();
         scope.ServiceProvider.GetRequiredService<IRetentionErasure>().Should().NotBeNull();
@@ -937,6 +938,12 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
                 "IRetentionPreview",
                 "ruling-api-baseline must include IRetentionPreview in the baseline API"
             );
+        includedClause
+            .Should()
+            .Contain(
+                "IRetentionReadiness",
+                "ruling-api-baseline must include IRetentionReadiness in the baseline API"
+            );
         omittedClause
             .Should()
             .NotContain(
@@ -971,15 +978,25 @@ public sealed class ReadinessOracleTests(PostgresContainerFixture fixture)
             .ContainKey("RetentionPreviewResult")
             .WhoseValue.Should()
             .Be("sweep-purge");
+        publicApiSymbols
+            .Should()
+            .ContainKey("IRetentionReadiness")
+            .WhoseValue.Should()
+            .Be("readiness");
+        publicApiSymbols.Should().ContainKey("RetentionHold").WhoseValue.Should().Be("holds");
     }
 
     private static readonly string[] _publicApiFragments =
     [
         "Cohort.Application.IRetentionHolds",
+        "Cohort.Application.IRetentionHolds.ListActiveAsync",
+        "Cohort.Application.IRetentionReadiness",
+        "Cohort.Application.IRetentionReadiness.EnsureReadyAsync",
         "Cohort.Application.PlaceHoldOutcome",
         "Cohort.Application.PlaceHoldOutcome.Placed",
         "Cohort.Application.PlaceHoldOutcome.RowNotFound",
         "Cohort.Application.PlaceHoldOutcome.HoldIdInUse",
+        "Cohort.Domain.RetentionHold",
         "Cohort.Application.IHostDeleteGuard",
         "Cohort.Application.HostDeleteOutcome",
         "Cohort.Application.HostDeleteOutcome.Executed",

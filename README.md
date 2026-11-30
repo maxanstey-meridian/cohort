@@ -19,6 +19,8 @@ It gives you the same outcome as a folder of nightly SQL cleanup jobs, except th
 
 ```sh
 dotnet add package Cohort
+# Optional: host-embedded dry-run and live sweep CLI
+dotnet add package Cohort.Cli
 ```
 
 ## Three steps in
@@ -105,7 +107,7 @@ public sealed class AppRetentionRuleProvider : IRetentionRuleProvider
 }
 ```
 
-`LegalMin` sets a statutory floor that neither sweeps, host deletes, nor erasure may cross. For multi-tenant apps, call `options.MultiTenant("TenantId")` (or mark properties with `[RetentionTenant]` and shared tables with `[RetentionTenantless]`) and register an `IRetentionExecutionScope` if your database uses PostgreSQL Row-Level Security (RLS). Hold-guard triggers install automatically on first readiness check, or explicitly in migrations with `CreateCohortHoldGuard` and `GuardHeldRows`.
+`LegalMin` sets a statutory floor that neither sweeps, host deletes, nor erasure may cross. For multi-tenant apps, call `options.MultiTenant("TenantId")` (or mark properties with `[RetentionTenant]` and shared tables with `[RetentionTenantless]`) and register an `IRetentionExecutionScope` if your database uses PostgreSQL Row-Level Security (RLS). Hold-guard triggers install automatically on first readiness check, explicitly in migrations with `CreateCohortHoldGuard` and `GuardHeldRows`, or from an owner-role migration job via `IRetentionReadiness.EnsureReadyAsync` (without registering `IRetentionRuleProvider`) so least-privilege runtime roles need zero DDL privileges.
 
 ### 3. Run a sweep
 
@@ -122,7 +124,9 @@ Invoices older than seven calendar years (and past the six-year legal minimum, e
 
 ## Also in the box
 
-- **Legal holds (`IRetentionHolds`):** Place and remove holds by `RetainedRow.ForKey(RetentionEntityIds.Of<Invoice>(), tenantId, invoiceId)`. Active holds block sweeps and are enforced at the database boundary by PostgreSQL triggers that abort `DELETE` and `TRUNCATE` with SQLSTATE `CH001` (`HoldGuard.SqlState`).
+- **Read-only preview (`IRetentionPreview`):** Call `PreviewSweepAsync` or `PreviewErasureAsync` to inspect `WouldAffect`, `HeldCount`, `CurrentlyBlockedCount`, `SkippedCount`, `NullAnchorCount`, and `RetainedCount` without modifying data, taking row locks, or writing to `retention_runs`. Each `RetentionPreviewResult` includes Cohort-owned `Caveats` explaining snapshot drift and foreign-key chains.
+- **Host-embedded CLI (`Cohort.Cli`):** Call `if (await app.TryRunCohortCliAsync(args)) return;` before `app.RunAsync()` to run `dotnet run -- cohort dry-run` (or `cohort dry-run erasure --kind <kind> --subject <id>`). Preview runs are read-only by default and show Cohort's caveats; pass `--apply` to preview, confirm interactively (or `--yes`), and execute live.
+- **Legal holds (`IRetentionHolds`):** Place, inspect (`ListActiveAsync`), and remove holds by `RetainedRow.ForKey(RetentionEntityIds.Of<Invoice>(), tenantId, invoiceId)`. Active holds block sweeps and are enforced at the database boundary by PostgreSQL triggers that abort `DELETE` and `TRUNCATE` with SQLSTATE `CH001` (`HoldGuard.SqlState`).
 - **Host delete guard (`IHostDeleteGuard`):** Wrap user-initiated deletes in `ExecuteAsync(rows, deleteAction)` to lock the target rows and every cascade-reachable descendant to fixpoint, return `HostDeleteOutcome.Protected` if any target or descendant is held or within `LegalMin`, and enlist in your `DbContext` transaction.
 - **Data-subject erasure (`IRetentionErasure`):** Erase all rows matching an `[ErasureSubject("customer")]` key via `RetentionErasureRequest.Untenanted` or `Tenanted` under `ErasureTransaction.Owned` or `Caller`. Always anonymises entities with anonymise members and purges the rest (never soft-deletes), honours positive `LegalMin` and holds, and writes count-only summaries with zero rows in `retention_run_rows`.
 - **Soft delete, anonymisation, and retirement steps:** Configure `SoftDeleteTimestampOnly`, `SoftDeleteFlagAndTimestamp`, or a custom `ISoftDeleteWriter`; redact columns with `[Anonymise]`, `[AnonymiseWith(typeof(TFactory))]`, `[RetentionAnonymisedAt]`, and `IAnonymiseUpdateHook`; and run in-transaction side effects (such as outbox writes) via `AddRetirementStep<TEntity, TStep>()`.

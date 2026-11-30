@@ -62,7 +62,7 @@
       "slice": "readiness",
       "title": "Lean v2 public API baseline",
       "summary": "Cohort pins a minimal v2 public API and omits speculative operational features.",
-      "rule": "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, IRetentionPreview, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
+      "rule": "The public API includes IRetentionHolds (with closed PlaceHoldOutcome), IRetentionReadiness, IHostDeleteGuard (with HostDeleteOutcome), IRetentionErasure, IRetentionSweep, IRetentionPreview, RetentionStrategy, CohortReadinessException, ConfigureCohortTables, CreateCohortHoldGuard, and GuardHeldRows, and omits DryRun, KillSwitch, IRetentionRunRecovery, HistoryPruningOptions, IRetentionAuditObserver, SweepEvent, and IRetentionRuleProvider.GetCapabilities."
     },
     {
       "id": "ruling-tenancy-config",
@@ -76,7 +76,7 @@
       "slice": "runtime",
       "title": "Database work runs inside IRetentionExecutionScope for RLS isolation",
       "summary": "IRetentionExecutionScope wraps tenant and system database work, defaulting to RetentionExecutionScope.Unisolated.",
-      "rule": "Cohort executes tenant-scoped work inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.Tenant(tenantId) and readiness or tenantless work with RetentionExecutionContext.System(work), defaulting to RetentionExecutionScope.Unisolated when the host registers no custom scope."
+      "rule": "Cohort executes tenant-scoped work inside IRetentionExecutionScope.RunAsync with RetentionExecutionContext.Tenant(tenantId) and readiness, tenantless, or tenant-enumeration work (RetentionSystemWork.Readiness, RetentionSystemWork.TenantlessPass, and RetentionSystemWork.TenantEnumeration) with RetentionExecutionContext.System(work), defaulting to RetentionExecutionScope.Unisolated when the host registers no custom scope."
     },
     {
       "id": "ruling-worker-thin",

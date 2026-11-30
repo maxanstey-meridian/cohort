@@ -495,6 +495,7 @@ public sealed class CohortCliTests
         stderr.Should().Contain($"[tenant '{_tenantOneId}'] Orders preview failed");
         stdout.Should().Contain($"Tenant: {_tenantTwoId}");
         stdout.Should().Contain("SampleRecord");
+        stdout.Should().NotContain("Dry run complete");
     }
 
     [Fact]
@@ -566,11 +567,12 @@ public sealed class CohortCliTests
             tenantSource: tenantSource
         );
 
-        var (rejectedExit, _, rejectedErr) = await RunCliAsync(
+        var (rejectedExit, rejectedOut, rejectedErr) = await RunCliAsync(
             provider,
             ["cohort", "dry-run", "--tenant", _unlistedTenantId.ToString()]
         );
         rejectedExit.Should().Be(1);
+        rejectedOut.Should().NotContain("Dry run complete");
         rejectedErr.Should().Contain(_unlistedTenantId.ToString());
         preview.SweepCalls.Should().BeEmpty();
 
@@ -1061,8 +1063,9 @@ public sealed class CohortCliTests
             var provider = BuildSingleTenantProvider(preview: throwingPreview, sweep: sweep)
         )
         {
-            var (dryExit, _, dryErr) = await RunCliAsync(provider, ["cohort", "dry-run"]);
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(provider, ["cohort", "dry-run"]);
             dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
             dryErr.Should().Contain("Preview failed: preview boom");
 
             var (applyExit, _, applyErr) = await RunCliAsync(
@@ -1088,8 +1091,9 @@ public sealed class CohortCliTests
             var provider = BuildSingleTenantProvider(preview: failingPreview, sweep: sweep)
         )
         {
-            var (dryExit, _, dryErr) = await RunCliAsync(provider, ["cohort", "dry-run"]);
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(provider, ["cohort", "dry-run"]);
             dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
             dryErr.Should().Contain("Invoice preview failed");
 
             var (applyExit, _, applyErr) = await RunCliAsync(
@@ -1103,6 +1107,22 @@ public sealed class CohortCliTests
                 .Contain(
                     "Preview reported errors; aborting live execution. No rows were modified."
                 );
+            sweep.Calls.Should().BeEmpty();
+        }
+
+        var readinessFailingPreview = new FakeRetentionPreview
+        {
+            SweepHandler = (_, _) =>
+                throw new CohortReadinessException(["hold-guard trigger missing on orders"]),
+        };
+        await using (
+            var provider = BuildSingleTenantProvider(preview: readinessFailingPreview, sweep: sweep)
+        )
+        {
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(provider, ["cohort", "dry-run"]);
+            dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
+            dryErr.Should().Contain("hold-guard trigger missing on orders");
             sweep.Calls.Should().BeEmpty();
         }
     }
@@ -1170,6 +1190,39 @@ public sealed class CohortCliTests
                 .Should()
                 .Contain($"Preview failed for tenant '{_tenantOneId}': tenant1 preview crash");
             stdout.Should().Contain($"Tenant: {_tenantTwoId}");
+            stdout.Should().NotContain("Dry run complete");
+        }
+
+        var totalErrorPreview = new FakeRetentionPreview
+        {
+            SweepHandler = (req, _) =>
+            {
+                var tenantId = ((RetentionSweepRequest.TenantedRequest)req).Tenant.Id;
+                throw new InvalidOperationException($"preview crash for {tenantId}");
+            },
+        };
+        await using (
+            var provider = BuildMultiTenantProvider<TenantedOnlyDbContext>(
+                preview: totalErrorPreview,
+                tenantSource: twoTenants
+            )
+        )
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                provider,
+                ["cohort", "dry-run", "--all-tenants"]
+            );
+            exitCode.Should().Be(1);
+            totalErrorPreview.SweepCalls.Should().HaveCount(2);
+            stderr
+                .Should()
+                .Contain(
+                    $"Preview failed for tenant '{_tenantOneId}': preview crash for {_tenantOneId}"
+                )
+                .And.Contain(
+                    $"Preview failed for tenant '{_tenantTwoId}': preview crash for {_tenantTwoId}"
+                );
+            stdout.Should().NotContain("Dry run complete");
         }
 
         var cleanPreview = new FakeRetentionPreview();
@@ -1278,11 +1331,12 @@ public sealed class CohortCliTests
     {
         await using (var noPreview = BuildSingleTenantProvider(preview: null))
         {
-            var (exitCode, _, stderr) = await RunCliAsync(
+            var (exitCode, stdout, stderr) = await RunCliAsync(
                 noPreview,
                 ["cohort", "dry-run", "erasure", "--kind", "user", "--subject", "u-1"]
             );
             exitCode.Should().Be(1);
+            stdout.Should().NotContain("Dry run complete");
             stderr.Should().Contain("IRetentionPreview");
         }
 
@@ -1296,11 +1350,12 @@ public sealed class CohortCliTests
             var provider = BuildSingleTenantProvider(preview: failingPreview, erasure: erasure)
         )
         {
-            var (dryExit, _, dryErr) = await RunCliAsync(
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(
                 provider,
                 ["cohort", "dry-run", "erasure", "--kind", "user", "--subject", "u-1"]
             );
             dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
             dryErr.Should().Contain("UserProfile preview error");
 
             var (applyExit, _, applyErr) = await RunCliAsync(
@@ -1335,11 +1390,12 @@ public sealed class CohortCliTests
             var provider = BuildSingleTenantProvider(preview: throwingPreview, erasure: erasure)
         )
         {
-            var (dryExit, _, dryErr) = await RunCliAsync(
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(
                 provider,
                 ["cohort", "dry-run", "erasure", "--kind", "user", "--subject", "u-1"]
             );
             dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
             dryErr.Should().Contain("Preview failed: erasure preview crash");
 
             var (applyExit, _, applyErr) = await RunCliAsync(
@@ -1363,6 +1419,28 @@ public sealed class CohortCliTests
                 .Contain(
                     "Preview reported errors; aborting live execution. No rows were modified."
                 );
+            erasure.Calls.Should().BeEmpty();
+        }
+
+        var readinessFailingPreview = new FakeRetentionPreview
+        {
+            ErasureHandler = (_, _) =>
+                throw new CohortReadinessException(["hold-guard trigger missing on users"]),
+        };
+        await using (
+            var provider = BuildSingleTenantProvider(
+                preview: readinessFailingPreview,
+                erasure: erasure
+            )
+        )
+        {
+            var (dryExit, dryOut, dryErr) = await RunCliAsync(
+                provider,
+                ["cohort", "dry-run", "erasure", "--kind", "user", "--subject", "u-1"]
+            );
+            dryExit.Should().Be(1);
+            dryOut.Should().NotContain("Dry run complete");
+            dryErr.Should().Contain("hold-guard trigger missing on users");
             erasure.Calls.Should().BeEmpty();
         }
 
@@ -1550,18 +1628,20 @@ public sealed class CohortCliTests
             )
         )
         {
-            var (singleExit, _, singleErr) = await RunCliAsync(
+            var (singleExit, singleOut, singleErr) = await RunCliAsync(
                 provider,
                 ["cohort", "dry-run", "--tenant", _tenantOneId.ToString()]
             );
             singleExit.Should().Be(1);
+            singleOut.Should().NotContain("Dry run complete");
             singleErr.Should().Contain("tenant directory offline");
 
-            var (allExit, _, allErr) = await RunCliAsync(
+            var (allExit, allOut, allErr) = await RunCliAsync(
                 provider,
                 ["cohort", "dry-run", "--all-tenants"]
             );
             allExit.Should().Be(1);
+            allOut.Should().NotContain("Dry run complete");
             allErr.Should().Contain("tenant directory offline");
         }
 
@@ -1584,8 +1664,106 @@ public sealed class CohortCliTests
             exitCode.Should().Be(1);
             stderr.Should().Contain("model inspection exploded");
             stdout.Should().Contain($"Tenant: {_tenantOneId}");
+            stdout.Should().NotContain("Dry run complete");
             preview.SweepCalls.Should().ContainSingle();
         }
+    }
+
+    [Fact]
+    public async Task DryRun_all_tenants_and_tenant_enumerate_tenants_inside_TenantEnumeration_execution_scope()
+    {
+        var expectedContext = new RetentionExecutionContext.System(
+            RetentionSystemWork.TenantEnumeration
+        );
+        var trackingScope = new TrackingExecutionScope();
+        var observedContexts = new List<RetentionExecutionContext?>();
+        var tenantSource = new FakeTenantSource([
+            new TenantContext(_tenantOneId),
+            new TenantContext(_tenantTwoId),
+        ])
+        {
+            OnGetTenants = () => observedContexts.Add(trackingScope.CurrentContext),
+        };
+        var preview = new FakeRetentionPreview();
+        await using var provider = BuildMultiTenantProvider<TenantedOnlyDbContext>(
+            preview: preview,
+            tenantSource: tenantSource,
+            configureExtra: services =>
+            {
+                RemoveService<IRetentionExecutionScope>(services);
+                services.AddSingleton<IRetentionExecutionScope>(trackingScope);
+            }
+        );
+
+        var (allExit, _, allErr) = await RunCliAsync(
+            provider,
+            ["cohort", "dry-run", "--all-tenants"]
+        );
+        allExit.Should().Be(0);
+        allErr.Should().BeEmpty();
+        observedContexts.Should().ContainSingle().Which.Should().Be(expectedContext);
+        trackingScope.CurrentContext.Should().BeNull();
+
+        observedContexts.Clear();
+        var (singleExit, _, singleErr) = await RunCliAsync(
+            provider,
+            ["cohort", "dry-run", "--tenant", _tenantOneId.ToString()]
+        );
+        singleExit.Should().Be(0);
+        singleErr.Should().BeEmpty();
+        observedContexts.Should().ContainSingle().Which.Should().Be(expectedContext);
+        trackingScope.CurrentContext.Should().BeNull();
+
+        observedContexts.Clear();
+        var (erasureExit, _, erasureErr) = await RunCliAsync(
+            provider,
+            [
+                "cohort",
+                "dry-run",
+                "erasure",
+                "--kind",
+                "user",
+                "--subject",
+                "u-1",
+                "--tenant",
+                _tenantTwoId.ToString(),
+            ]
+        );
+        erasureExit.Should().Be(0);
+        erasureErr.Should().BeEmpty();
+        observedContexts.Should().ContainSingle().Which.Should().Be(expectedContext);
+        trackingScope.CurrentContext.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task DryRun_all_tenants_and_tenant_succeed_when_execution_scope_is_unregistered()
+    {
+        var tenantSource = new FakeTenantSource([
+            new TenantContext(_tenantOneId),
+            new TenantContext(_tenantTwoId),
+        ]);
+        var preview = new FakeRetentionPreview();
+        await using var provider = BuildMultiTenantProvider<TenantedOnlyDbContext>(
+            preview: preview,
+            tenantSource: tenantSource,
+            configureExtra: RemoveService<IRetentionExecutionScope>
+        );
+
+        var (allExit, _, allErr) = await RunCliAsync(
+            provider,
+            ["cohort", "dry-run", "--all-tenants"]
+        );
+        allExit.Should().Be(0);
+        allErr.Should().BeEmpty();
+        preview.SweepCalls.Should().HaveCount(2);
+
+        var (singleExit, _, singleErr) = await RunCliAsync(
+            provider,
+            ["cohort", "dry-run", "--tenant", _tenantOneId.ToString()]
+        );
+        singleExit.Should().Be(0);
+        singleErr.Should().BeEmpty();
+        preview.SweepCalls.Should().HaveCount(3);
     }
 
     [Fact]
@@ -1906,7 +2084,7 @@ public sealed class CohortCliTests
         return services.BuildServiceProvider();
     }
 
-    private static void RemoveService<TService>(ServiceCollection services)
+    private static void RemoveService<TService>(IServiceCollection services)
     {
         for (var i = services.Count - 1; i >= 0; i--)
         {
@@ -2034,18 +2212,45 @@ public sealed class CohortCliTests
         : IRetentionTenantSource
     {
         public Exception? ExceptionToThrow { get; set; }
+        public Action? OnGetTenants { get; set; }
 
         public Task<IReadOnlyList<TenantContext>> GetTenantsAsync(
             CancellationToken cancellationToken = default
         )
         {
             cancellationToken.ThrowIfCancellationRequested();
+            OnGetTenants?.Invoke();
             if (ExceptionToThrow is not null)
             {
                 throw ExceptionToThrow;
             }
 
             return Task.FromResult(tenants);
+        }
+    }
+
+    private sealed class TrackingExecutionScope : IRetentionExecutionScope
+    {
+        private readonly AsyncLocal<RetentionExecutionContext?> _current = new();
+
+        public RetentionExecutionContext? CurrentContext => _current.Value;
+
+        public async Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            var previous = _current.Value;
+            _current.Value = context;
+            try
+            {
+                await work().ConfigureAwait(false);
+            }
+            finally
+            {
+                _current.Value = previous;
+            }
         }
     }
 

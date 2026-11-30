@@ -24,11 +24,14 @@ Cohort.Application.IRetentionErasure.ExecuteAsync(Cohort.Application.RetentionEr
 Cohort.Application.IRetentionExecutionScope
 Cohort.Application.IRetentionExecutionScope.RunAsync(Cohort.Application.RetentionExecutionContext! context, System.Func<System.Threading.Tasks.Task!>! work, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Cohort.Application.IRetentionHolds
+Cohort.Application.IRetentionHolds.ListActiveAsync(Cohort.Domain.RetainedRow! row, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetentionHold!>!>!
 Cohort.Application.IRetentionHolds.PlaceAsync(Cohort.Domain.PlaceHoldRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.PlaceHoldOutcome>!
 Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, Cohort.Domain.TenantContext? tenant = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Cohort.Application.IRetentionPreview
 Cohort.Application.IRetentionPreview.PreviewErasureAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
 Cohort.Application.IRetentionPreview.PreviewSweepAsync(Cohort.Application.RetentionSweepRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
+Cohort.Application.IRetentionReadiness
+Cohort.Application.IRetentionReadiness.EnsureReadyAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Cohort.Application.IRetentionRuleProvider
 Cohort.Application.IRetentionRuleProvider.ResolveAsync(Cohort.Domain.RetentionResolutionContext! context, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionRule?>!
 Cohort.Application.IRetentionStep<TEntity>
@@ -67,6 +70,7 @@ Cohort.Application.RetentionSweepRequest.TenantedRequest.Tenant.get -> Cohort.Do
 Cohort.Application.RetentionSweepRequest.UntenantedRequest
 Cohort.Application.RetentionSystemWork
 Cohort.Application.RetentionSystemWork.Readiness = 0 -> Cohort.Application.RetentionSystemWork
+Cohort.Application.RetentionSystemWork.TenantEnumeration = 2 -> Cohort.Application.RetentionSystemWork
 Cohort.Application.RetentionSystemWork.TenantlessPass = 1 -> Cohort.Application.RetentionSystemWork
 Cohort.Application.SoftDeleteWriters
 Cohort.Domain.AnonymiseAttribute
@@ -207,6 +211,18 @@ Cohort.Domain.RetentionEntityIdAttribute
 Cohort.Domain.RetentionEntityIdAttribute.Id.get -> string!
 Cohort.Domain.RetentionEntityIdAttribute.RetentionEntityIdAttribute(string! id) -> void
 Cohort.Domain.RetentionEntityIds
+Cohort.Domain.RetentionHold
+Cohort.Domain.RetentionHold.CreatedAt.get -> System.DateTimeOffset
+Cohort.Domain.RetentionHold.CreatedAt.init -> void
+Cohort.Domain.RetentionHold.ExpiresAt.get -> System.DateTimeOffset?
+Cohort.Domain.RetentionHold.ExpiresAt.init -> void
+Cohort.Domain.RetentionHold.HoldId.get -> System.Guid
+Cohort.Domain.RetentionHold.HoldId.init -> void
+Cohort.Domain.RetentionHold.Reason.get -> string!
+Cohort.Domain.RetentionHold.Reason.init -> void
+Cohort.Domain.RetentionHold.RetentionHold(System.Guid HoldId, Cohort.Domain.RetainedRow! Row, string! Reason, System.DateTimeOffset CreatedAt, System.DateTimeOffset? ExpiresAt) -> void
+Cohort.Domain.RetentionHold.Row.get -> Cohort.Domain.RetainedRow!
+Cohort.Domain.RetentionHold.Row.init -> void
 Cohort.Domain.RetentionPeriod
 Cohort.Domain.RetentionPeriod.Days.get -> int
 Cohort.Domain.RetentionPeriod.Days.init -> void

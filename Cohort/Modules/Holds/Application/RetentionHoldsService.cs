@@ -8,8 +8,8 @@ namespace Cohort.Modules.Holds.Application;
 
 /// <summary>
 /// Application service implementing <see cref="IRetentionHolds"/>: validates tenancy and hold
-/// requests, ensures readiness, and delegates per-row hold placement and tenant-scoped removal to
-/// the hold store inside <see cref="IRetentionExecutionScope"/>.
+/// requests, ensures readiness, and delegates per-row hold placement, active hold listing, and
+/// tenant-scoped removal to the hold store inside <see cref="IRetentionExecutionScope"/>.
 /// </summary>
 internal sealed class RetentionHoldsService(
     ICohortReadiness readiness,
@@ -83,6 +83,36 @@ internal sealed class RetentionHoldsService(
             .ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<RetentionHold>> ListActiveAsync(
+        RetainedRow row,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(row);
+
+        var registry = await readiness.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+
+        if (!registry.TryGetByEntityId(row.EntityId, out var entity))
+        {
+            return [];
+        }
+
+        ValidateTenantCompatibility(entity, row.TenantId);
+
+        if (
+            entity.PhysicalTables.Count == 0
+            || row.KeyValues.Count != entity.PrimaryKeyColumns.Count
+        )
+        {
+            return [];
+        }
+
+        var now = timeProvider.GetUtcNow();
+        return await holdStore
+            .ListActiveAsync(registry.CohortSchema, entity, row, now, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     private void ValidateTenantCompatibility(RetainedEntityMetadata entity, Guid? tenantId)
     {
         if (options.TenancyMode == TenancyMode.SingleTenant || entity.IsTenantless)
@@ -90,7 +120,7 @@ internal sealed class RetentionHoldsService(
             if (tenantId is not null)
             {
                 throw new ArgumentException(
-                    $"TenantId must be null when placing a hold on '{entity.EntityType.Name}' under single-tenant or tenantless configuration.",
+                    $"TenantId must be null for '{entity.EntityType.Name}' under single-tenant or tenantless configuration.",
                     nameof(tenantId)
                 );
             }
@@ -101,7 +131,7 @@ internal sealed class RetentionHoldsService(
         if (tenantId is null || tenantId == Guid.Empty)
         {
             throw new ArgumentException(
-                $"TenantId must be a non-empty Guid when placing a hold on multi-tenant entity '{entity.EntityType.Name}'.",
+                $"TenantId must be a non-empty Guid for multi-tenant entity '{entity.EntityType.Name}'.",
                 nameof(tenantId)
             );
         }

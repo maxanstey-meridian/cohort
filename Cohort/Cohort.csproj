@@ -1,7 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <RootNamespace>Cohort</RootNamespace>
+        <IsPackable>true</IsPackable>
+        <PackageId>Cohort</PackageId>
+        <Description>PostgreSQL-native data retention, legal holds, and data-subject erasure for EF Core 10.</Description>
+        <PackageTags>efcore;postgresql;npgsql;retention;gdpr;legal-hold;erasure;anonymisation</PackageTags>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
     </PropertyGroup>
+
+    <ItemGroup>
+        <None Include="..\README.md" Pack="true" PackagePath="\" />
+    </ItemGroup>
 
     <ItemGroup>
         <PackageReference Include="Cronos" />

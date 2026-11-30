@@ -6,6 +6,7 @@ using Cohort.Migrations;
 using Cohort.Modules.Holds.Application.Ports;
 using Cohort.Modules.Holds.Contracts;
 using Cohort.Modules.Registry.Contracts;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
 using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLease;
@@ -13,9 +14,10 @@ using CohortConnectionLease = Cohort.Infrastructure.Postgres.CohortConnectionLea
 namespace Cohort.Modules.Holds.Infrastructure;
 
 /// <summary>
-/// PostgreSQL adapter for placing and removing per-row legal holds: locks the target row via
-/// <see cref="PostgresRowLocatorSql"/> before inserting into <c>retention_holds</c> and enforces
-/// tenant-scoped removal in multi-tenant hosts.
+/// PostgreSQL adapter for placing, listing, and removing per-row legal holds: locks the target row
+/// via <see cref="PostgresRowLocatorSql"/> before inserting into <c>retention_holds</c>, queries
+/// active holds by canonical <c>cohort_key_text</c> without row locks, and enforces tenant-scoped
+/// queries and removal in multi-tenant hosts.
 /// </summary>
 internal sealed class PostgresHoldStore(
     ICohortDbContextAccessor dbContextAccessor,
@@ -135,6 +137,120 @@ internal sealed class PostgresHoldStore(
                 cancellationToken
             )
             .ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<RetentionHold>> ListActiveAsync(
+        string cohortSchema,
+        RetainedEntityMetadata entity,
+        RetainedRow row,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default
+    )
+    {
+        for (var i = 0; i < row.KeyValues.Count; i++)
+        {
+            if (row.KeyValues[i] is null)
+            {
+                return [];
+            }
+        }
+
+        var isTenanted =
+            !entity.IsTenantless && entity.TenantColumn is not null && row.TenantId is not null;
+
+        RetentionExecutionContext executionContext = isTenanted
+            ? new RetentionExecutionContext.Tenant(row.TenantId!.Value)
+            : new RetentionExecutionContext.System(RetentionSystemWork.TenantlessPass);
+
+        var holds = new List<RetentionHold>();
+
+        await executionScope
+            .RunAsync(
+                executionContext,
+                async () =>
+                {
+                    var dbContext = dbContextAccessor.GetRequiredDbContext();
+                    await using var lease = await CohortConnectionLease
+                        .AcquireAsync(dbContext, cancellationToken)
+                        .ConfigureAwait(false);
+                    var currentTransaction =
+                        dbContext.Database.CurrentTransaction?.GetDbTransaction()
+                        as NpgsqlTransaction;
+
+                    var pkParamNames = new string[entity.PrimaryKeyColumns.Count];
+                    for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
+                    {
+                        pkParamNames[i] = $"@pk{i}";
+                    }
+
+                    var keyTextExpr = CohortHoldGuardSql.BuildKeyTextExpression(
+                        cohortSchema,
+                        pkParamNames
+                    );
+                    var qualifiedHoldsTable = holdSqlContract.QualifiedHoldsTable(cohortSchema);
+                    var isMultiTenant = options.TenancyMode == TenancyMode.MultiTenant;
+                    var tenantPredicate = isMultiTenant
+                        ? row.TenantId is not null
+                            ? "\n  AND tenant_id = @tenantId"
+                            : "\n  AND tenant_id IS NULL"
+                        : string.Empty;
+
+                    await using var cmd = new NpgsqlCommand(
+                        $"""
+                        SELECT hold_id, reason, created_at, expires_at
+                        FROM {qualifiedHoldsTable}
+                        WHERE entity_id = @entityId
+                          AND record_key = {keyTextExpr}
+                          AND removed_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > @now){tenantPredicate}
+                        ORDER BY created_at ASC, hold_id ASC;
+                        """,
+                        lease.Connection,
+                        currentTransaction
+                    );
+
+                    cmd.Parameters.AddWithValue("entityId", row.EntityId);
+                    cmd.Parameters.AddWithValue("now", now.ToUniversalTime());
+
+                    for (var i = 0; i < entity.PrimaryKeyColumns.Count; i++)
+                    {
+                        cmd.Parameters.Add(
+                            PostgresParameterBinder.CreateTypedParameter(
+                                entity.PrimaryKeyColumns[i],
+                                $"pk{i}",
+                                row.KeyValues[i]
+                            )
+                        );
+                    }
+
+                    if (isMultiTenant && row.TenantId is { } boundTenantId)
+                    {
+                        cmd.Parameters.Add(
+                            new NpgsqlParameter("tenantId", NpgsqlDbType.Uuid)
+                            {
+                                Value = boundTenantId,
+                            }
+                        );
+                    }
+
+                    await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        var holdId = reader.GetGuid(0);
+                        var reason = reader.GetString(1);
+                        var createdAt = reader.GetFieldValue<DateTimeOffset>(2);
+                        DateTimeOffset? expiresAt = reader.IsDBNull(3)
+                            ? null
+                            : reader.GetFieldValue<DateTimeOffset>(3);
+                        holds.Add(new RetentionHold(holdId, row, reason, createdAt, expiresAt));
+                    }
+                },
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        return holds;
     }
 
     private async Task<PlaceHoldOutcome> PlaceInScopeAsync(

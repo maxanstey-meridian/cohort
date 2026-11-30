@@ -21,4 +21,12 @@ internal interface IHoldStore
         DateTimeOffset removedAt,
         CancellationToken cancellationToken = default
     );
+
+    public Task<IReadOnlyList<RetentionHold>> ListActiveAsync(
+        string cohortSchema,
+        RetainedEntityMetadata entity,
+        RetainedRow row,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default
+    );
 }

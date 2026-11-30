@@ -118,7 +118,7 @@ public sealed class RuntimeOracleTests(
     [Fact]
     public void Api_Enum_Retention_System_Work_Readiness()
     {
-        string[] expectedMembers = ["Readiness", "TenantlessPass"];
+        string[] expectedMembers = ["Readiness", "TenantlessPass", "TenantEnumeration"];
 
         Enum.GetNames<RetentionSystemWork>()
             .Should()
@@ -131,7 +131,7 @@ public sealed class RuntimeOracleTests(
     [Fact]
     public void Api_Enum_Retention_System_Work_Tenantless_Pass()
     {
-        string[] expectedMembers = ["Readiness", "TenantlessPass"];
+        string[] expectedMembers = ["Readiness", "TenantlessPass", "TenantEnumeration"];
 
         Enum.GetNames<RetentionSystemWork>()
             .Should()

@@ -1,3 +1,5 @@
+using Cohort.Application;
+using Cohort.Modules.Registry.Application;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Registry.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
@@ -10,6 +12,7 @@ internal static class RegistryModule
     {
         services.AddSingleton<CohortReadinessCache>();
         services.AddScoped<ICohortReadiness, PostgresCohortReadiness>();
+        services.AddScoped<IRetentionReadiness, RetentionReadinessService>();
         services.AddScoped<IForeignKeyGraphReader, PostgresForeignKeyGraphReader>();
         return services;
     }

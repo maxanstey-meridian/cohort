@@ -27,14 +27,16 @@ invariants:
     related:
       - RET-002
   - id: HOLD-002
-    title: Hold placement validates inputs, locks the target row with SELECT FOR UPDATE across all five mapping shapes, and arbitrates duplicate hold IDs, while removal enforces tenant isolation under PostgresUnitOfWork
-    rule: Placing a hold rejects empty HoldId, blank Reason, and incompatible tenancy, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside PostgresUnitOfWork (owned transaction or caller savepoint with lock_timeout save/restore) across Plain, TableSplitting, partitioned tables, TPH (with nearest-[Retain] discriminator filtering), TPT (joining ancestor tables with NOT EXISTS exclusions for separately retained subtypes and deterministic FOR UPDATE OF lock order), and TPC (iterating concrete tables in deterministic order), and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse; removing a hold validates tenant compatibility before readiness (rejecting non-null tenant in SingleTenant mode and empty Tenant.Id in MultiTenant mode) and runs inside PostgresUnitOfWork under Tenant(tenant.Id) with AND tenant_id = @tenantId when a tenant is supplied in MultiTenant mode or under System(TenantlessPass) with AND tenant_id IS NULL when tenant is null in MultiTenant mode, so one tenant or a tenantless call can never remove another tenant's hold.
-    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes across all five mapping shapes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, deterministic TPT lock order prevents deadlocks with Purge sweeps, ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary, tenant-scoped SQL predicates and execution contexts prevent cross-tenant hold removal, and PostgresUnitOfWork keeps lock_timeout and caller transactions intact for both placement and removal.
+    title: Hold placement validates inputs, locks the target row with SELECT FOR UPDATE across all five mapping shapes, and arbitrates duplicate hold IDs, while listing and removal enforce tenant isolation and active-hold filtering
+    rule: Placing a hold rejects empty HoldId, blank Reason, and incompatible tenancy, locks the existing target row via SELECT cohort_key_text(...) FOR UPDATE inside PostgresUnitOfWork (owned transaction or caller savepoint with lock_timeout save/restore) across Plain, TableSplitting, partitioned tables, TPH (with nearest-[Retain] discriminator filtering), TPT (joining ancestor tables with NOT EXISTS exclusions for separately retained subtypes and deterministic FOR UPDATE OF lock order), and TPC (iterating concrete tables in deterministic order), and inserts into retention_holds with ON CONFLICT (hold_id) DO NOTHING so duplicate hold_id values roll back cleanly and return HoldIdInUse; listing active holds validates tenant compatibility, computes canonical record_key via cohort_key_text, filters to removed_at IS NULL and expires_at IS NULL or expires_at > @now, enforces tenant_id = @tenantId (or tenant_id IS NULL for tenantless entities) inside the matching Tenant or System(TenantlessPass) execution scope without row locks, and orders deterministically by created_at ASC, hold_id ASC; removing a hold validates tenant compatibility before readiness (rejecting non-null tenant in SingleTenant mode and empty Tenant.Id in MultiTenant mode) and runs inside PostgresUnitOfWork under Tenant(tenant.Id) with AND tenant_id = @tenantId when a tenant is supplied in MultiTenant mode or under System(TenantlessPass) with AND tenant_id IS NULL when tenant is null in MultiTenant mode, so one tenant or a tenantless call can never list or remove another tenant's hold.
+    why: Locking with SELECT FOR UPDATE serialises against concurrent deletes across all five mapping shapes without firing BEFORE UPDATE triggers or modifying GENERATED ALWAYS AS IDENTITY columns, deterministic TPT lock order prevents deadlocks with Purge sweeps, ON CONFLICT arbitrates duplicate hold IDs atomically at the database boundary, tenant-scoped SQL predicates and execution contexts prevent cross-tenant hold inspection or removal, active-hold filtering and canonical key encoding keep ListActiveAsync consistent with CH001 triggers, and PostgresUnitOfWork keeps lock_timeout and caller transactions intact for both placement and removal.
     owner:
       - RetentionHoldsService.PlaceAsync
       - RetentionHoldsService.RemoveAsync
+      - RetentionHoldsService.ListActiveAsync
       - PostgresHoldStore.PlaceAsync
       - PostgresHoldStore.RemoveAsync
+      - PostgresHoldStore.ListActiveAsync
     proof:
       - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_in_single_tenant_mode
       - RetentionHoldsTests.PlaceAsync_rejects_non_null_tenant_on_tenantless_entity_in_multi_tenant_mode
@@ -52,5 +54,11 @@ invariants:
       - RetentionHoldsTests.PlaceAsync_supports_partitioned_table_and_blocks_delete_and_truncate_with_ch001
       - RetentionHoldsTests.RemoveAsync_enlists_in_caller_transaction_and_restores_lock_timeout
       - RetentionHoldsTests.RemoveAsync_enforces_multi_tenant_isolation_and_validates_tenant_before_readiness
+      - RetentionHoldsTests.ListActiveAsync_in_single_tenant_mode_returns_active_holds_empty_when_none_rejects_tenant_and_uses_tenantless_scope
+      - RetentionHoldsTests.ListActiveAsync_in_multi_tenant_mode_enforces_tenant_isolation_validates_tenant_and_uses_tenant_scope
+      - RetentionHoldsTests.ListActiveAsync_for_tenantless_entity_in_multi_tenant_mode_uses_tenantless_scope_and_rejects_tenant
+      - RetentionHoldsTests.ListActiveAsync_supports_composite_primary_keys_without_false_matches
+      - RetentionHoldsTests.ListActiveAsync_excludes_removed_and_expired_holds_and_orders_deterministically
+      - RetentionHoldsTests.ListActiveAsync_handles_null_row_unknown_entity_wrong_arity_null_key_empty_tpc_and_caller_transaction
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Hold_Id_In_Use
       - HoldsOracleTests.Api_Enum_Place_Hold_Outcome_Row_Not_Found

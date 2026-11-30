@@ -53,6 +53,9 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
     private static readonly Guid _subPartitionedReadinessId = Guid.Parse(
         "e1000000-0000-0000-0000-000000000007"
     );
+    private static readonly Guid _rlsReadinessEntityId = Guid.Parse(
+        "e2000000-0000-0000-0000-000000000001"
+    );
 
     [Fact]
     public async Task PreSql_provider_refusal_throws_without_opening_connection()
@@ -1793,6 +1796,195 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
             );
     }
 
+    [Fact]
+    public async Task Owner_role_IRetentionReadiness_without_rule_provider_enables_least_privilege_rls_preview_and_sweep()
+    {
+        await using var database = await fixture.CreateDatabaseAsync();
+        await EnsureSchemaCreatedAsync<RlsReadinessHostContext>(database.MigratorConnectionString);
+
+        var tenantId = Guid.Parse("f1000000-0000-0000-0000-000000000001");
+        var sweepAt = new DateTimeOffset(2026, 6, 30, 0, 0, 0, TimeSpan.Zero);
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            database.AdminConnectionString,
+            $"""
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC, {PostgresContainerFixture.TenantRole}, {PostgresContainerFixture.SystemRole};
+            """
+        );
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            database.MigratorConnectionString,
+            $"""
+            ALTER TABLE public.rls_readiness_items ENABLE ROW LEVEL SECURITY;
+
+            CREATE POLICY rls_readiness_items_tenant_isolation ON public.rls_readiness_items
+                FOR ALL TO {PostgresContainerFixture.TenantRole}
+                USING ("TenantId" = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+                WITH CHECK ("TenantId" = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+            CREATE POLICY rls_readiness_items_system_read ON public.rls_readiness_items
+                FOR SELECT TO {PostgresContainerFixture.SystemRole}
+                USING (true);
+            """
+        );
+
+        await using (
+            var seedContext = CreateContext<RlsReadinessHostContext>(
+                database.MigratorConnectionString
+            )
+        )
+        {
+            seedContext.Items.Add(
+                new RlsReadinessItem
+                {
+                    Id = 1,
+                    TenantId = tenantId,
+                    CreatedAt = sweepAt.AddDays(-60),
+                }
+            );
+            await seedContext.SaveChangesAsync();
+        }
+
+        var rules = new StaticRuleProvider(
+            (
+                "rls-readiness",
+                new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+            )
+        );
+
+        // Before owner-role readiness, a restricted non-owner runtime provider cannot install
+        // missing hold-guard functions or triggers and fails with insufficient privileges.
+        await using (var beforeProvider = BuildRestrictedRlsRuntimeProvider(database, rules))
+        await using (var beforeScope = beforeProvider.CreateAsyncScope())
+        {
+            var preview = beforeScope.ServiceProvider.GetRequiredService<IRetentionPreview>();
+            var ex = (
+                await preview
+                    .Invoking(p =>
+                        p.PreviewSweepAsync(
+                            RetentionSweepRequest.Tenanted(new TenantContext(tenantId), sweepAt)
+                        )
+                    )
+                    .Should()
+                    .ThrowAsync<CohortReadinessException>()
+            ).Which;
+
+            ex.Errors.Should()
+                .Contain(e =>
+                    e.Contains(
+                        "Insufficient PostgreSQL privileges",
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                );
+        }
+
+        // Owner-role migration job resolves public IRetentionReadiness without registering
+        // IRetentionRuleProvider and installs all hold-guard functions and triggers.
+        var migratorServices = new ServiceCollection();
+        migratorServices.AddDbContext<RlsReadinessHostContext>(o =>
+            o.UseNpgsql(database.MigratorConnectionString)
+        );
+        migratorServices.AddCohort<RlsReadinessHostContext>(o => o.MultiTenant("TenantId"));
+
+        await using (var migratorProvider = migratorServices.BuildServiceProvider())
+        await using (var migratorScope = migratorProvider.CreateAsyncScope())
+        {
+            migratorScope.ServiceProvider.GetService<IRetentionRuleProvider>().Should().BeNull();
+
+            var readiness = migratorScope.ServiceProvider.GetRequiredService<IRetentionReadiness>();
+            await readiness.EnsureReadyAsync();
+        }
+
+        await using (var verify = new NpgsqlConnection(database.AdminConnectionString))
+        {
+            await verify.OpenAsync();
+            (await CountDeleteGuardFunctionsAsync(verify)).Should().Be(1);
+            (
+                await CountActiveGuardTriggersAsync(
+                    verify,
+                    "rls_readiness_items",
+                    _rlsReadinessEntityId
+                )
+            )
+                .Should()
+                .Be(2);
+        }
+
+        // Fresh restricted non-owner RLS runtime ServiceProvider (no shared readiness cache) runs
+        // both preview and sweep to completion with zero runtime DDL privileges.
+        await using var afterProvider = BuildRestrictedRlsRuntimeProvider(database, rules);
+
+        await using (var previewScope = afterProvider.CreateAsyncScope())
+        {
+            var preview = previewScope.ServiceProvider.GetRequiredService<IRetentionPreview>();
+            var previewResult = await preview.PreviewSweepAsync(
+                RetentionSweepRequest.Tenanted(new TenantContext(tenantId), sweepAt)
+            );
+
+            previewResult.EntityFailures.Should().BeEmpty();
+            previewResult
+                .Counts.Should()
+                .ContainSingle(c =>
+                    c.EntityType == typeof(RlsReadinessItem)
+                    && c.TenantId == tenantId
+                    && c.WouldAffect == 1
+                    && c.HeldCount == 0
+                    && c.CurrentlyBlockedCount == 0
+                    && c.RetainedCount == 0
+                );
+        }
+
+        await using (var sweepScope = afterProvider.CreateAsyncScope())
+        {
+            var sweep = sweepScope.ServiceProvider.GetRequiredService<IRetentionSweep>();
+            var sweepResult = await sweep.ExecuteAsync(
+                RetentionSweepRequest.Tenanted(new TenantContext(tenantId), sweepAt)
+            );
+
+            sweepResult.EntityFailures.Should().BeEmpty();
+            sweepResult
+                .Counts.Should()
+                .ContainSingle(c =>
+                    c.EntityType == typeof(RlsReadinessItem)
+                    && c.TenantId == tenantId
+                    && c.Affected == 1
+                    && c.HeldCount == 0
+                    && c.BlockedCount == 0
+                    && c.DeferredCount == 0
+                );
+        }
+
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                database.AdminConnectionString,
+                "public.rls_readiness_items"
+            )
+        )
+            .Should()
+            .Be(0);
+    }
+
+    private static ServiceProvider BuildRestrictedRlsRuntimeProvider(
+        TestPostgresDatabase database,
+        IRetentionRuleProvider ruleProvider
+    )
+    {
+        var executionScope = new RlsReadinessExecutionScope(
+            database.TenantRoleConnectionString,
+            database.SystemRoleConnectionString
+        );
+        var interceptor = new RlsReadinessConnectionInterceptor(executionScope);
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IRetentionExecutionScope>(executionScope);
+        services.AddSingleton(ruleProvider);
+        services.AddDbContext<RlsReadinessHostContext>(o =>
+            o.UseNpgsql(database.TenantRoleConnectionString).AddInterceptors(interceptor)
+        );
+        services.AddCohort<RlsReadinessHostContext>(o => o.MultiTenant("TenantId"));
+        return services.BuildServiceProvider();
+    }
+
     private static Task<long> CountDeleteGuardFunctionsAsync(NpgsqlConnection connection) =>
         ExecuteScalarLongAsync(
             connection,
@@ -2809,6 +3001,192 @@ public sealed class CohortReadinessTests(PostgresContainerFixture fixture)
                     e.CreatedAt,
                 });
             });
+        }
+    }
+
+    [Retain("rls-readiness", "CreatedAt")]
+    [RetentionEntityId("e2000000-0000-0000-0000-000000000001")]
+    private sealed class RlsReadinessItem
+    {
+        public int Id { get; set; }
+
+        public Guid TenantId { get; set; }
+
+        public DateTimeOffset CreatedAt { get; set; }
+    }
+
+    private sealed class RlsReadinessHostContext(DbContextOptions<RlsReadinessHostContext> options)
+        : DbContext(options)
+    {
+        public DbSet<RlsReadinessItem> Items => Set<RlsReadinessItem>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RlsReadinessItem>().ToTable("rls_readiness_items");
+            modelBuilder.ConfigureCohortTables();
+        }
+    }
+
+    private sealed record ActiveRlsReadinessSession(string ConnectionString, Guid? TenantId);
+
+    private sealed class RlsReadinessExecutionScope(
+        string tenantRoleConnectionString,
+        string systemRoleConnectionString
+    ) : IRetentionExecutionScope
+    {
+        private readonly AsyncLocal<ActiveRlsReadinessSession?> _current = new();
+
+        public string ActiveConnectionString =>
+            _current.Value?.ConnectionString ?? tenantRoleConnectionString;
+
+        public Guid? ActiveTenantId => _current.Value?.TenantId;
+
+        public async Task RunAsync(
+            RetentionExecutionContext context,
+            Func<Task> work,
+            CancellationToken cancellationToken = default
+        )
+        {
+            ArgumentNullException.ThrowIfNull(context);
+            ArgumentNullException.ThrowIfNull(work);
+
+            var previous = _current.Value;
+            _current.Value = context switch
+            {
+                RetentionExecutionContext.Tenant tenant => new ActiveRlsReadinessSession(
+                    tenantRoleConnectionString,
+                    tenant.TenantId
+                ),
+                RetentionExecutionContext.System => new ActiveRlsReadinessSession(
+                    systemRoleConnectionString,
+                    TenantId: null
+                ),
+                _ => throw new NotSupportedException(
+                    $"Unsupported execution context '{context.GetType().Name}'."
+                ),
+            };
+
+            try
+            {
+                await work();
+            }
+            finally
+            {
+                _current.Value = previous;
+            }
+        }
+    }
+
+    private sealed class RlsReadinessConnectionInterceptor(RlsReadinessExecutionScope scope)
+        : DbConnectionInterceptor
+    {
+        public override InterceptionResult ConnectionOpening(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            SwitchConnectionStringIfNeeded(connection);
+            return base.ConnectionOpening(connection, eventData, result);
+        }
+
+        public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            SwitchConnectionStringIfNeeded(connection);
+            return base.ConnectionOpeningAsync(connection, eventData, result, cancellationToken);
+        }
+
+        public override void ConnectionOpened(
+            DbConnection connection,
+            ConnectionEndEventData eventData
+        )
+        {
+            ApplyTenantSetting(connection, scope.ActiveTenantId);
+        }
+
+        public override async Task ConnectionOpenedAsync(
+            DbConnection connection,
+            ConnectionEndEventData eventData,
+            CancellationToken cancellationToken = default
+        )
+        {
+            await ApplyTenantSettingAsync(connection, scope.ActiveTenantId, cancellationToken);
+        }
+
+        public override InterceptionResult ConnectionClosing(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            if (connection.State == ConnectionState.Open)
+            {
+                ApplyTenantSetting(connection, tenantId: null);
+            }
+
+            return base.ConnectionClosing(connection, eventData, result);
+        }
+
+        public override async ValueTask<InterceptionResult> ConnectionClosingAsync(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            if (connection.State == ConnectionState.Open)
+            {
+                await ApplyTenantSettingAsync(connection, tenantId: null, CancellationToken.None);
+            }
+
+            return await base.ConnectionClosingAsync(connection, eventData, result);
+        }
+
+        private void SwitchConnectionStringIfNeeded(DbConnection connection)
+        {
+            var targetConnectionString = scope.ActiveConnectionString;
+            if (
+                connection.State == ConnectionState.Closed
+                && !string.Equals(
+                    connection.ConnectionString,
+                    targetConnectionString,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                connection.ConnectionString = targetConnectionString;
+            }
+        }
+
+        private static void ApplyTenantSetting(DbConnection connection, Guid? tenantId)
+        {
+            using var command = connection.CreateCommand();
+            ConfigureSettingCommand(command, tenantId);
+            command.ExecuteNonQuery();
+        }
+
+        private static async Task ApplyTenantSettingAsync(
+            DbConnection connection,
+            Guid? tenantId,
+            CancellationToken cancellationToken
+        )
+        {
+            await using var command = connection.CreateCommand();
+            ConfigureSettingCommand(command, tenantId);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        private static void ConfigureSettingCommand(DbCommand command, Guid? tenantId)
+        {
+            command.CommandText = "SELECT set_config('app.current_tenant_id', @tenantId, false);";
+            var parameter = command.CreateParameter();
+            parameter.ParameterName = "tenantId";
+            parameter.Value = tenantId?.ToString() ?? string.Empty;
+            command.Parameters.Add(parameter);
         }
     }
 }

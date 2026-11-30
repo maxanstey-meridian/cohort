@@ -1,7 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <RootNamespace>Cohort.Cli</RootNamespace>
+        <IsPackable>true</IsPackable>
+        <PackageId>Cohort.Cli</PackageId>
+        <Description>Host-embedded dry-run and live execution CLI for Cohort data retention and erasure.</Description>
+        <PackageTags>cohort;cli;efcore;postgresql;retention;dry-run;erasure</PackageTags>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
     </PropertyGroup>
+
+    <ItemGroup>
+        <None Include="..\README.md" Pack="true" PackagePath="\" />
+    </ItemGroup>
 
     <ItemGroup>
         <ProjectReference Include="..\Cohort\Cohort.csproj" />

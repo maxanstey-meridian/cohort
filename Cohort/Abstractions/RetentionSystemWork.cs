@@ -13,4 +13,9 @@ public enum RetentionSystemWork
     /// <see cref="Cohort.Domain.RetentionTenantlessAttribute"/>.
     /// </summary>
     TenantlessPass = 1,
+
+    /// <summary>
+    /// System-level tenant discovery via <see cref="IRetentionTenantSource"/>.
+    /// </summary>
+    TenantEnumeration = 2,
 }

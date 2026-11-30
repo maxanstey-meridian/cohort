@@ -137,7 +137,21 @@ internal sealed class CohortRetentionWorker : BackgroundService
             await using var tenantScope = _scopeFactory.CreateAsyncScope();
             var tenantSource =
                 tenantScope.ServiceProvider.GetRequiredService<IRetentionTenantSource>();
-            tenants = await tenantSource.GetTenantsAsync(stoppingToken).ConfigureAwait(false) ?? [];
+            var executionScope = tenantScope.ServiceProvider.GetService<IRetentionExecutionScope>()
+                ?? RetentionExecutionScope.Unisolated;
+            await executionScope
+                .RunAsync(
+                    new RetentionExecutionContext.System(RetentionSystemWork.TenantEnumeration),
+                    async () =>
+                    {
+                        tenants = await tenantSource
+                            .GetTenantsAsync(stoppingToken)
+                            .ConfigureAwait(false)
+                            ?? [];
+                    },
+                    stoppingToken
+                )
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {

@@ -9,5 +9,11 @@
         <GenerateDocumentationFile>true</GenerateDocumentationFile>
         <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
         <Deterministic>true</Deterministic>
+        <Version>1.0.0-rc.1</Version>
+        <Authors>Max Anstey</Authors>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <IncludeSymbols>true</IncludeSymbols>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+        <IsPackable>false</IsPackable>
     </PropertyGroup>
 </Project>

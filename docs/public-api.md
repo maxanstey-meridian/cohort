@@ -37,6 +37,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `RetentionSystemWork` | `Cohort.Application` | `Readiness`, `TenantlessPass`, `TenantEnumeration` | `runtime` |
 | `ErasureTransaction` | `Cohort.Application` | `Owned`, `Caller` | `erasure` |
 | `TenancyMode` | `Cohort.Hosting` | `Unconfigured`, `SingleTenant`, `MultiTenant` | `readiness` |
+| `RetentionTenancyScope` | `Cohort.Domain` | `TenantScoped`, `Tenantless` | `readiness` |
 
 ## Ports (`Cohort.Application`)
 
@@ -44,6 +45,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 |---|---|---|
 | `IRetentionHolds` | `Task<PlaceHoldOutcome> PlaceAsync(PlaceHoldRequest request, CancellationToken cancellationToken = default)`<br>`Task RemoveAsync(Guid holdId, TenantContext? tenant = null, CancellationToken cancellationToken = default)`<br>`Task<IReadOnlyList<RetentionHold>> ListActiveAsync(RetainedRow row, CancellationToken cancellationToken = default)` | `holds` |
 | `IRetentionReadiness` | `Task EnsureReadyAsync(CancellationToken cancellationToken = default)` | `readiness` |
+| `IRetentionInventory` | `RetentionInventorySnapshot GetSnapshot()` | `readiness` |
 | `IRetentionSweep` | `Task<RetentionSweepResult> ExecuteAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionPreview` | `Task<RetentionPreviewResult> PreviewSweepAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)`<br>`Task<RetentionPreviewResult> PreviewErasureAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionRuleProvider` | `Task<RetentionRule?> ResolveAsync(RetentionResolutionContext context, CancellationToken cancellationToken = default)` | `sweep-purge` |
@@ -85,6 +87,12 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 |---|---|---|
 | `RetainedRow` | `public sealed record RetainedRow` (private constructor): `Guid EntityId`, `Guid? TenantId`, `IReadOnlyList<object> KeyValues`; `public static RetainedRow ForKey(Guid entityId, Guid? tenantId, params object[] keyValues)` | `readiness` |
 | `RetentionEntityIds` | `public static class RetentionEntityIds` → `public static Guid Of<TEntity>()` | `readiness` |
+| `RetainedTableDescriptor` | `public sealed record RetainedTableDescriptor(string Schema, string TableName)` | `readiness` |
+| `RetainedEntityDescriptor` | `public sealed record RetainedEntityDescriptor(Guid EntityId, Type ClrType, string Category, string AnchorMember, string AnchorColumn, IReadOnlyList<RetainedTableDescriptor> Tables, RetentionTenancyScope Tenancy, IReadOnlyList<string> AnonymisedColumns, IReadOnlyList<string> ErasureSubjectKinds)` with computed `bool SupportsErasure` | `readiness` |
+| `ExemptEntityDescriptor` | `public sealed record ExemptEntityDescriptor(Type ClrType, string Reason, IReadOnlyList<RetainedTableDescriptor> Tables)` | `readiness` |
+| `RetentionCategoryInventory` | `public sealed record RetentionCategoryInventory(string Category, IReadOnlyList<RetainedEntityDescriptor> Entities, bool RequiresTenant)` | `readiness` |
+| `RetentionCategoryCoverageReport` | `public sealed record RetentionCategoryCoverageReport(IReadOnlyList<string> UncoveredRegisteredCategories, IReadOnlyList<string> UnknownHostCategories)` with computed `bool IsComplete` | `readiness` |
+| `RetentionInventorySnapshot` | `public sealed record RetentionInventorySnapshot(IReadOnlyList<RetentionCategoryInventory> Categories, IReadOnlyList<RetainedEntityDescriptor> Entities, IReadOnlyList<ExemptEntityDescriptor> ExemptEntities)` with `RetentionCategoryCoverageReport ValidateHostCategories(IEnumerable<string> knownCategories)` | `readiness` |
 | `HoldGuard` | `public static class HoldGuard` → `public const string SqlState = "CH001"` | `holds` |
 | `PlaceHoldRequest` | `public sealed record PlaceHoldRequest(Guid HoldId, RetainedRow Row, string Reason, DateTimeOffset? ExpiresAt = null)` | `holds` |
 | `RetentionHold` | `public sealed record RetentionHold(Guid HoldId, RetainedRow Row, string Reason, DateTimeOffset CreatedAt, DateTimeOffset? ExpiresAt)` | `holds` |

@@ -223,6 +223,30 @@ internal static class CohortCliRunner
 
         dryRunCommand.Add(erasureCommand);
         root.Add(dryRunCommand);
+
+        var inventoryCommand = new Command(
+            "inventory",
+            "Inspect registered retention entities, categories, and exemptions without opening a database connection."
+        );
+
+        var inventoryJsonOption = new Option<bool>("--json")
+        {
+            Description = "Output the retention inventory as formatted JSON.",
+        };
+
+        inventoryCommand.Add(inventoryJsonOption);
+        inventoryCommand.SetAction(
+            (parseResult, ct) =>
+                ExecuteInventoryAsync(
+                    services,
+                    parseResult.GetValue(inventoryJsonOption),
+                    stdout,
+                    stderr,
+                    ct
+                )
+        );
+
+        root.Add(inventoryCommand);
         return root;
     }
 
@@ -743,6 +767,62 @@ internal static class CohortCliRunner
         catch (Exception ex)
         {
             stderr.WriteLine($"Live erasure failed: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> ExecuteInventoryAsync(
+        IServiceProvider services,
+        bool outputJson,
+        TextWriter stdout,
+        TextWriter stderr,
+        CancellationToken cancellationToken
+    )
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!TryResolveHostServices(services, stderr, out _, out var scopeFactory))
+        {
+            return 1;
+        }
+
+        try
+        {
+            await using var scope = scopeFactory.CreateAsyncScope();
+            var inventory = scope.ServiceProvider.GetService<IRetentionInventory>();
+            if (inventory is null)
+            {
+                stderr.WriteLine(
+                    "IRetentionInventory is not registered; ensure AddCohort<TContext>(...) is configured."
+                );
+                return 1;
+            }
+
+            var snapshot = inventory.GetSnapshot();
+
+            if (outputJson)
+            {
+                CohortCliFormatter.WriteInventoryJson(stdout, snapshot);
+            }
+            else
+            {
+                CohortCliFormatter.WriteInventory(stdout, snapshot);
+            }
+
+            return 0;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (CohortReadinessException ex)
+        {
+            stderr.WriteLine(ex.Message);
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine($"Inventory failed: {ex.Message}");
             return 1;
         }
     }

@@ -81,3 +81,17 @@ invariants:
       - CohortReadinessTests.MultiTenant_cross_tenancy_cascade_refuses_when_child_or_intermediate_has_rls_and_allows_without_rls
       - CohortReadinessTests.MultiTenant_dual_marked_TPT_cross_tenancy_cascade_refuses_when_derived_has_rls_and_allows_without_rls
       - CohortReadinessTests.MultiTenant_empty_abstract_TPH_base_with_all_concrete_subtypes_retained_does_not_false_positive_rls_cascade
+  - id: REG-006
+    title: Retention inventory validates provider, options, and EF Core model with zero database I/O before building or caching a snapshot
+    rule: EfRetentionInventory.GetSnapshot validates IDbContextOptions (when available) via EfRetentionRegistry.InspectProvider and CohortReadinessValidator.ValidateNonPostgresProvider, inspects the DbContext provider, checks singleton CohortInventoryCache keyed by (IModel, CohortOptions), and on cache miss runs CohortReadinessValidator.Validate before calling EfRetentionRegistry.Build and projecting a deterministically ordered RetentionInventorySnapshot with zero database connections.
+    why: EfRetentionRegistry.Build relies on pre-SQL model invariants (such as non-null primary keys and anchor properties) and throws NullReferenceException on invalid models if called unvalidated, and inventory inspection must remain zero-I/O so migration hosts, CLI commands, and readiness-only services can inspect the retention model without opening a PostgreSQL connection or registering IRetentionRuleProvider.
+    owner:
+      - EfRetentionInventory.GetSnapshot
+      - CohortInventoryCache
+      - CohortReadinessValidator.ValidateNonPostgresProvider
+      - CohortReadinessValidator.Validate
+      - EfRetentionRegistry.Build
+    proof:
+      - RetentionInventoryTests.GetSnapshot_succeeds_with_unreachable_connection_and_zero_connection_openings
+      - RetentionInventoryTests.GetSnapshot_throws_CohortReadinessException_for_invalid_provider_options_or_model_without_opening_connection
+      - RetentionInventoryTests.AddCohort_wires_IRetentionInventory_without_rule_provider_and_caches_snapshot_across_scopes

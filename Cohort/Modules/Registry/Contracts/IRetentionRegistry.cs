@@ -8,6 +8,8 @@ internal interface IRetentionRegistry
 
     public IReadOnlyList<RetainedEntityMetadata> Entities { get; }
 
+    public IReadOnlyList<ExemptEntityMetadata> ExemptEntities => [];
+
     public bool TryGetByEntityId(
         Guid entityId,
         [NotNullWhen(true)] out RetainedEntityMetadata? metadata

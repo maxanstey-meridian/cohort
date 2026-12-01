@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Cohort.Application;
 using Cohort.Cli;
 using Cohort.Domain;
@@ -1955,6 +1956,385 @@ public sealed class CohortCliTests
         }
     }
 
+    [Fact]
+    public async Task Inventory_text_renders_retained_and_exempt_tables_with_anchor_table_and_erasure_formatting()
+    {
+        var orderId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var auditId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var orderEntity = new RetainedEntityDescriptor(
+            orderId,
+            typeof(SampleRecord),
+            "orders",
+            AnchorMember: "CreatedAt",
+            AnchorColumn: "created_at",
+            Tables:
+            [
+                new RetainedTableDescriptor("app", "orders"),
+                new RetainedTableDescriptor("app", "order_details"),
+            ],
+            Tenancy: RetentionTenancyScope.TenantScoped,
+            AnonymisedColumns: ["email"],
+            ErasureSubjectKinds: ["customer", "user"]
+        );
+        var auditEntity = new RetainedEntityDescriptor(
+            auditId,
+            typeof(TenantlessRecord),
+            "audit",
+            AnchorMember: "Anchor",
+            AnchorColumn: "Anchor",
+            Tables: [],
+            Tenancy: RetentionTenancyScope.Tenantless,
+            AnonymisedColumns: [],
+            ErasureSubjectKinds: []
+        );
+        var exemptMapped = new ExemptEntityDescriptor(
+            typeof(ExemptReferenceRecord),
+            "Statutory lookup data",
+            [new RetainedTableDescriptor("public", "ref_codes")]
+        );
+        var exemptUnmapped = new ExemptEntityDescriptor(
+            typeof(TenantedRecord),
+            "Abstract base exemption",
+            []
+        );
+
+        var snapshot = new RetentionInventorySnapshot(
+            Categories:
+            [
+                new RetentionCategoryInventory("audit", [auditEntity], RequiresTenant: false),
+                new RetentionCategoryInventory("orders", [orderEntity], RequiresTenant: true),
+            ],
+            Entities: [orderEntity, auditEntity],
+            ExemptEntities: [exemptMapped, exemptUnmapped]
+        );
+
+        await using var provider = BuildSingleTenantProvider(
+            inventory: new FakeRetentionInventory(() => snapshot)
+        );
+
+        var (exitCode, stdout, stderr) = await RunCliAsync(provider, ["cohort", "inventory"]);
+
+        exitCode.Should().Be(0);
+        stderr.Should().BeEmpty();
+        SplitLines(stdout)
+            .Should()
+            .Equal(
+                "Retained Entities",
+                "Entity           | Category | EntityId                             | Tenancy      | Anchor                 | Tables                        | Erasure       ",
+                "-----------------+----------+--------------------------------------+--------------+------------------------+-------------------------------+---------------",
+                "SampleRecord     | orders   | aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa | TenantScoped | CreatedAt (created_at) | app.orders, app.order_details | customer, user",
+                "TenantlessRecord | audit    | bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb | Tenantless   | Anchor                 | -                             | -             ",
+                "",
+                "Exempt Entities",
+                "Entity                | Tables           | Reason                 ",
+                "----------------------+------------------+------------------------",
+                "ExemptReferenceRecord | public.ref_codes | Statutory lookup data  ",
+                "TenantedRecord        | -                | Abstract base exemption"
+            );
+    }
+
+    [Fact]
+    public async Task Inventory_json_serializes_categories_entities_and_exempt_entities_in_camel_case()
+    {
+        var orderId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var auditId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var orderEntity = new RetainedEntityDescriptor(
+            orderId,
+            typeof(SampleRecord),
+            "orders",
+            AnchorMember: "CreatedAt",
+            AnchorColumn: "created_at",
+            Tables: [new RetainedTableDescriptor("app", "orders")],
+            Tenancy: RetentionTenancyScope.TenantScoped,
+            AnonymisedColumns: ["email", "phone"],
+            ErasureSubjectKinds: ["user"]
+        );
+        var auditEntity = new RetainedEntityDescriptor(
+            auditId,
+            typeof(TenantlessRecord),
+            "audit",
+            AnchorMember: "Anchor",
+            AnchorColumn: "Anchor",
+            Tables: [new RetainedTableDescriptor("public", "audit_logs")],
+            Tenancy: RetentionTenancyScope.Tenantless,
+            AnonymisedColumns: [],
+            ErasureSubjectKinds: []
+        );
+        var exempt = new ExemptEntityDescriptor(
+            typeof(ExemptReferenceRecord),
+            "Statutory lookup data",
+            [new RetainedTableDescriptor("public", "ref_codes")]
+        );
+        var snapshot = new RetentionInventorySnapshot(
+            Categories:
+            [
+                new RetentionCategoryInventory("audit", [auditEntity], RequiresTenant: false),
+                new RetentionCategoryInventory("orders", [orderEntity], RequiresTenant: true),
+            ],
+            Entities: [orderEntity, auditEntity],
+            ExemptEntities: [exempt]
+        );
+
+        await using var provider = BuildSingleTenantProvider(
+            inventory: new FakeRetentionInventory(() => snapshot)
+        );
+
+        var (exitCode, stdout, stderr) = await RunCliAsync(
+            provider,
+            ["cohort", "inventory", "--json"]
+        );
+
+        exitCode.Should().Be(0);
+        stderr.Should().BeEmpty();
+
+        using var doc = JsonDocument.Parse(stdout);
+        var root = doc.RootElement;
+
+        var categories = root.GetProperty("categories");
+        categories.GetArrayLength().Should().Be(2);
+        categories[0].GetProperty("category").GetString().Should().Be("audit");
+        categories[0].GetProperty("requiresTenant").GetBoolean().Should().BeFalse();
+        categories[0].GetProperty("entities").GetArrayLength().Should().Be(1);
+        categories[1].GetProperty("category").GetString().Should().Be("orders");
+        categories[1].GetProperty("requiresTenant").GetBoolean().Should().BeTrue();
+
+        var entities = root.GetProperty("entities");
+        entities.GetArrayLength().Should().Be(2);
+
+        var first = entities[0];
+        first.GetProperty("entityId").GetGuid().Should().Be(orderId);
+        first.GetProperty("clrType").GetString().Should().Be(typeof(SampleRecord).FullName);
+        first.GetProperty("category").GetString().Should().Be("orders");
+        first.GetProperty("anchorMember").GetString().Should().Be("CreatedAt");
+        first.GetProperty("anchorColumn").GetString().Should().Be("created_at");
+        first.GetProperty("tenancy").GetString().Should().Be("TenantScoped");
+        first.GetProperty("supportsErasure").GetBoolean().Should().BeTrue();
+        first
+            .GetProperty("tables")
+            .EnumerateArray()
+            .Select(t =>
+                (t.GetProperty("schema").GetString(), t.GetProperty("tableName").GetString())
+            )
+            .Should()
+            .Equal(("app", "orders"));
+        first
+            .GetProperty("anonymisedColumns")
+            .EnumerateArray()
+            .Select(e => e.GetString())
+            .Should()
+            .Equal("email", "phone");
+        first
+            .GetProperty("erasureSubjectKinds")
+            .EnumerateArray()
+            .Select(e => e.GetString())
+            .Should()
+            .Equal("user");
+
+        var second = entities[1];
+        second.GetProperty("tenancy").GetString().Should().Be("Tenantless");
+        second.GetProperty("supportsErasure").GetBoolean().Should().BeFalse();
+        second.GetProperty("anonymisedColumns").GetArrayLength().Should().Be(0);
+        second.GetProperty("erasureSubjectKinds").GetArrayLength().Should().Be(0);
+
+        var exemptEntities = root.GetProperty("exemptEntities");
+        exemptEntities.GetArrayLength().Should().Be(1);
+        exemptEntities[0]
+            .GetProperty("clrType")
+            .GetString()
+            .Should()
+            .Be(typeof(ExemptReferenceRecord).FullName);
+        exemptEntities[0].GetProperty("reason").GetString().Should().Be("Statutory lookup data");
+        exemptEntities[0]
+            .GetProperty("tables")
+            .EnumerateArray()
+            .Select(t =>
+                (t.GetProperty("schema").GetString(), t.GetProperty("tableName").GetString())
+            )
+            .Should()
+            .Equal(("public", "ref_codes"));
+    }
+
+    [Fact]
+    public async Task Inventory_handles_empty_model_and_exempt_only_model_in_text_and_json_modes()
+    {
+        var emptySnapshot = new RetentionInventorySnapshot([], [], []);
+        await using (
+            var emptyProvider = BuildSingleTenantProvider(
+                inventory: new FakeRetentionInventory(() => emptySnapshot)
+            )
+        )
+        {
+            var (textExit, textOut, textErr) = await RunCliAsync(
+                emptyProvider,
+                ["cohort", "inventory"]
+            );
+            textExit.Should().Be(0);
+            textErr.Should().BeEmpty();
+            SplitLines(textOut).Should().Equal("(no retained entities registered)");
+
+            var (jsonExit, jsonOut, jsonErr) = await RunCliAsync(
+                emptyProvider,
+                ["cohort", "inventory", "--json"]
+            );
+            jsonExit.Should().Be(0);
+            jsonErr.Should().BeEmpty();
+            using var doc = JsonDocument.Parse(jsonOut);
+            doc.RootElement.GetProperty("categories").GetArrayLength().Should().Be(0);
+            doc.RootElement.GetProperty("entities").GetArrayLength().Should().Be(0);
+            doc.RootElement.GetProperty("exemptEntities").GetArrayLength().Should().Be(0);
+        }
+
+        var exemptOnlySnapshot = new RetentionInventorySnapshot(
+            [],
+            [],
+            [
+                new ExemptEntityDescriptor(
+                    typeof(ExemptReferenceRecord),
+                    "Lookup table",
+                    [new RetainedTableDescriptor("public", "ref_codes")]
+                ),
+            ]
+        );
+        await using (
+            var exemptOnlyProvider = BuildSingleTenantProvider(
+                inventory: new FakeRetentionInventory(() => exemptOnlySnapshot)
+            )
+        )
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                exemptOnlyProvider,
+                ["cohort", "inventory"]
+            );
+            exitCode.Should().Be(0);
+            stderr.Should().BeEmpty();
+            SplitLines(stdout)
+                .Should()
+                .Equal(
+                    "(no retained entities registered)",
+                    "",
+                    "Exempt Entities",
+                    "Entity                | Tables           | Reason      ",
+                    "----------------------+------------------+-------------",
+                    "ExemptReferenceRecord | public.ref_codes | Lookup table"
+                );
+        }
+    }
+
+    [Fact]
+    public async Task Inventory_returns_exit_code_1_on_missing_registration_readiness_error_or_unexpected_exception_and_propagates_cancellation()
+    {
+        await using (var unregisteredProvider = new ServiceCollection().BuildServiceProvider())
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                unregisteredProvider,
+                ["cohort", "inventory"]
+            );
+            exitCode.Should().Be(1);
+            stdout.Should().BeEmpty();
+            stderr.Should().Contain("AddCohort");
+        }
+
+        await using (var missingInventoryProvider = BuildSingleTenantProvider(inventory: null))
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                missingInventoryProvider,
+                ["cohort", "inventory"]
+            );
+            exitCode.Should().Be(1);
+            stdout.Should().BeEmpty();
+            stderr.Should().Contain("IRetentionInventory is not registered");
+        }
+
+        await using (
+            var readinessErrorProvider = BuildSingleTenantProvider(
+                inventory: new FakeRetentionInventory(() =>
+                    throw new CohortReadinessException([
+                        "Entity 'Order' is missing [RetentionEntityId].",
+                    ])
+                )
+            )
+        )
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                readinessErrorProvider,
+                ["cohort", "inventory"]
+            );
+            exitCode.Should().Be(1);
+            stdout.Should().BeEmpty();
+            stderr
+                .Should()
+                .Contain("Cohort readiness check failed")
+                .And.Contain("missing [RetentionEntityId]");
+        }
+
+        await using (
+            var unexpectedErrorProvider = BuildSingleTenantProvider(
+                inventory: new FakeRetentionInventory(() =>
+                    throw new InvalidOperationException("model exploded")
+                )
+            )
+        )
+        {
+            var (exitCode, stdout, stderr) = await RunCliAsync(
+                unexpectedErrorProvider,
+                ["cohort", "inventory"]
+            );
+            exitCode.Should().Be(1);
+            stdout.Should().BeEmpty();
+            stderr.Should().Contain("Inventory failed: model exploded");
+        }
+
+        await using (
+            var cancelledProvider = BuildSingleTenantProvider(
+                inventory: new FakeRetentionInventory(() =>
+                    new RetentionInventorySnapshot([], [], [])
+                )
+            )
+        )
+        {
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync();
+
+            var act = () =>
+                RunCliAsync(
+                    cancelledProvider,
+                    ["cohort", "inventory"],
+                    cancellationToken: cts.Token
+                );
+            await act.Should().ThrowAsync<OperationCanceledException>();
+        }
+    }
+
+    [Fact]
+    public async Task Inventory_runs_end_to_end_via_AddCohort_without_opening_a_database_connection()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<WithTenantlessDbContext>(o =>
+            o.UseNpgsql("Host=127.0.0.1;Port=1;Database=cohort_unreachable;Timeout=1")
+        );
+        services.AddCohort<WithTenantlessDbContext>(o => o.MultiTenant("TenantId"));
+        await using var provider = services.BuildServiceProvider();
+
+        var (textExit, textOut, textErr) = await RunCliAsync(provider, ["cohort", "inventory"]);
+        textExit.Should().Be(0);
+        textErr.Should().BeEmpty();
+        textOut.Should().Contain("Retained Entities");
+        textOut.Should().Contain("TenantedRecord");
+        textOut.Should().Contain("TenantlessRecord");
+        textOut.Should().Contain("20000000-0000-0000-0000-000000000001");
+        textOut.Should().Contain("20000000-0000-0000-0000-000000000002");
+
+        var (jsonExit, jsonOut, jsonErr) = await RunCliAsync(
+            provider,
+            ["cohort", "inventory", "--json"]
+        );
+        jsonExit.Should().Be(0);
+        jsonErr.Should().BeEmpty();
+        using var doc = JsonDocument.Parse(jsonOut);
+        doc.RootElement.GetProperty("entities").GetArrayLength().Should().Be(2);
+        doc.RootElement.GetProperty("categories").GetArrayLength().Should().Be(2);
+    }
+
     private static async Task<(int? ExitCode, string Stdout, string Stderr)> RunCliAsync(
         IServiceProvider provider,
         string[] args,
@@ -1997,7 +2377,8 @@ public sealed class CohortCliTests
     private static ServiceProvider BuildSingleTenantProvider(
         FakeRetentionPreview? preview = null,
         FakeRetentionSweep? sweep = null,
-        FakeRetentionErasure? erasure = null
+        FakeRetentionErasure? erasure = null,
+        FakeRetentionInventory? inventory = null
     )
     {
         var services = new ServiceCollection();
@@ -2025,6 +2406,11 @@ public sealed class CohortCliTests
                 erasure,
                 sp.GetRequiredService<ScopeToken>().Id
             ));
+        }
+
+        if (inventory is not null)
+        {
+            services.AddScoped<IRetentionInventory>(_ => inventory);
         }
 
         return services.BuildServiceProvider();
@@ -2286,7 +2672,15 @@ public sealed class CohortCliTests
             ValueTask.FromResult(onReadLine());
     }
 
+    private sealed class FakeRetentionInventory(Func<RetentionInventorySnapshot> handler)
+        : IRetentionInventory
+    {
+        public RetentionInventorySnapshot GetSnapshot() => handler();
+    }
+
     private sealed class SampleRecord;
+
+    private sealed class ExemptReferenceRecord;
 
     [Retain("tenanted-records", nameof(Anchor))]
     [RetentionEntityId("20000000-0000-0000-0000-000000000001")]

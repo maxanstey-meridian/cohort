@@ -1,6 +1,46 @@
 # Preview and CLI
 
-Cohort provides both an application service (`IRetentionPreview`) and an optional host-embedded CLI (`Cohort.Cli`) to inspect what a sweep or erasure would do before mutating any data.
+Cohort provides an application preview service (`IRetentionPreview`), a zero-I/O model inventory service (`IRetentionInventory`), and an optional host-embedded CLI (`Cohort.Cli`) to inspect your registered retention schema and what a sweep or erasure would do before mutating any data.
+
+## `IRetentionInventory`
+
+Inject `IRetentionInventory` and call `GetSnapshot()` to inspect every `[Retain]` category, retained entity, relational table, tenancy scope, anchor column, anonymised column, erasure subject kind, and `[ExemptFromRetention]` exemption from Cohort's compiled EF Core model:
+
+```csharp
+using Cohort.Application;
+using Cohort.Domain;
+
+RetentionInventorySnapshot snapshot = retentionInventory.GetSnapshot();
+
+foreach (RetentionCategoryInventory category in snapshot.Categories)
+{
+    Console.WriteLine(
+        $"{category.Category} (requires tenant: {category.RequiresTenant}, entities: {category.Entities.Count})"
+    );
+}
+```
+
+`GetSnapshot()` is synchronous and performs **zero database I/O**. On first call for a given `(IModel, CohortOptions)` pair, it validates the Npgsql provider, `CohortOptions`, and EF Core model (throwing `CohortReadinessException` on misconfiguration), builds the deterministic snapshot, and caches it for subsequent scopes. It does not require `IRetentionRuleProvider` to be registered, so it works in migration, readiness-only, and CI hosts.
+
+### Validating host category coverage
+
+Call `ValidateHostCategories` on the snapshot to compare Cohort's registered categories against your host's settings catalog or ROPA (Record of Processing Activities) using ordinal comparison:
+
+```csharp
+RetentionCategoryCoverageReport report = snapshot.ValidateHostCategories(
+    hostRetentionCatalog.Keys
+);
+
+if (!report.IsComplete)
+{
+    // report.UncoveredRegisteredCategories: registered in Cohort, missing from host catalog
+    // report.UnknownHostCategories: present in host catalog, not registered in Cohort
+}
+```
+
+### Layering host UI and policy metadata
+
+Cohort owns structural retention facts derived from your EF Core model (`Category`, `EntityId`, `ClrType`, `Tables`, `Tenancy`, `RequiresTenant`, `AnchorMember`, `AnchorColumn`, `AnonymisedColumns`, `ErasureSubjectKinds`, and `SupportsErasure`). Your host application owns presentation copy, grouping, authorisation, and tenant policy override storage: join `snapshot.Categories` by `Category` to your own display labels, descriptions, and editable bounds when rendering a retention settings screen or compliance export.
 
 ## `IRetentionPreview`
 
@@ -131,3 +171,23 @@ dotnet run -- cohort dry-run erasure --kind customer --subject <id> --tenant <gu
 ::: info Non-interactive confirmation
 When `--apply` runs without `--yes` on a non-interactive stdin (EOF), Cohort prints an abort message and exits without modifying any rows.
 :::
+
+### `cohort inventory`
+
+Prints the structural retention inventory from `IRetentionInventory.GetSnapshot()` without opening a database connection:
+
+```sh
+# Human-readable aligned tables (Retained Entities and Exempt Entities)
+dotnet run -- cohort inventory
+
+# Formatted camelCase JSON (categories, entities, and exemptEntities)
+dotnet run -- cohort inventory --json
+```
+
+In plain-text mode, `cohort inventory` prints a `Retained Entities` table (`Entity`, `Category`, `EntityId`, `Tenancy`, `Anchor`, `Tables`, `Erasure`) — or `(no retained entities registered)` when none exist — followed by an `Exempt Entities` table (`Entity`, `Tables`, `Reason`) whenever `[ExemptFromRetention]` entities are present. In `--json` mode, `ClrType` is serialised as its full type name and `Tenancy` as `"TenantScoped"` or `"Tenantless"`. If model or option validation fails, Cohort writes the `CohortReadinessException` errors to `stderr` and exits with code `1`.
+
+#### Inventory Flags
+
+| Flag | Required | Description |
+|---|---|---|
+| `--json` | No | Output the retention inventory as formatted JSON. |

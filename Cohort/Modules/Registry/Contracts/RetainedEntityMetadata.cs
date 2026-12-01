@@ -104,6 +104,14 @@ internal sealed record TptHierarchyMetadata(
     int? TenantTableIndex
 );
 
+internal sealed record ExemptTableTarget(string Schema, string TableName);
+
+internal sealed record ExemptEntityMetadata(
+    Type EntityType,
+    string Reason,
+    IReadOnlyList<ExemptTableTarget> Tables
+);
+
 internal sealed record RetainedEntityMetadata(
     Type EntityType,
     Guid EntityId,
@@ -121,7 +129,8 @@ internal sealed record RetainedEntityMetadata(
     IReadOnlyDictionary<string, MappedPropertyMetadata> MappedProperties,
     IReadOnlyList<AnonymiseMemberMetadata> AnonymiseMembers,
     string? AnonymisedAtPropertyName,
-    IReadOnlyList<ErasureSubjectColumnMetadata> ErasureSubjectColumns
+    IReadOnlyList<ErasureSubjectColumnMetadata> ErasureSubjectColumns,
+    string AnchorMember = ""
 )
 {
     internal bool IsEmptyPartialTph =>

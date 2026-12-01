@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Cohort.Domain;
 
 namespace Cohort.Cli;
@@ -58,6 +59,38 @@ internal static class CohortCliFormatter
         true,
         true,
     ];
+
+    private static readonly string[] _inventoryHeaders =
+    [
+        "Entity",
+        "Category",
+        "EntityId",
+        "Tenancy",
+        "Anchor",
+        "Tables",
+        "Erasure",
+    ];
+
+    private static readonly bool[] _inventoryRightAlign =
+    [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    ];
+
+    private static readonly string[] _exemptHeaders = ["Entity", "Tables", "Reason"];
+
+    private static readonly bool[] _exemptRightAlign = [false, false, false];
+
+    private static readonly JsonSerializerOptions _inventoryJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
 
     internal static void WritePreviewTable(
         TextWriter stdout,
@@ -198,6 +231,142 @@ internal static class CohortCliFormatter
             }
         }
     }
+
+    internal static void WriteInventory(TextWriter stdout, RetentionInventorySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(stdout);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        if (snapshot.Entities.Count == 0)
+        {
+            stdout.WriteLine("(no retained entities registered)");
+        }
+        else
+        {
+            stdout.WriteLine("Retained Entities");
+
+            var rows = new string[snapshot.Entities.Count][];
+            for (var i = 0; i < snapshot.Entities.Count; i++)
+            {
+                var entity = snapshot.Entities[i];
+                var anchor = string.Equals(
+                    entity.AnchorMember,
+                    entity.AnchorColumn,
+                    StringComparison.Ordinal
+                )
+                    ? entity.AnchorColumn
+                    : $"{entity.AnchorMember} ({entity.AnchorColumn})";
+                var erasure =
+                    entity.ErasureSubjectKinds.Count == 0
+                        ? "-"
+                        : string.Join(", ", entity.ErasureSubjectKinds);
+
+                rows[i] =
+                [
+                    entity.ClrType.Name,
+                    entity.Category,
+                    entity.EntityId.ToString("D", CultureInfo.InvariantCulture),
+                    entity.Tenancy.ToString(),
+                    anchor,
+                    FormatTables(entity.Tables),
+                    erasure,
+                ];
+            }
+
+            WriteTable(stdout, _inventoryHeaders, _inventoryRightAlign, rows);
+        }
+
+        if (snapshot.ExemptEntities.Count > 0)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine("Exempt Entities");
+
+            var exemptRows = new string[snapshot.ExemptEntities.Count][];
+            for (var i = 0; i < snapshot.ExemptEntities.Count; i++)
+            {
+                var exempt = snapshot.ExemptEntities[i];
+                exemptRows[i] = [exempt.ClrType.Name, FormatTables(exempt.Tables), exempt.Reason];
+            }
+
+            WriteTable(stdout, _exemptHeaders, _exemptRightAlign, exemptRows);
+        }
+    }
+
+    internal static void WriteInventoryJson(TextWriter stdout, RetentionInventorySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(stdout);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        var payload = new InventorySnapshotJson(
+            snapshot
+                .Categories.Select(c => new InventoryCategoryJson(
+                    c.Category,
+                    c.Entities.Select(ToEntityJson).ToArray(),
+                    c.RequiresTenant
+                ))
+                .ToArray(),
+            snapshot.Entities.Select(ToEntityJson).ToArray(),
+            snapshot
+                .ExemptEntities.Select(e => new ExemptEntityJson(
+                    e.ClrType.FullName ?? e.ClrType.Name,
+                    e.Reason,
+                    e.Tables
+                ))
+                .ToArray()
+        );
+
+        stdout.WriteLine(JsonSerializer.Serialize(payload, _inventoryJsonOptions));
+    }
+
+    private static string FormatTables(IReadOnlyList<RetainedTableDescriptor> tables) =>
+        tables.Count == 0
+            ? "-"
+            : string.Join(", ", tables.Select(t => $"{t.Schema}.{t.TableName}"));
+
+    private static RetainedEntityJson ToEntityJson(RetainedEntityDescriptor entity) =>
+        new(
+            entity.EntityId,
+            entity.ClrType.FullName ?? entity.ClrType.Name,
+            entity.Category,
+            entity.AnchorMember,
+            entity.AnchorColumn,
+            entity.Tables,
+            entity.Tenancy.ToString(),
+            entity.AnonymisedColumns,
+            entity.ErasureSubjectKinds,
+            entity.SupportsErasure
+        );
+
+    private sealed record InventorySnapshotJson(
+        IReadOnlyList<InventoryCategoryJson> Categories,
+        IReadOnlyList<RetainedEntityJson> Entities,
+        IReadOnlyList<ExemptEntityJson> ExemptEntities
+    );
+
+    private sealed record InventoryCategoryJson(
+        string Category,
+        IReadOnlyList<RetainedEntityJson> Entities,
+        bool RequiresTenant
+    );
+
+    private sealed record RetainedEntityJson(
+        Guid EntityId,
+        string ClrType,
+        string Category,
+        string AnchorMember,
+        string AnchorColumn,
+        IReadOnlyList<RetainedTableDescriptor> Tables,
+        string Tenancy,
+        IReadOnlyList<string> AnonymisedColumns,
+        IReadOnlyList<string> ErasureSubjectKinds,
+        bool SupportsErasure
+    );
+
+    private sealed record ExemptEntityJson(
+        string ClrType,
+        string Reason,
+        IReadOnlyList<RetainedTableDescriptor> Tables
+    );
 
     private static void WriteTable(
         TextWriter stdout,

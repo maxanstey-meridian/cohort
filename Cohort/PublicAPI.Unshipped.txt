@@ -27,6 +27,8 @@ Cohort.Application.IRetentionHolds
 Cohort.Application.IRetentionHolds.ListActiveAsync(Cohort.Domain.RetainedRow! row, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetentionHold!>!>!
 Cohort.Application.IRetentionHolds.PlaceAsync(Cohort.Domain.PlaceHoldRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Application.PlaceHoldOutcome>!
 Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, Cohort.Domain.TenantContext? tenant = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+Cohort.Application.IRetentionInventory
+Cohort.Application.IRetentionInventory.GetSnapshot() -> Cohort.Domain.RetentionInventorySnapshot!
 Cohort.Application.IRetentionPreview
 Cohort.Application.IRetentionPreview.PreviewErasureAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
 Cohort.Application.IRetentionPreview.PreviewSweepAsync(Cohort.Application.RetentionSweepRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
@@ -182,6 +184,14 @@ Cohort.Domain.ErasureScope.Subject.get -> object!
 Cohort.Domain.ErasureSubjectAttribute
 Cohort.Domain.ErasureSubjectAttribute.ErasureSubjectAttribute(string! kind) -> void
 Cohort.Domain.ErasureSubjectAttribute.Kind.get -> string!
+Cohort.Domain.ExemptEntityDescriptor
+Cohort.Domain.ExemptEntityDescriptor.ClrType.get -> System.Type!
+Cohort.Domain.ExemptEntityDescriptor.ClrType.init -> void
+Cohort.Domain.ExemptEntityDescriptor.ExemptEntityDescriptor(System.Type! ClrType, string! Reason, System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedTableDescriptor!>! Tables) -> void
+Cohort.Domain.ExemptEntityDescriptor.Reason.get -> string!
+Cohort.Domain.ExemptEntityDescriptor.Reason.init -> void
+Cohort.Domain.ExemptEntityDescriptor.Tables.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedTableDescriptor!>!
+Cohort.Domain.ExemptEntityDescriptor.Tables.init -> void
 Cohort.Domain.ExemptFromRetentionAttribute
 Cohort.Domain.ExemptFromRetentionAttribute.ExemptFromRetentionAttribute(string! reason) -> void
 Cohort.Domain.ExemptFromRetentionAttribute.Reason.get -> string!
@@ -200,13 +210,55 @@ Cohort.Domain.RetainAttribute
 Cohort.Domain.RetainAttribute.AnchorMember.get -> string!
 Cohort.Domain.RetainAttribute.Category.get -> string!
 Cohort.Domain.RetainAttribute.RetainAttribute(string! category, string! anchorMember) -> void
+Cohort.Domain.RetainedEntityDescriptor
+Cohort.Domain.RetainedEntityDescriptor.AnchorColumn.get -> string!
+Cohort.Domain.RetainedEntityDescriptor.AnchorColumn.init -> void
+Cohort.Domain.RetainedEntityDescriptor.AnchorMember.get -> string!
+Cohort.Domain.RetainedEntityDescriptor.AnchorMember.init -> void
+Cohort.Domain.RetainedEntityDescriptor.AnonymisedColumns.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetainedEntityDescriptor.AnonymisedColumns.init -> void
+Cohort.Domain.RetainedEntityDescriptor.Category.get -> string!
+Cohort.Domain.RetainedEntityDescriptor.Category.init -> void
+Cohort.Domain.RetainedEntityDescriptor.ClrType.get -> System.Type!
+Cohort.Domain.RetainedEntityDescriptor.ClrType.init -> void
+Cohort.Domain.RetainedEntityDescriptor.EntityId.get -> System.Guid
+Cohort.Domain.RetainedEntityDescriptor.EntityId.init -> void
+Cohort.Domain.RetainedEntityDescriptor.ErasureSubjectKinds.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetainedEntityDescriptor.ErasureSubjectKinds.init -> void
+Cohort.Domain.RetainedEntityDescriptor.RetainedEntityDescriptor(System.Guid EntityId, System.Type! ClrType, string! Category, string! AnchorMember, string! AnchorColumn, System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedTableDescriptor!>! Tables, Cohort.Domain.RetentionTenancyScope Tenancy, System.Collections.Generic.IReadOnlyList<string!>! AnonymisedColumns, System.Collections.Generic.IReadOnlyList<string!>! ErasureSubjectKinds) -> void
+Cohort.Domain.RetainedEntityDescriptor.SupportsErasure.get -> bool
+Cohort.Domain.RetainedEntityDescriptor.Tables.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedTableDescriptor!>!
+Cohort.Domain.RetainedEntityDescriptor.Tables.init -> void
+Cohort.Domain.RetainedEntityDescriptor.Tenancy.get -> Cohort.Domain.RetentionTenancyScope
+Cohort.Domain.RetainedEntityDescriptor.Tenancy.init -> void
 Cohort.Domain.RetainedRow
 Cohort.Domain.RetainedRow.EntityId.get -> System.Guid
 Cohort.Domain.RetainedRow.Equals(Cohort.Domain.RetainedRow? other) -> bool
 Cohort.Domain.RetainedRow.KeyValues.get -> System.Collections.Generic.IReadOnlyList<object!>!
 Cohort.Domain.RetainedRow.TenantId.get -> System.Guid?
+Cohort.Domain.RetainedTableDescriptor
+Cohort.Domain.RetainedTableDescriptor.RetainedTableDescriptor(string! Schema, string! TableName) -> void
+Cohort.Domain.RetainedTableDescriptor.Schema.get -> string!
+Cohort.Domain.RetainedTableDescriptor.Schema.init -> void
+Cohort.Domain.RetainedTableDescriptor.TableName.get -> string!
+Cohort.Domain.RetainedTableDescriptor.TableName.init -> void
 Cohort.Domain.RetentionAnonymisedAtAttribute
 Cohort.Domain.RetentionAnonymisedAtAttribute.RetentionAnonymisedAtAttribute() -> void
+Cohort.Domain.RetentionCategoryCoverageReport
+Cohort.Domain.RetentionCategoryCoverageReport.IsComplete.get -> bool
+Cohort.Domain.RetentionCategoryCoverageReport.RetentionCategoryCoverageReport(System.Collections.Generic.IReadOnlyList<string!>! UncoveredRegisteredCategories, System.Collections.Generic.IReadOnlyList<string!>! UnknownHostCategories) -> void
+Cohort.Domain.RetentionCategoryCoverageReport.UncoveredRegisteredCategories.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetentionCategoryCoverageReport.UncoveredRegisteredCategories.init -> void
+Cohort.Domain.RetentionCategoryCoverageReport.UnknownHostCategories.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.RetentionCategoryCoverageReport.UnknownHostCategories.init -> void
+Cohort.Domain.RetentionCategoryInventory
+Cohort.Domain.RetentionCategoryInventory.Category.get -> string!
+Cohort.Domain.RetentionCategoryInventory.Category.init -> void
+Cohort.Domain.RetentionCategoryInventory.Entities.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedEntityDescriptor!>!
+Cohort.Domain.RetentionCategoryInventory.Entities.init -> void
+Cohort.Domain.RetentionCategoryInventory.RequiresTenant.get -> bool
+Cohort.Domain.RetentionCategoryInventory.RequiresTenant.init -> void
+Cohort.Domain.RetentionCategoryInventory.RetentionCategoryInventory(string! Category, System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedEntityDescriptor!>! Entities, bool RequiresTenant) -> void
 Cohort.Domain.RetentionEntityIdAttribute
 Cohort.Domain.RetentionEntityIdAttribute.Id.get -> string!
 Cohort.Domain.RetentionEntityIdAttribute.RetentionEntityIdAttribute(string! id) -> void
@@ -223,6 +275,15 @@ Cohort.Domain.RetentionHold.Reason.init -> void
 Cohort.Domain.RetentionHold.RetentionHold(System.Guid HoldId, Cohort.Domain.RetainedRow! Row, string! Reason, System.DateTimeOffset CreatedAt, System.DateTimeOffset? ExpiresAt) -> void
 Cohort.Domain.RetentionHold.Row.get -> Cohort.Domain.RetainedRow!
 Cohort.Domain.RetentionHold.Row.init -> void
+Cohort.Domain.RetentionInventorySnapshot
+Cohort.Domain.RetentionInventorySnapshot.Categories.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetentionCategoryInventory!>!
+Cohort.Domain.RetentionInventorySnapshot.Categories.init -> void
+Cohort.Domain.RetentionInventorySnapshot.Entities.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedEntityDescriptor!>!
+Cohort.Domain.RetentionInventorySnapshot.Entities.init -> void
+Cohort.Domain.RetentionInventorySnapshot.ExemptEntities.get -> System.Collections.Generic.IReadOnlyList<Cohort.Domain.ExemptEntityDescriptor!>!
+Cohort.Domain.RetentionInventorySnapshot.ExemptEntities.init -> void
+Cohort.Domain.RetentionInventorySnapshot.RetentionInventorySnapshot(System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetentionCategoryInventory!>! Categories, System.Collections.Generic.IReadOnlyList<Cohort.Domain.RetainedEntityDescriptor!>! Entities, System.Collections.Generic.IReadOnlyList<Cohort.Domain.ExemptEntityDescriptor!>! ExemptEntities) -> void
+Cohort.Domain.RetentionInventorySnapshot.ValidateHostCategories(System.Collections.Generic.IEnumerable<string!>! knownCategories) -> Cohort.Domain.RetentionCategoryCoverageReport!
 Cohort.Domain.RetentionPeriod
 Cohort.Domain.RetentionPeriod.Days.get -> int
 Cohort.Domain.RetentionPeriod.Days.init -> void
@@ -273,6 +334,9 @@ Cohort.Domain.RetentionSweepResult.StartedAt.get -> System.DateTimeOffset
 Cohort.Domain.RetentionSweepResult.StartedAt.init -> void
 Cohort.Domain.RetentionSweepResult.SweepId.get -> System.Guid
 Cohort.Domain.RetentionSweepResult.SweepId.init -> void
+Cohort.Domain.RetentionTenancyScope
+Cohort.Domain.RetentionTenancyScope.Tenantless = 1 -> Cohort.Domain.RetentionTenancyScope
+Cohort.Domain.RetentionTenancyScope.TenantScoped = 0 -> Cohort.Domain.RetentionTenancyScope
 Cohort.Domain.RetentionTenantAttribute
 Cohort.Domain.RetentionTenantAttribute.RetentionTenantAttribute() -> void
 Cohort.Domain.RetentionTenantlessAttribute

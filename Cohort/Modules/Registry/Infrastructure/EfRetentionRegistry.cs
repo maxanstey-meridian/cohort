@@ -27,16 +27,23 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
 
     private readonly Dictionary<Guid, RetainedEntityMetadata> _byEntityId;
 
-    private EfRetentionRegistry(string cohortSchema, IReadOnlyList<RetainedEntityMetadata> entities)
+    private EfRetentionRegistry(
+        string cohortSchema,
+        IReadOnlyList<RetainedEntityMetadata> entities,
+        IReadOnlyList<ExemptEntityMetadata> exemptEntities
+    )
     {
         CohortSchema = cohortSchema;
         Entities = entities;
+        ExemptEntities = exemptEntities;
         _byEntityId = entities.ToDictionary(e => e.EntityId);
     }
 
     public string CohortSchema { get; }
 
     public IReadOnlyList<RetainedEntityMetadata> Entities { get; }
+
+    public IReadOnlyList<ExemptEntityMetadata> ExemptEntities { get; }
 
     public bool TryGetByEntityId(
         Guid entityId,
@@ -95,7 +102,16 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             return (true, providerName);
         }
 
-        var internalServices = ((IInfrastructure<IServiceProvider>)dbContext).Instance;
+        IServiceProvider internalServices;
+        try
+        {
+            internalServices = ((IInfrastructure<IServiceProvider>)dbContext).Instance;
+        }
+        catch (InvalidOperationException)
+        {
+            return (false, providerName);
+        }
+
         var contextOptions = internalServices.GetService<IDbContextOptions>();
         if (contextOptions is not null)
         {
@@ -182,6 +198,7 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             .ToList();
 
         var entities = new List<RetainedEntityMetadata>();
+        var exemptEntities = new List<ExemptEntityMetadata>();
 
         foreach (var entityType in nonOwnedEntities)
         {
@@ -189,6 +206,27 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
             var retainAttr = clrType.GetCustomAttribute<RetainAttribute>(inherit: false);
             if (retainAttr is null)
             {
+                var exemptAttr = clrType.GetCustomAttribute<ExemptFromRetentionAttribute>(
+                    inherit: false
+                );
+                if (exemptAttr is not null)
+                {
+                    var exemptTableMapping = TryGetOwnTableMapping(entityType, defaultSchema);
+                    IReadOnlyList<ExemptTableTarget> exemptTables = exemptTableMapping is not null
+                        ?
+                        [
+                            new ExemptTableTarget(
+                                exemptTableMapping.Table.Schema ?? defaultSchema,
+                                exemptTableMapping.Table.Name
+                            ),
+                        ]
+                        : [];
+
+                    exemptEntities.Add(
+                        new ExemptEntityMetadata(clrType, exemptAttr.Reason, exemptTables)
+                    );
+                }
+
                 continue;
             }
 
@@ -340,12 +378,13 @@ internal sealed class EfRetentionRegistry : IRetentionRegistry
                     MappedProperties: mappedProperties,
                     AnonymiseMembers: anonymiseMembers,
                     AnonymisedAtPropertyName: anonymisedAtPropertyName,
-                    ErasureSubjectColumns: erasureSubjectColumns
+                    ErasureSubjectColumns: erasureSubjectColumns,
+                    AnchorMember: retainAttr.AnchorMember
                 )
             );
         }
 
-        return new EfRetentionRegistry(cohortSchema, entities);
+        return new EfRetentionRegistry(cohortSchema, entities, exemptEntities);
     }
 
     private static TphFilterMetadata? BuildTphFilter(

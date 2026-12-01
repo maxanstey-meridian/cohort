@@ -13,9 +13,9 @@ Cohort enforces data retention, legal holds, and data-subject erasure directly i
 Install the core library, and optionally add the host-embedded CLI package:
 
 ```sh
-dotnet add package Cohort
+dotnet add package Cohort --prerelease
 # Optional: host-embedded dry-run and live sweep CLI
-dotnet add package Cohort.Cli
+dotnet add package Cohort.Cli --prerelease
 ```
 
 ## Three-Step Setup

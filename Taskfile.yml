@@ -42,7 +42,13 @@ tasks:
   plumb:
     desc: Run Plumb architecture and tooling checks
     cmds:
-      - ${PLUMB:-$HOME/Sites/plumb/plumb} .
+      - |
+        PLUMB_BIN="${PLUMB:-$HOME/Sites/plumb/plumb}"
+        if [ -x "$PLUMB_BIN" ]; then
+          "$PLUMB_BIN" .
+        else
+          echo "Skipping plumb: $PLUMB_BIN not found or not executable"
+        fi
 
   gate:
     desc: Run format:check, plumb, build, and test in order

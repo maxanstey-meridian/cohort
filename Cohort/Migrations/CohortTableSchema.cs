@@ -8,6 +8,8 @@ internal static class CohortTableSchema
     internal const string DefaultSchema = "public";
 
     internal const string RetentionHoldsTable = "retention_holds";
+    internal const string RetentionHoldsActiveIndexName =
+        "ix_retention_holds_active_entity_record_key";
     internal const string RetentionRunsTable = "retention_runs";
     internal const string RetentionRunEntitySummariesTable = "retention_run_entity_summaries";
     internal const string RetentionRunRowsTable = "retention_run_rows";

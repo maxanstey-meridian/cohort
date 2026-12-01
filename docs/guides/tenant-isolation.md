@@ -107,4 +107,6 @@ Runtime application roles often lack PostgreSQL DDL privileges (`CREATE FUNCTION
 1. **Install in EF Core migrations:** Call `migrationBuilder.CreateCohortHoldGuard()` and `migrationBuilder.GuardHeldRows(table, entityId, schema, cohortSchema)` inside your migrations.
 2. **Dedicated migration-job readiness pass:** Run `IRetentionReadiness.EnsureReadyAsync` during deployment using a table-owner connection. `IRetentionReadiness` does **not** require `IRetentionRuleProvider` to be registered, so a minimal migration/ops host can verify the schema and install triggers before the least-privilege application starts.
 
+When hold-guard functions and triggers are already installed, `IRetentionReadiness.EnsureReadyAsync` detects them in `pg_catalog` and skips all runtime DDL.
+
 Because `cohort_guard_delete` and `cohort_guard_truncate` are created with `SECURITY DEFINER`, direct `DELETE` and `TRUNCATE` triggers can query `retention_holds` reliably even when RLS policies restrict the caller's role.

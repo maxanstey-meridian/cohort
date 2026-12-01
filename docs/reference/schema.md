@@ -36,6 +36,10 @@ Stores active, expired, and soft-removed per-row legal holds.
 
 A hold is active when `removed_at IS NULL` and (`expires_at IS NULL` or `expires_at > clock_timestamp()`—or `LEAST(@asOf, clock_timestamp())` during timestamped sweep/erasure evaluation).
 
+**Indexes:**
+
+- `ix_retention_holds_active_entity_record_key` — Partial B-tree index on `(entity_id, record_key) WHERE removed_at IS NULL`. Serves `cohort_guard_delete`, `cohort_guard_truncate`, `IRetentionHolds.ListActiveAsync`, and sweep/erasure active-hold lookups while excluding soft-removed rows.
+
 ### `retention_runs`
 
 Records one row per `IRetentionSweep.ExecuteAsync` or `IRetentionErasure.ExecuteAsync` invocation.

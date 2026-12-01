@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Cohort.Domain;
 using Cohort.Migrations;
 using Cohort.Tests.Support;
@@ -57,6 +58,18 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
                 .Should()
                 .BeEquivalentTo(expected.Columns);
         }
+
+        var holdsEntity = entityTypes.Single(e =>
+            e.GetTableName() == CohortTableSchema.RetentionHoldsTable
+        );
+        var activeHoldIndex = holdsEntity
+            .GetIndexes()
+            .Single(i => i.GetDatabaseName() == CohortTableSchema.RetentionHoldsActiveIndexName);
+        activeHoldIndex
+            .Properties.Select(p => p.GetColumnName())
+            .Should()
+            .Equal("entity_id", "record_key");
+        activeHoldIndex.GetFilter().Should().Be("removed_at IS NULL");
     }
 
     [Fact]
@@ -645,6 +658,154 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
         ex.Which.SqlState.Should().Be(PostgresErrorCodes.UndefinedTable);
     }
 
+    [Fact]
+    public async Task ConfigureCohortTables_creates_active_hold_partial_index_in_default_and_custom_schemas_and_postgres_uses_it()
+    {
+        await using var defaultDatabase = await fixture.CreateDatabaseAsync();
+
+        var defaultOptions = new DbContextOptionsBuilder<GuardTestDbContext>()
+            .UseNpgsql(defaultDatabase.AdminConnectionString)
+            .Options;
+        await using (var context = new GuardTestDbContext(defaultOptions))
+        {
+            await context.Database.EnsureCreatedAsync();
+        }
+
+        await using (var connection = new NpgsqlConnection(defaultDatabase.AdminConnectionString))
+        {
+            await connection.OpenAsync();
+
+            var defaultIndexDef = await ExecuteScalarStringAsync(
+                connection,
+                """
+                SELECT indexdef
+                FROM pg_catalog.pg_indexes
+                WHERE schemaname = @schema
+                  AND tablename = @table
+                  AND indexname = @indexName;
+                """,
+                ("schema", CohortTableSchema.DefaultSchema),
+                ("table", CohortTableSchema.RetentionHoldsTable),
+                ("indexName", CohortTableSchema.RetentionHoldsActiveIndexName)
+            );
+            defaultIndexDef.Should().NotBeNullOrWhiteSpace();
+            defaultIndexDef.Should().Contain("(entity_id, record_key)");
+            defaultIndexDef.Should().Contain("WHERE (removed_at IS NULL)");
+
+            await InsertHoldAsync(
+                connection,
+                CohortTableSchema.DefaultSchema,
+                _singleKeyEntityId,
+                "42",
+                expiresAtSql: "NULL",
+                removedAtSql: "NULL"
+            );
+            await InsertHoldAsync(
+                connection,
+                CohortTableSchema.DefaultSchema,
+                _singleKeyEntityId,
+                "43",
+                expiresAtSql: "NULL",
+                removedAtSql: "clock_timestamp() - interval '1 minute'"
+            );
+            await InsertHoldAsync(
+                connection,
+                CohortTableSchema.DefaultSchema,
+                _singleKeyEntityId,
+                "44",
+                expiresAtSql: "NULL",
+                removedAtSql: "clock_timestamp() - interval '2 minutes'"
+            );
+
+            await ExecuteNonQueryAsync(connection, "SET enable_seqscan = off;");
+
+            var explainJson = await ExecuteScalarStringAsync(
+                connection,
+                """
+                EXPLAIN (FORMAT JSON)
+                SELECT hold_id
+                FROM public.retention_holds
+                WHERE entity_id = @entityId
+                  AND record_key = @recordKey
+                  AND removed_at IS NULL;
+                """,
+                ("entityId", _singleKeyEntityId),
+                ("recordKey", "42")
+            );
+            explainJson.Should().NotBeNullOrWhiteSpace();
+
+            using var document = JsonDocument.Parse(explainJson!);
+            var rootPlan = document.RootElement[0].GetProperty("Plan");
+            var matchedNodeType = FindActiveHoldIndexNodeType(
+                rootPlan,
+                CohortTableSchema.RetentionHoldsActiveIndexName
+            );
+            matchedNodeType.Should().BeOneOf("Index Scan", "Index Only Scan", "Bitmap Index Scan");
+        }
+
+        await using var customDatabase = await fixture.CreateDatabaseAsync();
+
+        await using (var connection = new NpgsqlConnection(customDatabase.AdminConnectionString))
+        {
+            await connection.OpenAsync();
+            await ExecuteNonQueryAsync(
+                connection,
+                "CREATE SCHEMA cohort_custom; CREATE SCHEMA app_custom;"
+            );
+
+            var customOptions = new DbContextOptionsBuilder<CustomSchemaDbContext>()
+                .UseNpgsql(customDatabase.AdminConnectionString)
+                .Options;
+            await using (var context = new CustomSchemaDbContext(customOptions))
+            {
+                await context.Database.EnsureCreatedAsync();
+            }
+
+            var customIndexDef = await ExecuteScalarStringAsync(
+                connection,
+                """
+                SELECT indexdef
+                FROM pg_catalog.pg_indexes
+                WHERE schemaname = @schema
+                  AND tablename = @table
+                  AND indexname = @indexName;
+                """,
+                ("schema", "cohort_custom"),
+                ("table", CohortTableSchema.RetentionHoldsTable),
+                ("indexName", CohortTableSchema.RetentionHoldsActiveIndexName)
+            );
+            customIndexDef.Should().NotBeNullOrWhiteSpace();
+            customIndexDef.Should().Contain("(entity_id, record_key)");
+            customIndexDef.Should().Contain("WHERE (removed_at IS NULL)");
+        }
+    }
+
+    private static string? FindActiveHoldIndexNodeType(JsonElement planNode, string indexName)
+    {
+        if (
+            planNode.TryGetProperty("Index Name", out var indexNameElement)
+            && string.Equals(indexNameElement.GetString(), indexName, StringComparison.Ordinal)
+            && planNode.TryGetProperty("Node Type", out var nodeTypeElement)
+        )
+        {
+            return nodeTypeElement.GetString();
+        }
+
+        if (planNode.TryGetProperty("Plans", out var childPlans))
+        {
+            foreach (var child in childPlans.EnumerateArray())
+            {
+                var matched = FindActiveHoldIndexNodeType(child, indexName);
+                if (matched is not null)
+                {
+                    return matched;
+                }
+            }
+        }
+
+        return null;
+    }
+
     private static async Task InsertHoldAsync(
         NpgsqlConnection connection,
         string cohortSchema,
@@ -683,10 +844,16 @@ public sealed class CohortHoldGuardSqlTests(PostgresContainerFixture fixture)
 
     private static async Task<string?> ExecuteScalarStringAsync(
         NpgsqlConnection connection,
-        string sql
+        string sql,
+        params (string Name, object Value)[] parameters
     )
     {
         await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
         var result = await command.ExecuteScalarAsync();
         return result is DBNull or null
             ? null

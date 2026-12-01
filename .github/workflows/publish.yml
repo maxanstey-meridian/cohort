@@ -28,6 +28,9 @@ jobs:
       - name: Build
         run: dotnet build Cohort.slnx -c Release --no-restore
 
+      - name: Test
+        run: dotnet test Cohort.slnx -c Release --no-build --filter "OracleStatus!=shortfall"
+
       - name: Pack
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then

@@ -81,3 +81,8 @@ Every live `IRetentionSweep` and `IRetentionErasure` run writes an audit trail t
 1. **`retention_runs`** — Records `run_id`, `tenant_id`, `run_kind` (`"sweep"` or `"erasure"`), `status` (`"running"`, `"completed"`, or `"failed"`), `started_at`, and `completed_at`.
 2. **`retention_run_entity_summaries`** — Records per-entity `affected`, `held`, `blocked`, `deferred`, and `null_anchor` counts.
 3. **`retention_run_rows`** — Records `(run_id, entity_id, record_key)` for every row retired during a **sweep** (`Purge`, `SoftDelete`, or `Anonymise`), and stays **empty** during **erasure** so erased subject keys are never retained in the ledger.
+
+## Operational Notes
+
+- **Per-`DELETE` hold-guard trigger cost:** Every guarded table runs a statement-level `AFTER DELETE` transition-table trigger (`cohort_guard_delete`) that checks deleted primary keys against active holds in `retention_holds`. The partial index `ix_retention_holds_active_entity_record_key` on `(entity_id, record_key) WHERE removed_at IS NULL` keeps those lookups indexed and excludes soft-removed holds, while bulk deletes amortise the check once per statement rather than once per row.
+- **Zero runtime DDL when pre-installed:** When hold-guard functions and triggers are pre-installed—either by running `IRetentionReadiness.EnsureReadyAsync` in a table-owner migration job or by calling `CreateCohortHoldGuard` and `GuardHeldRows` in EF Core migrations—readiness detects the existing objects and skips all runtime DDL automatically.

@@ -1,7 +1,7 @@
 <h1 align="center">Cohort</h1>
 
 <p align="center">
-  <a href="https://www.nuget.org/packages/Cohort"><img src="https://img.shields.io/nuget/v/Cohort.svg" alt="NuGet"></a>
+  <a href="https://www.nuget.org/packages/Cohort"><img src="https://img.shields.io/nuget/vpre/Cohort.svg" alt="NuGet"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
 </p>
 
@@ -18,9 +18,9 @@ It gives you the same outcome as a folder of nightly SQL cleanup jobs, except th
 ## Install
 
 ```sh
-dotnet add package Cohort
+dotnet add package Cohort --prerelease
 # Optional: host-embedded dry-run and live sweep CLI
-dotnet add package Cohort.Cli
+dotnet add package Cohort.Cli --prerelease
 ```
 
 ## Three steps in

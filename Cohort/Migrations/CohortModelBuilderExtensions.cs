@@ -63,6 +63,10 @@ public static class CohortModelBuilderExtensions
                 .IsRequired(false);
 
             entity.HasKey("hold_id");
+            entity
+                .HasIndex("entity_id", "record_key")
+                .HasDatabaseName(CohortTableSchema.RetentionHoldsActiveIndexName)
+                .HasFilter("removed_at IS NULL");
         });
 
         modelBuilder.Entity<CohortTableSchema.CohortRetentionRunRecord>(entity =>

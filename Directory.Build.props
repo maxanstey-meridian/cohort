@@ -9,7 +9,7 @@
         <GenerateDocumentationFile>true</GenerateDocumentationFile>
         <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
         <Deterministic>true</Deterministic>
-        <Version>1.0.0-rc.2</Version>
+        <Version>1.0.0-rc.3</Version>
         <Authors>Max Anstey</Authors>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
         <PackageProjectUrl>https://maxanstey-meridian.github.io/cohort/</PackageProjectUrl>

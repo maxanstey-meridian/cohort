@@ -28,6 +28,7 @@ export default defineConfig({
         text: 'Guides',
         items: [
           { text: 'Retention Rules', link: '/guides/retention-rules' },
+          { text: 'Policy Overrides', link: '/guides/policy-overrides' },
           {
             text: 'Strategies and Anonymisation',
             link: '/guides/strategies-and-anonymisation',

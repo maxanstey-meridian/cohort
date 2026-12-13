@@ -258,7 +258,8 @@ internal static class PostgresBatchSweepEngine
             CancellationToken,
             Task<TResult>
         > executeTptAsync,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Func<TTableTotals, bool>? shouldStop = null
     )
     {
         var scopedTenantId = RetentionRunPipeline.ResolveScopedTenantId(entity, tenantId);
@@ -298,7 +299,8 @@ internal static class PostgresBatchSweepEngine
                         addTotals,
                         buildResult,
                         executeSingleTableAsync,
-                        cancellationToken
+                        cancellationToken,
+                        shouldStop
                     )
                     .ConfigureAwait(false);
 
@@ -1767,7 +1769,8 @@ internal static class PostgresBatchSweepEngine
             CancellationToken,
             Task<TTableTotals>
         > executeSingleTableAsync,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Func<TTableTotals, bool>? shouldStop = null
     )
     {
         var totals = zeroTotals;
@@ -1785,6 +1788,10 @@ internal static class PostgresBatchSweepEngine
                 .ConfigureAwait(false);
 
             totals = addTotals(totals, tableTotals);
+            if (shouldStop is not null && shouldStop(totals))
+            {
+                break;
+            }
         }
 
         return buildResult(scopedTenantId, totals);

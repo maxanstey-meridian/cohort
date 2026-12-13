@@ -30,6 +30,7 @@ Cohort.Application.IRetentionHolds.RemoveAsync(System.Guid holdId, Cohort.Domain
 Cohort.Application.IRetentionInventory
 Cohort.Application.IRetentionInventory.GetSnapshot() -> Cohort.Domain.RetentionInventorySnapshot!
 Cohort.Application.IRetentionPreview
+Cohort.Application.IRetentionPreview.CheckErasureAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.ErasureCheckResult!>!
 Cohort.Application.IRetentionPreview.PreviewErasureAsync(Cohort.Application.RetentionErasureRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
 Cohort.Application.IRetentionPreview.PreviewSweepAsync(Cohort.Application.RetentionSweepRequest! request, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<Cohort.Domain.RetentionPreviewResult!>!
 Cohort.Application.IRetentionReadiness
@@ -162,6 +163,28 @@ Cohort.Domain.EntitySweepCount.Strategy.get -> Cohort.Domain.RetentionStrategy
 Cohort.Domain.EntitySweepCount.Strategy.init -> void
 Cohort.Domain.EntitySweepCount.TenantId.get -> System.Guid?
 Cohort.Domain.EntitySweepCount.TenantId.init -> void
+Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureBlockReason.EntityFailure = 8 -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureBlockReason.ForeignKeyBlocked = 2 -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureBlockReason.Held = 1 -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureBlockReason.LegalMinRetained = 4 -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureBlockReason.None = 0 -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureCheckResult
+Cohort.Domain.ErasureCheckResult.BlockingCategory.get -> string?
+Cohort.Domain.ErasureCheckResult.BlockingCategory.init -> void
+Cohort.Domain.ErasureCheckResult.BlockingEntityType.get -> System.Type?
+Cohort.Domain.ErasureCheckResult.BlockingEntityType.init -> void
+Cohort.Domain.ErasureCheckResult.BlockReason.get -> Cohort.Domain.ErasureBlockReason
+Cohort.Domain.ErasureCheckResult.BlockReason.init -> void
+Cohort.Domain.ErasureCheckResult.CanErase.get -> bool
+Cohort.Domain.ErasureCheckResult.CanErase.init -> void
+Cohort.Domain.ErasureCheckResult.Caveats.get -> System.Collections.Generic.IReadOnlyList<string!>!
+Cohort.Domain.ErasureCheckResult.Caveats.init -> void
+Cohort.Domain.ErasureCheckResult.CheckedAt.get -> System.DateTimeOffset
+Cohort.Domain.ErasureCheckResult.CheckedAt.init -> void
+Cohort.Domain.ErasureCheckResult.ErasureCheckResult(System.DateTimeOffset CheckedAt, bool CanErase, Cohort.Domain.ErasureBlockReason BlockReason, System.Type? BlockingEntityType, string? BlockingCategory, string? FailureMessage, System.Collections.Generic.IReadOnlyList<string!>! Caveats) -> void
+Cohort.Domain.ErasureCheckResult.FailureMessage.get -> string?
+Cohort.Domain.ErasureCheckResult.FailureMessage.init -> void
 Cohort.Domain.ErasureResult
 Cohort.Domain.ErasureResult.Complete.get -> bool
 Cohort.Domain.ErasureResult.Complete.init -> void
@@ -299,9 +322,11 @@ Cohort.Domain.RetentionPreviewResult.Counts.get -> System.Collections.Generic.IR
 Cohort.Domain.RetentionPreviewResult.Counts.init -> void
 Cohort.Domain.RetentionPreviewResult.EntityFailures.get -> System.Collections.Generic.IReadOnlyList<string!>!
 Cohort.Domain.RetentionPreviewResult.EntityFailures.init -> void
+Cohort.Domain.RetentionPreviewResult.ErasureBlockReasons.get -> Cohort.Domain.ErasureBlockReason
 Cohort.Domain.RetentionPreviewResult.PreviewedAt.get -> System.DateTimeOffset
 Cohort.Domain.RetentionPreviewResult.PreviewedAt.init -> void
 Cohort.Domain.RetentionPreviewResult.RetentionPreviewResult(System.DateTimeOffset PreviewedAt, System.Collections.Generic.IReadOnlyList<Cohort.Domain.EntityPreviewCount!>! Counts, System.Collections.Generic.IReadOnlyList<string!>! EntityFailures, System.Collections.Generic.IReadOnlyList<string!>! Caveats) -> void
+Cohort.Domain.RetentionPreviewResult.WouldCompleteErasure.get -> bool
 Cohort.Domain.RetentionResolutionContext
 Cohort.Domain.RetentionResolutionContext.Category.get -> string!
 Cohort.Domain.RetentionResolutionContext.Category.init -> void

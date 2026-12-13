@@ -2490,6 +2490,8 @@ public sealed class CohortCliTests
 
     private sealed record PreviewErasureCall(RetentionErasureRequest Request, Guid ScopeId);
 
+    private sealed record CheckErasureCall(RetentionErasureRequest Request, Guid ScopeId);
+
     private sealed record LiveSweepCall(RetentionSweepRequest Request, Guid ScopeId);
 
     private sealed record LiveErasureCall(RetentionErasureRequest Request, Guid ScopeId);
@@ -2498,6 +2500,7 @@ public sealed class CohortCliTests
     {
         public List<PreviewSweepCall> SweepCalls { get; } = [];
         public List<PreviewErasureCall> ErasureCalls { get; } = [];
+        public List<CheckErasureCall> CheckErasureCalls { get; } = [];
 
         public Func<
             RetentionSweepRequest,
@@ -2510,6 +2513,12 @@ public sealed class CohortCliTests
             CancellationToken,
             RetentionPreviewResult
         >? ErasureHandler { get; set; }
+
+        public Func<
+            RetentionErasureRequest,
+            CancellationToken,
+            ErasureCheckResult
+        >? CheckErasureHandler { get; set; }
     }
 
     private sealed class ScopedPreviewAdapter(FakeRetentionPreview inner, Guid scopeId)
@@ -2536,6 +2545,26 @@ public sealed class CohortCliTests
             inner.ErasureCalls.Add(new PreviewErasureCall(request, scopeId));
             var result = inner.ErasureHandler?.Invoke(request, cancellationToken)
                 ?? new RetentionPreviewResult(_asOf, [], [], []);
+            return Task.FromResult(result);
+        }
+
+        public Task<ErasureCheckResult> CheckErasureAsync(
+            RetentionErasureRequest request,
+            CancellationToken cancellationToken = default
+        )
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            inner.CheckErasureCalls.Add(new CheckErasureCall(request, scopeId));
+            var result = inner.CheckErasureHandler?.Invoke(request, cancellationToken)
+                ?? new ErasureCheckResult(
+                    _asOf,
+                    true,
+                    ErasureBlockReason.None,
+                    null,
+                    null,
+                    null,
+                    []
+                );
             return Task.FromResult(result);
         }
     }

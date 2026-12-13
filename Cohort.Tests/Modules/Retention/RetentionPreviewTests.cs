@@ -4,6 +4,7 @@ using Cohort.Hosting;
 using Cohort.Migrations;
 using Cohort.Modules.Registry.Contracts;
 using Cohort.Modules.Retention.Application;
+using Cohort.Modules.Retention.Application.Ports;
 using Cohort.Tests.Support;
 using Cohort.Tests.Support.Postgres;
 using FluentAssertions;
@@ -1523,6 +1524,786 @@ public sealed class RetentionPreviewTests(PostgresContainerFixture fixture)
         londonErasureCount.RetainedCount.Should().Be(0);
     }
 
+    [Fact]
+    public async Task CheckErasureAsync_validates_arguments_rule_provider_and_execution_scope_before_readiness()
+    {
+        var readinessProbe = new CountingReadiness();
+        var clock = new FakeTimeProvider(
+            new DateTimeOffset(2026, 6, 15, 14, 30, 0, TimeSpan.FromHours(2))
+        );
+
+        // SingleTenant mode without IRetentionRuleProvider
+        await using (
+            var host = await CreateHostAsync<ValidationPreviewDbContext>(
+                ruleProvider: null,
+                configureOptions: options => options.SingleTenant(),
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton<TimeProvider>(clock);
+                    services.AddScoped<ICohortReadiness>(_ => readinessProbe);
+                }
+            )
+        )
+        {
+            var nullRequest = () => host.Preview.CheckErasureAsync(null!);
+            await nullRequest.Should().ThrowAsync<ArgumentNullException>();
+
+            var blankKind = () =>
+                host.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Untenanted(ErasureScope.For("   ", Guid.NewGuid()))
+                );
+            await blankKind.Should().ThrowAsync<ArgumentException>();
+
+            var invalidTx = () =>
+                host.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("user", Guid.NewGuid()),
+                        transaction: (ErasureTransaction)999
+                    )
+                );
+            await invalidTx.Should().ThrowAsync<ArgumentOutOfRangeException>();
+
+            var tenantedInSingleTenant = () =>
+                host.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Tenanted(
+                        new TenantContext(Guid.NewGuid()),
+                        ErasureScope.For("user", Guid.NewGuid())
+                    )
+                );
+            await tenantedInSingleTenant.Should().ThrowAsync<InvalidOperationException>();
+
+            var missingProvider = () =>
+                host.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Untenanted(ErasureScope.For("user", Guid.NewGuid()))
+                );
+            await missingProvider
+                .Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("*IRetentionRuleProvider*");
+
+            readinessProbe.Calls.Should().Be(0);
+        }
+
+        // MultiTenant mode validates empty Tenant.Id before readiness
+        await using (
+            var multiHost = await CreateHostAsync<MultiTenantValidationDbContext>(
+                ruleProvider: new StaticRuleProvider(),
+                configureOptions: options => options.MultiTenant("TenantId"),
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton<TimeProvider>(clock);
+                    services.AddScoped<ICohortReadiness>(_ => readinessProbe);
+                }
+            )
+        )
+        {
+            var emptyTenant = () =>
+                multiHost.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Tenanted(
+                        new TenantContext(Guid.Empty),
+                        ErasureScope.For("user", Guid.NewGuid())
+                    )
+                );
+            await emptyTenant.Should().ThrowAsync<ArgumentException>();
+
+            readinessProbe.Calls.Should().Be(0);
+        }
+
+        // ErasureTransaction.Caller succeeds without an active caller transaction, and CheckedAt
+        // uses TimeProvider UTC while request.At drives LegalMin cutoffs.
+        var subjectId = Guid.Parse("55555555-1111-1111-1111-111111111111");
+        await using (
+            var host = await CreateHostAsync<ValidationPreviewDbContext>(
+                ruleProvider: new StaticRuleProvider(
+                    (
+                        "val-rows",
+                        new RetentionRule(
+                            RetentionPeriod.FromDays(30),
+                            RetentionStrategy.Purge,
+                            LegalMin: RetentionPeriod.FromDays(30)
+                        )
+                    )
+                ),
+                configureOptions: options => options.SingleTenant(),
+                extraRegistrations: services => services.AddSingleton<TimeProvider>(clock)
+            )
+        )
+        {
+            host.Context.Set<ValidationRow>()
+                .Add(
+                    new ValidationRow
+                    {
+                        Id = 1,
+                        UserId = subjectId,
+                        Anchor = _asOf.AddDays(-10),
+                    }
+                );
+            await host.Context.SaveChangesAsync();
+
+            var atClock = await host.Preview.CheckErasureAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("user", subjectId),
+                    at: null,
+                    transaction: ErasureTransaction.Caller
+                )
+            );
+            atClock
+                .CheckedAt.Should()
+                .Be(new DateTimeOffset(2026, 6, 15, 12, 30, 0, TimeSpan.Zero));
+            atClock.CheckedAt.Offset.Should().Be(TimeSpan.Zero);
+            atClock.CanErase.Should().BeFalse();
+            atClock.BlockReason.Should().Be(ErasureBlockReason.LegalMinRetained);
+            atClock.BlockingEntityType.Should().Be<ValidationRow>();
+            atClock.BlockingCategory.Should().Be("val-rows");
+            atClock.FailureMessage.Should().BeNull();
+            atClock.Caveats.Should().Equal(RetentionPreviewService.SnapshotCaveat);
+
+            var atFuture = await host.Preview.CheckErasureAsync(
+                RetentionErasureRequest.Untenanted(
+                    ErasureScope.For("user", subjectId),
+                    at: _asOf.AddDays(60),
+                    transaction: ErasureTransaction.Caller
+                )
+            );
+            atFuture
+                .CheckedAt.Should()
+                .Be(new DateTimeOffset(2026, 6, 15, 12, 30, 0, TimeSpan.Zero));
+            atFuture.CanErase.Should().BeTrue();
+            atFuture.BlockReason.Should().Be(ErasureBlockReason.None);
+            atFuture.BlockingEntityType.Should().BeNull();
+            atFuture.BlockingCategory.Should().BeNull();
+            atFuture.FailureMessage.Should().BeNull();
+            atFuture.Caveats.Should().Equal(RetentionPreviewService.SnapshotCaveat);
+        }
+
+        // No-op execution scope fails loudly if it does not execute the work callback.
+        await using (
+            var noOpHost = await CreateHostAsync<ValidationPreviewDbContext>(
+                ruleProvider: new StaticRuleProvider(
+                    (
+                        "val-rows",
+                        new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge)
+                    )
+                ),
+                configureOptions: options => options.SingleTenant(),
+                extraRegistrations: services =>
+                    services.AddScoped<IRetentionExecutionScope, NoOpExecutionScope>()
+            )
+        )
+        {
+            var act = () =>
+                noOpHost.Preview.CheckErasureAsync(
+                    RetentionErasureRequest.Untenanted(
+                        ErasureScope.For("user", subjectId),
+                        at: _asOf
+                    )
+                );
+            await act.Should()
+                .ThrowAsync<InvalidOperationException>()
+                .WithMessage("*without producing a check result*");
+        }
+    }
+
+    [Fact]
+    public async Task CheckErasureAsync_reports_clean_zero_row_already_anonymised_blockers_child_first_order_and_zero_side_effects()
+    {
+        var capture = new StatementLogCapture(fixture);
+        var stepRecorder = new RecordingRetentionStep<CheckErasureParent>();
+        var factory = new CountingEmailFactory();
+
+        var cleanSubject = Guid.Parse("61000000-0000-0000-0000-000000000001");
+        var zeroRowSubject = Guid.Parse("61000000-0000-0000-0000-000000000002");
+        var alreadyAnonSubject = Guid.Parse("61000000-0000-0000-0000-000000000003");
+        var heldSubject = Guid.Parse("61000000-0000-0000-0000-000000000004");
+        var legalMinSubject = Guid.Parse("61000000-0000-0000-0000-000000000005");
+        var nullAnchorSubject = Guid.Parse("61000000-0000-0000-0000-000000000006");
+        var fkBlockedSubject = Guid.Parse("61000000-0000-0000-0000-000000000007");
+        var childHeldSubject = Guid.Parse("61000000-0000-0000-0000-000000000008");
+
+        await using var host = await CreateHostAsync<CheckErasureDbContext>(
+            ruleProvider: new StaticRuleProvider(
+                (
+                    "chk-parent",
+                    new RetentionRule(
+                        RetentionPeriod.FromYears(10),
+                        RetentionStrategy.Purge,
+                        LegalMin: RetentionPeriod.FromDays(60)
+                    )
+                ),
+                (
+                    "chk-child",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                ),
+                (
+                    "chk-anon",
+                    new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Anonymise)
+                )
+            ),
+            configureOptions: options =>
+                options.SingleTenant().Anonymise(nameof(CheckErasureAnon.AnonymisedAt)),
+            extraRegistrations: services =>
+            {
+                services.AddSingleton(factory);
+                services.AddSingleton(stepRecorder);
+                services.AddRetirementStep<
+                    CheckErasureParent,
+                    RecordingRetentionStep<CheckErasureParent>
+                >();
+            },
+            connectionStringTransform: capture.BuildCapturedConnectionString
+        );
+
+        host.Context.Set<CheckErasureParent>()
+            .AddRange([
+                new CheckErasureParent
+                {
+                    Id = 1,
+                    UserId = cleanSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+                new CheckErasureParent
+                {
+                    Id = 2,
+                    UserId = heldSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+                new CheckErasureParent
+                {
+                    Id = 3,
+                    UserId = legalMinSubject,
+                    Anchor = _asOf.AddDays(-10),
+                },
+                new CheckErasureParent
+                {
+                    Id = 4,
+                    UserId = nullAnchorSubject,
+                    Anchor = null,
+                },
+                new CheckErasureParent
+                {
+                    Id = 5,
+                    UserId = fkBlockedSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+                new CheckErasureParent
+                {
+                    Id = 6,
+                    UserId = childHeldSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+            ]);
+
+        host.Context.Set<CheckErasureChild>()
+            .AddRange([
+                new CheckErasureChild
+                {
+                    Id = 101,
+                    ParentId = 5,
+                    UserId = fkBlockedSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+                new CheckErasureChild
+                {
+                    Id = 102,
+                    ParentId = 6,
+                    UserId = childHeldSubject,
+                    Anchor = _asOf.AddDays(-90),
+                },
+            ]);
+
+        host.Context.Set<CheckErasureAnon>()
+            .AddRange([
+                new CheckErasureAnon
+                {
+                    Id = 1,
+                    UserId = cleanSubject,
+                    Anchor = _asOf.AddDays(-1),
+                    Email = "clean@example.com",
+                },
+                new CheckErasureAnon
+                {
+                    Id = 2,
+                    UserId = alreadyAnonSubject,
+                    Anchor = _asOf.AddDays(-1),
+                    Email = "redacted@example.com",
+                    AnonymisedAt = _asOf.AddHours(-2),
+                },
+            ]);
+
+        await host.Context.SaveChangesAsync();
+
+        await host.PlaceHoldAsync<CheckErasureParent>(2, "parent-hold");
+        await host.PlaceHoldAsync<CheckErasureChild>(102, "child-hold");
+
+        var parentSnapshotBefore = await ReadTableSnapshotAsync(
+            host.Database.AdminConnectionString,
+            "public.pv_chk_parent"
+        );
+        var childSnapshotBefore = await ReadTableSnapshotAsync(
+            host.Database.AdminConnectionString,
+            "public.pv_chk_child"
+        );
+        var anonSnapshotBefore = await ReadTableSnapshotAsync(
+            host.Database.AdminConnectionString,
+            "public.pv_chk_anon"
+        );
+
+        var statementsBefore = await capture.ReadStatementsAsync();
+
+        // 1. Clean erasable subject matches PreviewErasureAsync.WouldCompleteErasure
+        var cleanPreview = await host.Preview.PreviewErasureAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", cleanSubject), at: _asOf)
+        );
+        cleanPreview.WouldCompleteErasure.Should().BeTrue();
+        cleanPreview.ErasureBlockReasons.Should().Be(ErasureBlockReason.None);
+
+        var cleanCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", cleanSubject), at: _asOf)
+        );
+        cleanCheck.CheckedAt.Should().Be(_asOf);
+        cleanCheck.CanErase.Should().BeTrue();
+        cleanCheck.BlockReason.Should().Be(ErasureBlockReason.None);
+        cleanCheck.BlockingEntityType.Should().BeNull();
+        cleanCheck.BlockingCategory.Should().BeNull();
+        cleanCheck.FailureMessage.Should().BeNull();
+        cleanCheck
+            .Caveats.Should()
+            .Equal(
+                RetentionPreviewService.SnapshotCaveat,
+                RetentionPreviewService.ForeignKeyChainCaveat
+            );
+
+        // 2. Zero-row subject
+        var zeroRowCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", zeroRowSubject), at: _asOf)
+        );
+        zeroRowCheck.CanErase.Should().BeTrue();
+        zeroRowCheck.BlockReason.Should().Be(ErasureBlockReason.None);
+        zeroRowCheck.BlockingEntityType.Should().BeNull();
+        zeroRowCheck.BlockingCategory.Should().BeNull();
+        zeroRowCheck.FailureMessage.Should().BeNull();
+
+        // 3. Already-anonymised subject
+        var alreadyAnonCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("user", alreadyAnonSubject),
+                at: _asOf
+            )
+        );
+        alreadyAnonCheck.CanErase.Should().BeTrue();
+        alreadyAnonCheck.BlockReason.Should().Be(ErasureBlockReason.None);
+
+        // 4. Held
+        var heldCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", heldSubject), at: _asOf)
+        );
+        heldCheck.CanErase.Should().BeFalse();
+        heldCheck.BlockReason.Should().Be(ErasureBlockReason.Held);
+        heldCheck.BlockingEntityType.Should().Be<CheckErasureParent>();
+        heldCheck.BlockingCategory.Should().Be("chk-parent");
+        heldCheck.FailureMessage.Should().BeNull();
+
+        // 5. LegalMinRetained (within LegalMin)
+        var legalMinCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(ErasureScope.For("user", legalMinSubject), at: _asOf)
+        );
+        legalMinCheck.CanErase.Should().BeFalse();
+        legalMinCheck.BlockReason.Should().Be(ErasureBlockReason.LegalMinRetained);
+        legalMinCheck.BlockingEntityType.Should().Be<CheckErasureParent>();
+        legalMinCheck.BlockingCategory.Should().Be("chk-parent");
+        legalMinCheck.FailureMessage.Should().BeNull();
+
+        // 6. LegalMinRetained (NULL anchor under positive LegalMin)
+        var nullAnchorCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("user", nullAnchorSubject),
+                at: _asOf
+            )
+        );
+        nullAnchorCheck.CanErase.Should().BeFalse();
+        nullAnchorCheck.BlockReason.Should().Be(ErasureBlockReason.LegalMinRetained);
+        nullAnchorCheck.BlockingEntityType.Should().Be<CheckErasureParent>();
+        nullAnchorCheck.BlockingCategory.Should().Be("chk-parent");
+        nullAnchorCheck.FailureMessage.Should().BeNull();
+
+        // 7. ForeignKeyBlocked (with ForeignKeyChainCaveat present)
+        var fkBlockedCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("user", fkBlockedSubject),
+                at: _asOf
+            )
+        );
+        fkBlockedCheck.CanErase.Should().BeFalse();
+        fkBlockedCheck.BlockReason.Should().Be(ErasureBlockReason.ForeignKeyBlocked);
+        fkBlockedCheck.BlockingEntityType.Should().Be<CheckErasureParent>();
+        fkBlockedCheck.BlockingCategory.Should().Be("chk-parent");
+        fkBlockedCheck.FailureMessage.Should().BeNull();
+        fkBlockedCheck
+            .Caveats.Should()
+            .Equal(
+                RetentionPreviewService.SnapshotCaveat,
+                RetentionPreviewService.ForeignKeyChainCaveat
+            );
+
+        // 8. Child-first root-cause ordering: child hold is reported before parent FK block
+        var childHeldCheck = await host.Preview.CheckErasureAsync(
+            RetentionErasureRequest.Untenanted(
+                ErasureScope.For("user", childHeldSubject),
+                at: _asOf
+            )
+        );
+        childHeldCheck.CanErase.Should().BeFalse();
+        childHeldCheck.BlockReason.Should().Be(ErasureBlockReason.Held);
+        childHeldCheck.BlockingEntityType.Should().Be<CheckErasureChild>();
+        childHeldCheck.BlockingCategory.Should().Be("chk-child");
+        childHeldCheck.FailureMessage.Should().BeNull();
+        childHeldCheck.Caveats.Should().Equal(RetentionPreviewService.SnapshotCaveat);
+
+        // 9. Zero side effects: no factory calls, retirement steps, ledger rows, mutations, or
+        // locks/writes in SQL statements
+        var statementsAfter = await capture.ReadStatementsAsync();
+        var checkStatements = statementsAfter.Skip(statementsBefore.Count).ToList();
+
+        factory.CreateCalls.Should().Be(0);
+        stepRecorder.Calls.Should().Be(0);
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.retention_runs"
+            )
+        )
+            .Should()
+            .Be(0);
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.retention_run_entity_summaries"
+            )
+        )
+            .Should()
+            .Be(0);
+        (
+            await TestSqlHelpers.CountRowsAsync(
+                host.Database.AdminConnectionString,
+                "public.retention_run_rows"
+            )
+        )
+            .Should()
+            .Be(0);
+
+        (await ReadTableSnapshotAsync(host.Database.AdminConnectionString, "public.pv_chk_parent"))
+            .Should()
+            .Equal(parentSnapshotBefore);
+        (await ReadTableSnapshotAsync(host.Database.AdminConnectionString, "public.pv_chk_child"))
+            .Should()
+            .Equal(childSnapshotBefore);
+        (await ReadTableSnapshotAsync(host.Database.AdminConnectionString, "public.pv_chk_anon"))
+            .Should()
+            .Equal(anonSnapshotBefore);
+
+        checkStatements.Should().NotBeEmpty();
+        AssertReadOnlyStatements(checkStatements);
+    }
+
+    [Fact]
+    public async Task CheckErasureAsync_short_circuits_on_first_blocking_entity_and_entity_failures()
+    {
+        var subjectId = Guid.Parse("62000000-0000-0000-0000-000000000001");
+
+        // 1. Short-circuit once first ordered entity blocks: parent & anon entities are not queried
+        var queriedEntities = new List<Type>();
+        await using (
+            var host = await CreateHostAsync<CheckErasureDbContext>(
+                ruleProvider: new StaticRuleProvider(
+                    (
+                        "chk-parent",
+                        new RetentionRule(
+                            RetentionPeriod.FromYears(10),
+                            RetentionStrategy.Purge,
+                            LegalMin: RetentionPeriod.FromDays(60)
+                        )
+                    ),
+                    (
+                        "chk-child",
+                        new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                    ),
+                    (
+                        "chk-anon",
+                        new RetentionRule(
+                            RetentionPeriod.FromYears(10),
+                            RetentionStrategy.Anonymise
+                        )
+                    )
+                ),
+                configureOptions: options =>
+                    options.SingleTenant().Anonymise(nameof(CheckErasureAnon.AnonymisedAt)),
+                extraRegistrations: services =>
+                {
+                    services.AddSingleton<CountingEmailFactory>();
+                    DecoratePreviewStore(services, queriedEntities);
+                }
+            )
+        )
+        {
+            host.Context.Set<CheckErasureParent>()
+                .Add(
+                    new CheckErasureParent
+                    {
+                        Id = 1,
+                        UserId = subjectId,
+                        Anchor = _asOf.AddDays(-90),
+                    }
+                );
+            host.Context.Set<CheckErasureChild>()
+                .Add(
+                    new CheckErasureChild
+                    {
+                        Id = 101,
+                        ParentId = 1,
+                        UserId = subjectId,
+                        Anchor = _asOf.AddDays(-90),
+                    }
+                );
+            host.Context.Set<CheckErasureAnon>()
+                .Add(
+                    new CheckErasureAnon
+                    {
+                        Id = 1,
+                        UserId = subjectId,
+                        Anchor = _asOf.AddDays(-1),
+                        Email = "a@example.com",
+                    }
+                );
+            await host.Context.SaveChangesAsync();
+
+            await host.PlaceHoldAsync<CheckErasureChild>(101, "child-hold");
+
+            var result = await host.Preview.CheckErasureAsync(
+                RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
+            );
+
+            result.CanErase.Should().BeFalse();
+            result.BlockReason.Should().Be(ErasureBlockReason.Held);
+            result.BlockingEntityType.Should().Be<CheckErasureChild>();
+            result.BlockingCategory.Should().Be("chk-child");
+            queriedEntities
+                .Should()
+                .Equal(
+                    [typeof(CheckErasureAnon), typeof(CheckErasureChild)],
+                    "CheckErasureAsync must stop before querying CheckErasureParent once CheckErasureChild blocks"
+                );
+        }
+
+        // 2. EntityFailure (missing rule): zero table queries; BlockingEntityType/Category/Message
+        // are populated
+        var missingRuleQueries = new List<Type>();
+        await using (
+            var missingRuleHost = await CreateHostAsync<ErasurePreviewDbContext>(
+                ruleProvider: new StaticRuleProvider(
+                    (
+                        "er-parent",
+                        new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                    ),
+                    (
+                        "er-child",
+                        new RetentionRule(RetentionPeriod.FromYears(10), RetentionStrategy.Purge)
+                    ),
+                    (
+                        "er-anon",
+                        new RetentionRule(
+                            RetentionPeriod.FromYears(10),
+                            RetentionStrategy.Anonymise
+                        )
+                    ),
+                    ("er-missing", null)
+                ),
+                configureOptions: options =>
+                    options.SingleTenant().Anonymise(nameof(ErasureAnonRow.AnonymisedAt)),
+                extraRegistrations: services => DecoratePreviewStore(services, missingRuleQueries)
+            )
+        )
+        {
+            var result = await missingRuleHost.Preview.CheckErasureAsync(
+                RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
+            );
+
+            result.CanErase.Should().BeFalse();
+            result.BlockReason.Should().Be(ErasureBlockReason.EntityFailure);
+            result.BlockingEntityType.Should().Be<ErasureMissingRuleRow>();
+            result.BlockingCategory.Should().Be("er-missing");
+            result
+                .FailureMessage.Should()
+                .Contain("er-missing")
+                .And.Contain(nameof(ErasureMissingRuleRow));
+            result.Caveats.Should().Equal(RetentionPreviewService.SnapshotCaveat);
+            missingRuleQueries
+                .Should()
+                .BeEmpty("CheckErasureAsync must not query any table after an EntityFailure");
+        }
+
+        // 3. EntityFailure (invalid anonymisation metadata): zero table queries
+        var invalidAnonQueries = new List<Type>();
+        await using (
+            var invalidAnonHost = await CreateHostAsync<CheckErasureAnonFailureDbContext>(
+                ruleProvider: new StaticRuleProvider(
+                    (
+                        "chk-anon-nomarker",
+                        new RetentionRule(
+                            RetentionPeriod.FromYears(10),
+                            RetentionStrategy.Anonymise
+                        )
+                    )
+                ),
+                configureOptions: options => options.SingleTenant(),
+                extraRegistrations: services => DecoratePreviewStore(services, invalidAnonQueries)
+            )
+        )
+        {
+            var result = await invalidAnonHost.Preview.CheckErasureAsync(
+                RetentionErasureRequest.Untenanted(ErasureScope.For("user", subjectId), at: _asOf)
+            );
+
+            result.CanErase.Should().BeFalse();
+            result.BlockReason.Should().Be(ErasureBlockReason.EntityFailure);
+            result.BlockingEntityType.Should().Be<CheckErasureAnonNoMarker>();
+            result.BlockingCategory.Should().Be("chk-anon-nomarker");
+            result
+                .FailureMessage.Should()
+                .NotBeNullOrWhiteSpace()
+                .And.Contain(nameof(CheckErasureAnonNoMarker));
+            result.Caveats.Should().Equal(RetentionPreviewService.SnapshotCaveat);
+            invalidAnonQueries
+                .Should()
+                .BeEmpty("CheckErasureAsync must not query any table after an EntityFailure");
+        }
+    }
+
+    [Fact]
+    public async Task CheckErasureAsync_enforces_RLS_multi_tenant_isolation()
+    {
+        var tenantA = Guid.Parse("63000000-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        var tenantB = Guid.Parse("63000000-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        var subjectId = Guid.Parse("63000000-cccc-cccc-cccc-cccccccccccc");
+
+        await using var db = await fixture.CreateDatabaseAsync();
+
+        await using (
+            var migratorHost = await CreateHostAsync<RlsPreviewDbContext>(
+                ruleProvider: new StaticRuleProvider(),
+                configureOptions: options => options.MultiTenant("TenantId"),
+                existingDatabase: db
+            )
+        )
+        {
+            await migratorHost.Readiness.EnsureReadyAsync();
+
+            await TestSqlHelpers.ExecuteSqlAsync(
+                db.AdminConnectionString,
+                $"""
+                INSERT INTO public.pv_rls_tenanted ("Id", "TenantId", "UserId", "Anchor") VALUES
+                    (1, '{tenantA:D}', '{subjectId:D}', '{_asOf.AddDays(-60):O}'),
+                    (2, '{tenantB:D}', '{subjectId:D}', '{_asOf.AddDays(-60):O}');
+                """
+            );
+
+            // Place a hold on tenantB's row for the same subjectId
+            await migratorHost.PlaceHoldAsync<RlsTenantedRow>(
+                2,
+                "tenant-b-hold",
+                tenantId: tenantB
+            );
+        }
+
+        await TestSqlHelpers.ExecuteSqlAsync(
+            db.AdminConnectionString,
+            """
+            GRANT SELECT, INSERT, UPDATE, DELETE ON public.pv_rls_tenanted TO cohort_app_tenant;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON public.pv_rls_tenantless TO cohort_app_system;
+            GRANT SELECT ON public.retention_holds TO cohort_app_tenant, cohort_app_system;
+
+            ALTER TABLE public.pv_rls_tenanted ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY pv_rls_tenant_isolation ON public.pv_rls_tenanted
+                USING ("TenantId" = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+
+            ALTER TABLE public.pv_rls_tenantless ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY pv_rls_system_only ON public.pv_rls_tenantless
+                USING (current_user = 'cohort_app_system');
+            """
+        );
+
+        var insideScopeFlags = new List<bool>();
+        RlsTestExecutionScope? activeScope = null;
+        var ruleProvider = new DelegateRuleProvider(_ =>
+        {
+            insideScopeFlags.Add(activeScope?.IsInsideScope ?? false);
+            return new RetentionRule(RetentionPeriod.FromDays(30), RetentionStrategy.Purge);
+        });
+
+        var services = new ServiceCollection();
+        services.AddDbContext<RlsPreviewDbContext>(o => o.UseNpgsql(db.TenantRoleConnectionString));
+        services.AddCohort<RlsPreviewDbContext>(options => options.MultiTenant("TenantId"));
+        services.AddSingleton<IRetentionRuleProvider>(ruleProvider);
+        services.AddSingleton<TimeProvider>(new FakeTimeProvider(_asOf));
+        services.AddScoped<IRetentionExecutionScope>(sp =>
+        {
+            activeScope = new RlsTestExecutionScope(
+                sp.GetRequiredService<RlsPreviewDbContext>(),
+                db.SystemRoleConnectionString
+            );
+            return activeScope;
+        });
+
+        await using var provider = services.BuildServiceProvider();
+
+        // Tenant A has no hold and must not see Tenant B's held row for the same subject
+        await using (var scopeA = provider.CreateAsyncScope())
+        {
+            var preview = scopeA.ServiceProvider.GetRequiredService<IRetentionPreview>();
+            var checkA = await preview.CheckErasureAsync(
+                RetentionErasureRequest.Tenanted(
+                    new TenantContext(tenantA),
+                    ErasureScope.For("user", subjectId),
+                    at: _asOf
+                )
+            );
+            checkA.CanErase.Should().BeTrue();
+            checkA.BlockReason.Should().Be(ErasureBlockReason.None);
+            checkA.BlockingEntityType.Should().BeNull();
+            checkA.BlockingCategory.Should().BeNull();
+            checkA.FailureMessage.Should().BeNull();
+
+            activeScope!
+                .Contexts.OfType<RetentionExecutionContext.Tenant>()
+                .Should()
+                .Contain(t => t.TenantId == tenantA);
+        }
+
+        // Tenant B sees its own held row
+        await using (var scopeB = provider.CreateAsyncScope())
+        {
+            var preview = scopeB.ServiceProvider.GetRequiredService<IRetentionPreview>();
+            var checkB = await preview.CheckErasureAsync(
+                RetentionErasureRequest.Tenanted(
+                    new TenantContext(tenantB),
+                    ErasureScope.For("user", subjectId),
+                    at: _asOf
+                )
+            );
+            checkB.CanErase.Should().BeFalse();
+            checkB.BlockReason.Should().Be(ErasureBlockReason.Held);
+            checkB.BlockingEntityType.Should().Be<RlsTenantedRow>();
+            checkB.BlockingCategory.Should().Be("rls-tenanted");
+            checkB.FailureMessage.Should().BeNull();
+
+            activeScope!
+                .Contexts.OfType<RetentionExecutionContext.Tenant>()
+                .Should()
+                .Contain(t => t.TenantId == tenantB);
+        }
+
+        insideScopeFlags.Should().NotBeEmpty().And.OnlyContain(inScope => inScope);
+    }
+
     private async Task<PreviewTestHost<TContext>> CreateHostAsync<TContext>(
         IRetentionRuleProvider? ruleProvider,
         Action<CohortOptionsBuilder> configureOptions,
@@ -2178,6 +2959,141 @@ public sealed class RetentionPreviewTests(PostgresContainerFixture fixture)
                 b.ToTable("pv_part_events");
                 b.HasKey(e => new { e.Id, e.Anchor });
             });
+        }
+    }
+
+    private static void DecoratePreviewStore(
+        IServiceCollection services,
+        List<Type> queriedEntities
+    )
+    {
+        var descriptor = services.Last(s => s.ServiceType == typeof(IRetentionPreviewStore));
+        services.Remove(descriptor);
+        services.AddScoped(descriptor.ImplementationType!);
+        services.AddScoped<IRetentionPreviewStore>(sp => new CountingPreviewStore(
+            (IRetentionPreviewStore)sp.GetRequiredService(descriptor.ImplementationType!),
+            queriedEntities
+        ));
+    }
+
+    private sealed class CountingPreviewStore(
+        IRetentionPreviewStore inner,
+        List<Type> queriedEntities
+    ) : IRetentionPreviewStore
+    {
+        public Task<EntityPreviewCount> PreviewEntityAsync(
+            string cohortSchema,
+            Guid? tenantId,
+            DateTimeOffset asOf,
+            RetentionWorkItem item,
+            CancellationToken cancellationToken = default
+        ) => inner.PreviewEntityAsync(cohortSchema, tenantId, asOf, item, cancellationToken);
+
+        public Task<ErasureBlockReason> FindFirstBlockerAsync(
+            string cohortSchema,
+            Guid? tenantId,
+            DateTimeOffset asOf,
+            RetentionWorkItem item,
+            CancellationToken cancellationToken = default
+        )
+        {
+            queriedEntities.Add(item.Entity.EntityType);
+            return inner.FindFirstBlockerAsync(
+                cohortSchema,
+                tenantId,
+                asOf,
+                item,
+                cancellationToken
+            );
+        }
+    }
+
+    // ---- CheckErasure DbContexts ----
+
+    [Retain("chk-parent", nameof(Anchor))]
+    [RetentionEntityId("10000000-0000-0000-0000-000000000030")]
+    private sealed class CheckErasureParent
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("user")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset? Anchor { get; set; }
+    }
+
+    [Retain("chk-child", nameof(Anchor))]
+    [RetentionEntityId("10000000-0000-0000-0000-000000000031")]
+    private sealed class CheckErasureChild
+    {
+        public int Id { get; set; }
+        public int ParentId { get; set; }
+
+        [ErasureSubject("user")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+    }
+
+    [Retain("chk-anon", nameof(Anchor))]
+    [RetentionEntityId("10000000-0000-0000-0000-000000000032")]
+    private sealed class CheckErasureAnon
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("user")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [AnonymiseWith(typeof(CountingEmailFactory))]
+        public string Email { get; set; } = string.Empty;
+
+        public DateTimeOffset? AnonymisedAt { get; set; }
+    }
+
+    private sealed class CheckErasureDbContext(DbContextOptions<CheckErasureDbContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<CheckErasureParent>().ToTable("pv_chk_parent");
+            modelBuilder.Entity<CheckErasureChild>(b =>
+            {
+                b.ToTable("pv_chk_child");
+                b.HasOne<CheckErasureParent>()
+                    .WithMany()
+                    .HasForeignKey(c => c.ParentId)
+                    .OnDelete(DeleteBehavior.Restrict);
+            });
+            modelBuilder.Entity<CheckErasureAnon>().ToTable("pv_chk_anon");
+        }
+    }
+
+    [Retain("chk-anon-nomarker", nameof(Anchor))]
+    [RetentionEntityId("10000000-0000-0000-0000-000000000033")]
+    private sealed class CheckErasureAnonNoMarker
+    {
+        public int Id { get; set; }
+
+        [ErasureSubject("user")]
+        public Guid UserId { get; set; }
+
+        public DateTimeOffset Anchor { get; set; }
+
+        [Anonymise(AnonymiseMethod.FixedLiteral, "x")]
+        public string Email { get; set; } = string.Empty;
+    }
+
+    private sealed class CheckErasureAnonFailureDbContext(
+        DbContextOptions<CheckErasureAnonFailureDbContext> options
+    ) : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ConfigureCohortTables();
+            modelBuilder.Entity<CheckErasureAnonNoMarker>().ToTable("pv_chk_anon_nomarker");
         }
     }
 

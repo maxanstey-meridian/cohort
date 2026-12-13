@@ -25,4 +25,13 @@ public interface IRetentionPreview
         RetentionErasureRequest request,
         CancellationToken cancellationToken = default
     );
+
+    /// <summary>
+    /// Checks whether a data-subject erasure can complete right now without modifying data or
+    /// acquiring row locks, stopping at the first blocking entity or row.
+    /// </summary>
+    public Task<ErasureCheckResult> CheckErasureAsync(
+        RetentionErasureRequest request,
+        CancellationToken cancellationToken = default
+    );
 }

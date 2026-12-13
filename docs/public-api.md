@@ -38,6 +38,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `ErasureTransaction` | `Cohort.Application` | `Owned`, `Caller` | `erasure` |
 | `TenancyMode` | `Cohort.Hosting` | `Unconfigured`, `SingleTenant`, `MultiTenant` | `readiness` |
 | `RetentionTenancyScope` | `Cohort.Domain` | `TenantScoped`, `Tenantless` | `readiness` |
+| `ErasureBlockReason` | `Cohort.Domain` | `[Flags]`: `None`, `Held`, `ForeignKeyBlocked`, `LegalMinRetained`, `EntityFailure` | `sweep-purge` |
 
 ## Ports (`Cohort.Application`)
 
@@ -47,7 +48,7 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `IRetentionReadiness` | `Task EnsureReadyAsync(CancellationToken cancellationToken = default)` | `readiness` |
 | `IRetentionInventory` | `RetentionInventorySnapshot GetSnapshot()` | `readiness` |
 | `IRetentionSweep` | `Task<RetentionSweepResult> ExecuteAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
-| `IRetentionPreview` | `Task<RetentionPreviewResult> PreviewSweepAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)`<br>`Task<RetentionPreviewResult> PreviewErasureAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
+| `IRetentionPreview` | `Task<RetentionPreviewResult> PreviewSweepAsync(RetentionSweepRequest request, CancellationToken cancellationToken = default)`<br>`Task<RetentionPreviewResult> PreviewErasureAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)`<br>`Task<ErasureCheckResult> CheckErasureAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IRetentionRuleProvider` | `Task<RetentionRule?> ResolveAsync(RetentionResolutionContext context, CancellationToken cancellationToken = default)` | `sweep-purge` |
 | `IHostDeleteGuard` | `Task<HostDeleteOutcome> ExecuteAsync(IReadOnlyCollection<RetainedRow> rows, Func<CancellationToken, Task> deleteAction, TenantContext? tenant = null, CancellationToken cancellationToken = default)` | `host-delete` |
 | `IRetentionErasure` | `Task<ErasureResult> ExecuteAsync(RetentionErasureRequest request, CancellationToken cancellationToken = default)` | `erasure` |
@@ -103,7 +104,8 @@ All 9 marker attributes are `public sealed class` types with `Inherited = false,
 | `EntitySweepCount` | `public sealed record EntitySweepCount(Type EntityType, string Category, Guid? TenantId, RetentionStrategy Strategy, long Affected, long HeldCount, long SkippedCount, long NullAnchorCount, long RetainedCount, long DeferredCount, long BlockedCount)` | `sweep-purge` |
 | `RetentionSweepResult` | `public sealed record RetentionSweepResult(Guid SweepId, DateTimeOffset StartedAt, DateTimeOffset CompletedAt, IReadOnlyList<EntitySweepCount> Counts, IReadOnlyList<string> EntityFailures)` | `sweep-purge` |
 | `EntityPreviewCount` | `public sealed record EntityPreviewCount(Type EntityType, string Category, Guid? TenantId, RetentionStrategy Strategy, long WouldAffect, long HeldCount, long CurrentlyBlockedCount, long SkippedCount, long NullAnchorCount, long RetainedCount)` | `sweep-purge` |
-| `RetentionPreviewResult` | `public sealed record RetentionPreviewResult(DateTimeOffset PreviewedAt, IReadOnlyList<EntityPreviewCount> Counts, IReadOnlyList<string> EntityFailures, IReadOnlyList<string> Caveats)` | `sweep-purge` |
+| `RetentionPreviewResult` | `public sealed record RetentionPreviewResult(DateTimeOffset PreviewedAt, IReadOnlyList<EntityPreviewCount> Counts, IReadOnlyList<string> EntityFailures, IReadOnlyList<string> Caveats)` with computed `ErasureBlockReason ErasureBlockReasons` and `bool WouldCompleteErasure` | `sweep-purge` |
+| `ErasureCheckResult` | `public sealed record ErasureCheckResult(DateTimeOffset CheckedAt, bool CanErase, ErasureBlockReason BlockReason, Type? BlockingEntityType, string? BlockingCategory, string? FailureMessage, IReadOnlyList<string> Caveats)` | `sweep-purge` |
 | `AnonymiseValueContext` | `public sealed record AnonymiseValueContext(Type EntityType, string MemberName, object? OriginalValue, DateTimeOffset Now, Guid? TenantId)` | `sweep-strategies` |
 | `RetirementStepContext` | `public sealed record RetirementStepContext(Guid SweepId, string Category, RetentionStrategy Strategy, Guid? TenantId, DateTimeOffset At)` | `sweep-strategies` |
 | `ColumnAssignmentContext` | `public sealed record ColumnAssignmentContext(Type EntityType, string Category, Guid? TenantId, DateTimeOffset Now)` | `sweep-strategies` |

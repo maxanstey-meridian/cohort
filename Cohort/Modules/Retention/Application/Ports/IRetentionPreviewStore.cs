@@ -11,4 +11,12 @@ internal interface IRetentionPreviewStore
         RetentionWorkItem item,
         CancellationToken cancellationToken = default
     );
+
+    public Task<ErasureBlockReason> FindFirstBlockerAsync(
+        string cohortSchema,
+        Guid? tenantId,
+        DateTimeOffset asOf,
+        RetentionWorkItem item,
+        CancellationToken cancellationToken = default
+    );
 }

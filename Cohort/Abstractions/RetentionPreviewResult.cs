@@ -14,4 +14,47 @@ public sealed record RetentionPreviewResult(
     IReadOnlyList<EntityPreviewCount> Counts,
     IReadOnlyList<string> EntityFailures,
     IReadOnlyList<string> Caveats
-);
+)
+{
+    /// <summary>
+    /// Gets the combined erasure blocking reasons observed across <see cref="Counts"/> and
+    /// <see cref="EntityFailures"/>.
+    /// </summary>
+    public ErasureBlockReason ErasureBlockReasons
+    {
+        get
+        {
+            var reasons = ErasureBlockReason.None;
+            if (EntityFailures.Count > 0)
+            {
+                reasons |= ErasureBlockReason.EntityFailure;
+            }
+
+            for (var i = 0; i < Counts.Count; i++)
+            {
+                var count = Counts[i];
+                if (count.HeldCount > 0)
+                {
+                    reasons |= ErasureBlockReason.Held;
+                }
+
+                if (count.CurrentlyBlockedCount > 0)
+                {
+                    reasons |= ErasureBlockReason.ForeignKeyBlocked;
+                }
+
+                if (count.RetainedCount > 0)
+                {
+                    reasons |= ErasureBlockReason.LegalMinRetained;
+                }
+            }
+
+            return reasons;
+        }
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether an erasure preview encountered no blocking reasons.
+    /// </summary>
+    public bool WouldCompleteErasure => ErasureBlockReasons == ErasureBlockReason.None;
+}

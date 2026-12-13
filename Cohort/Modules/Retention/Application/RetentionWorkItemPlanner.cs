@@ -191,7 +191,9 @@ internal static class RetentionWorkItemPlanner
         IAnonymiseValueFactoryResolver factoryResolver,
         IRetentionRuleProvider ruleProvider,
         List<string> entityFailures,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Action<RetainedEntityMetadata, string>? onEntityFailure = null,
+        bool stopOnFirstFailure = false
     )
     {
         var inScopeEntities = scope
@@ -217,9 +219,15 @@ internal static class RetentionWorkItemPlanner
 
             if (rule is null)
             {
-                entityFailures.Add(
-                    $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}')."
-                );
+                var failureMessage =
+                    $"No retention rule resolved for category '{entity.Category}' (entity '{entity.EntityType.Name}').";
+                entityFailures.Add(failureMessage);
+                onEntityFailure?.Invoke(entity, failureMessage);
+                if (stopOnFirstFailure)
+                {
+                    return workItems;
+                }
+
                 continue;
             }
 
@@ -246,6 +254,7 @@ internal static class RetentionWorkItemPlanner
 
             if (entity.AnonymiseMembers.Count > 0)
             {
+                var failuresBefore = entityFailures.Count;
                 if (
                     AnonymiseWorkItemBuilder.TryBuild(
                         entity,
@@ -264,6 +273,18 @@ internal static class RetentionWorkItemPlanner
                 )
                 {
                     workItems.Add(new AnonymiseRetentionWorkItem(anonymiseWorkItem));
+                }
+                else if (entityFailures.Count > failuresBefore)
+                {
+                    for (var i = failuresBefore; i < entityFailures.Count; i++)
+                    {
+                        onEntityFailure?.Invoke(entity, entityFailures[i]);
+                    }
+
+                    if (stopOnFirstFailure)
+                    {
+                        return workItems;
+                    }
                 }
             }
             else

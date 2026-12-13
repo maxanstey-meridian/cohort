@@ -14,14 +14,36 @@ namespace Cohort.Modules.Retention.Infrastructure;
 
 /// <summary>
 /// Read-only PostgreSQL preview store that projects per-entity sweep and erasure counts in a
-/// single <c>SELECT COUNT(*) FILTER (...)</c> query per physical table (or TPT hierarchy) with
-/// zero row locks, zero writes, and zero side effects.
+/// single <c>SELECT COUNT(*) FILTER (...)</c> query per physical table (or TPT hierarchy) and
+/// short-circuits erasure readiness checks with <c>LIMIT 1</c> queries, with zero row locks, zero
+/// writes, and zero side effects.
 /// </summary>
 internal sealed class PostgresRetentionPreviewStore(
     ICohortDbContextAccessor dbContextAccessor,
     IHoldSqlContract holdSqlContract
 ) : IRetentionPreviewStore
 {
+    private const string PreviewCountSelectClause = """
+        SELECT
+            COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND NOT h.is_held AND NOT b.is_blocked),
+            COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND h.is_held),
+            COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND NOT h.is_held AND b.is_blocked),
+            COUNT(*) FILTER (WHERE NOT s.is_eligible),
+            COUNT(*) FILTER (WHERE s.is_eligible AND s.is_null_anchor),
+            COUNT(*) FILTER (WHERE s.is_eligible AND s.is_retained)
+        """;
+
+    private const string FirstBlockerSelectClause = """
+        SELECT CASE
+            WHEN s.is_retained THEN 1
+            WHEN h.is_held THEN 2
+            ELSE 3
+        END
+        """;
+
+    private const string FirstBlockerWherePredicate =
+        "s.is_eligible AND (s.is_retained OR (s.is_due AND (h.is_held OR b.is_blocked)))";
+
     public Task<EntityPreviewCount> PreviewEntityAsync(
         string cohortSchema,
         Guid? tenantId,
@@ -68,6 +90,52 @@ internal sealed class PostgresRetentionPreviewStore(
         );
     }
 
+    public Task<ErasureBlockReason> FindFirstBlockerAsync(
+        string cohortSchema,
+        Guid? tenantId,
+        DateTimeOffset asOf,
+        RetentionWorkItem item,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cohortSchema);
+        ArgumentNullException.ThrowIfNull(item);
+
+        var plan = UnpackWorkItem(item);
+        return PostgresBatchSweepEngine.ExecuteEntityAsync(
+            dbContextAccessor,
+            plan.Entity,
+            tenantId,
+            zeroTotals: ErasureBlockReason.None,
+            addTotals: static (acc, next) => acc != ErasureBlockReason.None ? acc : next,
+            buildResult: static (_, reason) => reason,
+            executeSingleTableAsync: (dbContext, lease, target, tphFilter, scopedTenantId, ct) =>
+                FindFirstBlockerSingleTableAsync(
+                    lease.Connection,
+                    GetCurrentTransaction(dbContext),
+                    cohortSchema,
+                    asOf,
+                    plan,
+                    target,
+                    tphFilter,
+                    scopedTenantId,
+                    ct
+                ),
+            executeTptAsync: (dbContext, lease, scopedTenantId, ct) =>
+                FindFirstBlockerTptEntityAsync(
+                    lease.Connection,
+                    GetCurrentTransaction(dbContext),
+                    cohortSchema,
+                    asOf,
+                    plan,
+                    scopedTenantId,
+                    ct
+                ),
+            cancellationToken,
+            shouldStop: static reason => reason != ErasureBlockReason.None
+        );
+    }
+
     private Task<TablePreviewTotals> PreviewSingleTableAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
@@ -78,6 +146,110 @@ internal sealed class PostgresRetentionPreviewStore(
         TphFilterMetadata? tphFilter,
         Guid? scopedTenantId,
         CancellationToken cancellationToken
+    )
+    {
+        var prepared = TryPrepareSingleTable(plan, target, tphFilter, scopedTenantId);
+        if (prepared is null)
+        {
+            return Task.FromResult(TablePreviewTotals.Zero);
+        }
+
+        return ExecutePreviewQueryAsync(
+            connection,
+            transaction,
+            cohortSchema,
+            asOf,
+            plan,
+            prepared,
+            scopedTenantId,
+            cancellationToken
+        );
+    }
+
+    private Task<ErasureBlockReason> FindFirstBlockerSingleTableAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        DateTimeOffset asOf,
+        PreviewWorkPlan plan,
+        PhysicalTableTarget target,
+        TphFilterMetadata? tphFilter,
+        Guid? scopedTenantId,
+        CancellationToken cancellationToken
+    )
+    {
+        var prepared = TryPrepareSingleTable(plan, target, tphFilter, scopedTenantId);
+        if (prepared is null)
+        {
+            return Task.FromResult(ErasureBlockReason.None);
+        }
+
+        return ExecuteFirstBlockerQueryAsync(
+            connection,
+            transaction,
+            cohortSchema,
+            asOf,
+            plan,
+            prepared,
+            scopedTenantId,
+            cancellationToken
+        );
+    }
+
+    private async Task<EntityPreviewCount> PreviewTptEntityAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        DateTimeOffset asOf,
+        PreviewWorkPlan plan,
+        Guid? scopedTenantId,
+        CancellationToken cancellationToken
+    )
+    {
+        var prepared = PrepareTpt(plan, scopedTenantId);
+        var totals = await ExecutePreviewQueryAsync(
+                connection,
+                transaction,
+                cohortSchema,
+                asOf,
+                plan,
+                prepared,
+                scopedTenantId,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+
+        return ToEntityPreviewCount(plan.Entity, plan.Strategy, scopedTenantId, totals);
+    }
+
+    private Task<ErasureBlockReason> FindFirstBlockerTptEntityAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        DateTimeOffset asOf,
+        PreviewWorkPlan plan,
+        Guid? scopedTenantId,
+        CancellationToken cancellationToken
+    )
+    {
+        var prepared = PrepareTpt(plan, scopedTenantId);
+        return ExecuteFirstBlockerQueryAsync(
+            connection,
+            transaction,
+            cohortSchema,
+            asOf,
+            plan,
+            prepared,
+            scopedTenantId,
+            cancellationToken
+        );
+    }
+
+    private static PreparedPreviewQuery? TryPrepareSingleTable(
+        PreviewWorkPlan plan,
+        PhysicalTableTarget target,
+        TphFilterMetadata? tphFilter,
+        Guid? scopedTenantId
     )
     {
         var entity = plan.Entity;
@@ -91,7 +263,7 @@ internal sealed class PostgresRetentionPreviewStore(
             )
         )
         {
-            return Task.FromResult(TablePreviewTotals.Zero);
+            return null;
         }
 
         var rowSource = SweepRowSource.ForSingleTable(entity, target, tphFilter, scopedTenantId);
@@ -121,32 +293,17 @@ internal sealed class PostgresRetentionPreviewStore(
             );
         }
 
-        return ExecutePreviewQueryAsync(
-            connection,
-            transaction,
-            cohortSchema,
-            asOf,
-            plan,
+        return new PreparedPreviewQuery(
             rowSource,
-            scopedTenantId,
             effectiveErasureFilter,
             isEligibleSql,
             eligibilityParameter,
             blockingClause,
-            tptBlockingDescendants: null,
-            cancellationToken
+            TptBlockingDescendants: null
         );
     }
 
-    private async Task<EntityPreviewCount> PreviewTptEntityAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        string cohortSchema,
-        DateTimeOffset asOf,
-        PreviewWorkPlan plan,
-        Guid? scopedTenantId,
-        CancellationToken cancellationToken
-    )
+    private static PreparedPreviewQuery PrepareTpt(PreviewWorkPlan plan, Guid? scopedTenantId)
     {
         var entity = plan.Entity;
         var hierarchy = entity.TptHierarchy
@@ -245,24 +402,14 @@ internal sealed class PostgresRetentionPreviewStore(
             }
         }
 
-        var totals = await ExecutePreviewQueryAsync(
-                connection,
-                transaction,
-                cohortSchema,
-                asOf,
-                plan,
-                rowSource,
-                scopedTenantId,
-                plan.ErasureFilter,
-                isEligibleSql,
-                eligibilityParameter,
-                blockingClause,
-                blockingDescendants,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-
-        return ToEntityPreviewCount(entity, plan.Strategy, scopedTenantId, totals);
+        return new PreparedPreviewQuery(
+            rowSource,
+            plan.ErasureFilter,
+            isEligibleSql,
+            eligibilityParameter,
+            blockingClause,
+            blockingDescendants
+        );
     }
 
     private async Task<TablePreviewTotals> ExecutePreviewQueryAsync(
@@ -271,21 +418,102 @@ internal sealed class PostgresRetentionPreviewStore(
         string cohortSchema,
         DateTimeOffset asOf,
         PreviewWorkPlan plan,
-        SweepRowSource rowSource,
+        PreparedPreviewQuery prepared,
         Guid? scopedTenantId,
-        ErasureFilter? erasureFilter,
-        string isEligibleSql,
-        NpgsqlParameter? eligibilityParameter,
-        BlockingSqlClause? blockingClause,
-        SortedSet<int>? tptBlockingDescendants,
         CancellationToken cancellationToken
     )
     {
+        await using var cmd = CreateQueryCommand(
+            connection,
+            transaction,
+            cohortSchema,
+            asOf,
+            plan,
+            prepared,
+            scopedTenantId,
+            PreviewCountSelectClause
+        );
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return TablePreviewTotals.Zero;
+        }
+
+        return new TablePreviewTotals(
+            WouldAffect: reader.GetInt64(0),
+            HeldCount: reader.GetInt64(1),
+            CurrentlyBlockedCount: reader.GetInt64(2),
+            SkippedCount: reader.GetInt64(3),
+            NullAnchorCount: reader.GetInt64(4),
+            RetainedCount: reader.GetInt64(5)
+        );
+    }
+
+    private async Task<ErasureBlockReason> ExecuteFirstBlockerQueryAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        DateTimeOffset asOf,
+        PreviewWorkPlan plan,
+        PreparedPreviewQuery prepared,
+        Guid? scopedTenantId,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var cmd = CreateQueryCommand(
+            connection,
+            transaction,
+            cohortSchema,
+            asOf,
+            plan,
+            prepared,
+            scopedTenantId,
+            FirstBlockerSelectClause,
+            extraWherePredicate: FirstBlockerWherePredicate,
+            suffixClause: "LIMIT 1"
+        );
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return ErasureBlockReason.None;
+        }
+
+        return reader.GetInt32(0) switch
+        {
+            1 => ErasureBlockReason.LegalMinRetained,
+            2 => ErasureBlockReason.Held,
+            3 => ErasureBlockReason.ForeignKeyBlocked,
+            var code => throw new InvalidOperationException(
+                $"Unexpected erasure blocker code '{code}'."
+            ),
+        };
+    }
+
+    private NpgsqlCommand CreateQueryCommand(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        string cohortSchema,
+        DateTimeOffset asOf,
+        PreviewWorkPlan plan,
+        PreparedPreviewQuery prepared,
+        Guid? scopedTenantId,
+        string selectClause,
+        string? extraWherePredicate = null,
+        string? suffixClause = null
+    )
+    {
+        var rowSource = prepared.RowSource;
+        var erasureFilter = prepared.EffectiveErasureFilter;
+        var blockingClause = prepared.BlockingClause;
         var entity = rowSource.Entity;
-        var predicates = new List<string>(4 + rowSource.ExcludedPredicates.Count);
+        var predicates = new List<string>(5 + rowSource.ExcludedPredicates.Count);
         IReadOnlyList<NpgsqlParameter>? subjectParameters = null;
-        SortedSet<int>? descendantIndices = tptBlockingDescendants is not null
-            ? new SortedSet<int>(tptBlockingDescendants)
+        SortedSet<int>? descendantIndices = prepared.TptBlockingDescendants is not null
+            ? new SortedSet<int>(prepared.TptBlockingDescendants)
             : null;
 
         if (erasureFilter is not null)
@@ -339,6 +567,11 @@ internal sealed class PostgresRetentionPreviewStore(
 
         predicates.AddRange(rowSource.ExcludedPredicates);
 
+        if (!string.IsNullOrEmpty(extraWherePredicate))
+        {
+            predicates.Add(extraWherePredicate);
+        }
+
         var whereClause =
             predicates.Count > 0 ? $"WHERE {string.Join(" AND ", predicates)}" : string.Empty;
 
@@ -379,20 +612,16 @@ internal sealed class PostgresRetentionPreviewStore(
             ? $"CASE WHEN s.is_eligible AND s.is_due AND NOT h.is_held THEN ({blockingClause!.PredicateSql}) ELSE FALSE END"
             : "FALSE";
 
+        var trailingClause = string.IsNullOrEmpty(suffixClause) ? ";" : $"\n{suffixClause};";
+
         var sql = $"""
-            SELECT
-                COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND NOT h.is_held AND NOT b.is_blocked),
-                COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND h.is_held),
-                COUNT(*) FILTER (WHERE s.is_eligible AND s.is_due AND NOT h.is_held AND b.is_blocked),
-                COUNT(*) FILTER (WHERE NOT s.is_eligible),
-                COUNT(*) FILTER (WHERE s.is_eligible AND s.is_null_anchor),
-                COUNT(*) FILTER (WHERE s.is_eligible AND s.is_retained)
+            {selectClause}
             FROM {rowSource.QualifiedOwningTable} t
             {rowSource.AncestorJoinClause}
             {descendantLeftJoinClause}
             CROSS JOIN LATERAL (
                 SELECT
-                    {isEligibleSql},
+                    {prepared.IsEligibleSql},
                     {isNullAnchorSql},
                     {isRetainedSql},
                     {isDueSql}
@@ -403,10 +632,10 @@ internal sealed class PostgresRetentionPreviewStore(
             CROSS JOIN LATERAL (
                 SELECT {isBlockedSql}
             ) AS b(is_blocked)
-            {whereClause};
+            {whereClause}{trailingClause}
             """;
 
-        await using var cmd = new NpgsqlCommand(sql, connection, transaction);
+        var cmd = new NpgsqlCommand(sql, connection, transaction);
 
         if (includeCutoffParameter)
         {
@@ -426,9 +655,9 @@ internal sealed class PostgresRetentionPreviewStore(
             new NpgsqlParameter("asOf", NpgsqlDbType.TimestampTz) { Value = asOf.ToUniversalTime() }
         );
 
-        if (eligibilityParameter is not null)
+        if (prepared.EligibilityParameter is not null)
         {
-            cmd.Parameters.Add(eligibilityParameter);
+            cmd.Parameters.Add(prepared.EligibilityParameter);
         }
 
         if (subjectParameters is not null)
@@ -453,21 +682,7 @@ internal sealed class PostgresRetentionPreviewStore(
             PostgresBatchSweepEngine.AddClonedParameters(cmd, blockingClause.Parameters);
         }
 
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return TablePreviewTotals.Zero;
-        }
-
-        return new TablePreviewTotals(
-            WouldAffect: reader.GetInt64(0),
-            HeldCount: reader.GetInt64(1),
-            CurrentlyBlockedCount: reader.GetInt64(2),
-            SkippedCount: reader.GetInt64(3),
-            NullAnchorCount: reader.GetInt64(4),
-            RetainedCount: reader.GetInt64(5)
-        );
+        return cmd;
     }
 
     private static NpgsqlTransaction? GetCurrentTransaction(DbContext dbContext) =>
@@ -581,6 +796,15 @@ internal sealed class PostgresRetentionPreviewStore(
         IReadOnlyList<BlockingForeignKeyGraph>? BlockingGraphs,
         ErasureFilter? ErasureFilter,
         TimeZoneInfo? TimeZone
+    );
+
+    private sealed record PreparedPreviewQuery(
+        SweepRowSource RowSource,
+        ErasureFilter? EffectiveErasureFilter,
+        string IsEligibleSql,
+        NpgsqlParameter? EligibilityParameter,
+        BlockingSqlClause? BlockingClause,
+        SortedSet<int>? TptBlockingDescendants
     );
 
     private readonly record struct TablePreviewTotals(

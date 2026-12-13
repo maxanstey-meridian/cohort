@@ -44,7 +44,7 @@ Cohort owns structural retention facts derived from your EF Core model (`Categor
 
 ## `IRetentionPreview`
 
-Inject `IRetentionPreview` and call `PreviewSweepAsync` or `PreviewErasureAsync`:
+Inject `IRetentionPreview` and call `PreviewSweepAsync`, `PreviewErasureAsync`, or `CheckErasureAsync`:
 
 ```csharp
 using Cohort.Application;
@@ -59,11 +59,16 @@ RetentionPreviewResult erasurePreview = await retentionPreview.PreviewErasureAsy
     RetentionErasureRequest.Untenanted(ErasureScope.For("customer", customerId)),
     cancellationToken
 );
+
+ErasureCheckResult erasureCheck = await retentionPreview.CheckErasureAsync(
+    RetentionErasureRequest.Untenanted(ErasureScope.For("customer", customerId)),
+    cancellationToken
+);
 ```
 
-Preview executes a read-only `SELECT COUNT(*) FILTER (...)` per entity with **zero row locks**, **zero table writes**, **zero `retention_runs` rows**, and without invoking `IRetentionStep<TEntity>` or `IAnonymiseValueFactory`.
+Preview executes read-only queries (`SELECT COUNT(*) FILTER (...)` per entity for full previews, or `LIMIT 1` per entity for `CheckErasureAsync`) with **zero row locks**, **zero table writes**, **zero `retention_runs` rows**, and without invoking `IRetentionStep<TEntity>` or `IAnonymiseValueFactory`.
 
-### `EntityPreviewCount` and `Caveats`
+### `EntityPreviewCount`, derived erasure readiness, and `Caveats`
 
 Each item in `RetentionPreviewResult.Counts` is an `EntityPreviewCount`:
 
@@ -76,10 +81,68 @@ Each item in `RetentionPreviewResult.Counts` is an `EntityPreviewCount`:
 | `NullAnchorCount` | Rows with a `NULL` anchor value. |
 | `RetainedCount` | Rows not yet due (within `Period` or `LegalMin`). |
 
+When calling `PreviewErasureAsync`, read the derived readiness helpers on `RetentionPreviewResult` instead of hand-checking per-entity counters:
+
+- `RetentionPreviewResult.ErasureBlockReasons` returns the bitwise OR of every `ErasureBlockReason` observed across `Counts` (`HeldCount > 0`, `CurrentlyBlockedCount > 0`, `RetainedCount > 0`) and `EntityFailures` (`EntityFailures.Count > 0`). `SkippedCount` (already anonymised) and `NullAnchorCount` are not blockers.
+- `RetentionPreviewResult.WouldCompleteErasure` is `true` when `ErasureBlockReasons == ErasureBlockReason.None`.
+
+Both properties are named specifically for erasure so sweep callers are not misled by normal `RetainedCount > 0` rows that are simply not yet due.
+
 Every `RetentionPreviewResult` includes Cohort-owned `Caveats`:
 
 - **Snapshot caveat (always included):** Preview is a read-only snapshot; host `BEFORE DELETE` / `BEFORE UPDATE` triggers and runtime `IAnonymiseValueFactory` implementations are not executed during preview.
 - **Foreign-key chain caveat (included when any `Purge` entity has blocking FK graphs):** Parent tables with foreign-key children may report a higher `CurrentlyBlockedCount` (and lower `WouldAffect`) than a live run because child rows are not actually deleted during preview.
+
+### Short-circuiting erasure check (`CheckErasureAsync`)
+
+When a host page or API only needs to know whether a data subject can be erased right now (for example, to populate `availableActions` on a detail view) without scanning every subject table for full counts, call `CheckErasureAsync`:
+
+```csharp
+ErasureCheckResult check = await retentionPreview.CheckErasureAsync(
+    RetentionErasureRequest.Tenanted(tenant, ErasureScope.For("customer", customerId)),
+    cancellationToken
+);
+
+if (!check.CanErase)
+{
+    // check.BlockReason: LegalMinRetained, Held, ForeignKeyBlocked, or EntityFailure
+    // check.BlockingEntityType / check.BlockingCategory: first entity that blocked erasure
+    // check.FailureMessage: populated when BlockReason == ErasureBlockReason.EntityFailure
+}
+```
+
+`CheckErasureAsync` uses the same rule resolution, eligibility, `LegalMin` (including `NULL`-anchor protection), hold, and foreign-key-blocking predicates as `PreviewErasureAsync`, but short-circuits:
+
+1. **Planning failures stop first:** If an in-scope entity cannot be planned (for example, `IRetentionRuleProvider.ResolveAsync` returns `null` or anonymisation metadata is invalid), `CheckErasureAsync` returns `ErasureBlockReason.EntityFailure` immediately without reading foreign-key graphs or querying any table.
+2. **Child-first `LIMIT 1` queries:** Remaining entities are checked in child-first order with `LIMIT 1` SQL (and early exit across TPC concrete tables), returning as soon as the first blocking entity or row is found so a child hold is reported as the root cause before a parent foreign-key block.
+
+#### `ErasureCheckResult`
+
+| Property | Meaning |
+|---|---|
+| `CheckedAt` | UTC timestamp when the check was taken. |
+| `CanErase` | `true` when no blocker was found; otherwise `false`. |
+| `BlockReason` | `ErasureBlockReason.None` when `CanErase` is `true`, or the single first blocking reason found. |
+| `BlockingEntityType` | CLR entity type that first blocked erasure, or `null` when `CanErase` is `true`. |
+| `BlockingCategory` | Retention category of the blocking entity, or `null` when `CanErase` is `true`. |
+| `FailureMessage` | Planning failure message when `BlockReason` is `ErasureBlockReason.EntityFailure`; otherwise `null`. |
+| `Caveats` | Cohort-owned snapshot caveat, plus the foreign-key-chain caveat whenever any checked `Purge` entity has blocking FK graphs. |
+
+#### `ErasureBlockReason` (`[Flags]`)
+
+`ErasureCheckResult.BlockReason` carries `None` or the single first blocker encountered; `RetentionPreviewResult.ErasureBlockReasons` carries the bitwise combination across all previewed entities.
+
+| Value | Meaning |
+|---|---|
+| `None` (`0`) | No erasure blockers were found. |
+| `Held` (`1 << 0`) | At least one eligible, due row is protected by an active legal hold. |
+| `ForeignKeyBlocked` (`1 << 1`) | At least one eligible, due purge row is blocked by a referencing foreign-key constraint or a protected cascade-reachable child row. |
+| `LegalMinRetained` (`1 << 2`) | At least one eligible row is still within a positive `LegalMin` period (or has a `NULL` anchor under a positive `LegalMin`). |
+| `EntityFailure` (`1 << 3`) | At least one in-scope entity could not be planned or evaluated. |
+
+::: info Foreign-key chain caveat on `RESTRICT` / `NO ACTION` / `SET DEFAULT`
+Read-only checks never delete child rows. Under `ON DELETE CASCADE`, unprotected children do not block the parent; under `ON DELETE RESTRICT`, `NO ACTION`, or `SET DEFAULT`, a child `[ErasureSubject]` table that would be purged earlier in a live erasure can still cause the parent to report `ForeignKeyBlocked` during `CheckErasureAsync` or `PreviewErasureAsync`. Inspect `Caveats` when presenting the result to operators.
+:::
 
 ## Host-Embedded CLI (`Cohort.Cli`)
 

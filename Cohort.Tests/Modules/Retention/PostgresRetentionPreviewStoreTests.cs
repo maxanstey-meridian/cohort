@@ -26,6 +26,164 @@ public sealed class PostgresRetentionPreviewStoreTests(PostgresContainerFixture 
     private static readonly DateOnly _cutoffDate = DateOnly.FromDateTime(_cutoff.UtcDateTime);
 
     [Fact]
+    public void RetentionPreviewResult_derives_ErasureBlockReasons_and_WouldCompleteErasure()
+    {
+        var empty = new RetentionPreviewResult(_asOf, [], [], []);
+        empty.ErasureBlockReasons.Should().Be(ErasureBlockReason.None);
+        empty.WouldCompleteErasure.Should().BeTrue();
+
+        var cleanAndSkippedAndNullAnchor = new RetentionPreviewResult(
+            _asOf,
+            [
+                new EntityPreviewCount(
+                    typeof(PlainParentRecord),
+                    "plain-parents",
+                    null,
+                    RetentionStrategy.Purge,
+                    WouldAffect: 3,
+                    HeldCount: 0,
+                    CurrentlyBlockedCount: 0,
+                    SkippedCount: 0,
+                    NullAnchorCount: 2,
+                    RetainedCount: 0
+                ),
+                new EntityPreviewCount(
+                    typeof(AnonymisePreviewRecord),
+                    "anon-preview",
+                    null,
+                    RetentionStrategy.Anonymise,
+                    WouldAffect: 1,
+                    HeldCount: 0,
+                    CurrentlyBlockedCount: 0,
+                    SkippedCount: 4,
+                    NullAnchorCount: 0,
+                    RetainedCount: 0
+                ),
+            ],
+            [],
+            []
+        );
+        cleanAndSkippedAndNullAnchor.ErasureBlockReasons.Should().Be(ErasureBlockReason.None);
+        cleanAndSkippedAndNullAnchor.WouldCompleteErasure.Should().BeTrue();
+
+        var heldOnly = new RetentionPreviewResult(
+            _asOf,
+            [
+                new EntityPreviewCount(
+                    typeof(PlainParentRecord),
+                    "plain-parents",
+                    null,
+                    RetentionStrategy.Purge,
+                    WouldAffect: 0,
+                    HeldCount: 1,
+                    CurrentlyBlockedCount: 0,
+                    SkippedCount: 0,
+                    NullAnchorCount: 0,
+                    RetainedCount: 0
+                ),
+            ],
+            [],
+            []
+        );
+        heldOnly.ErasureBlockReasons.Should().Be(ErasureBlockReason.Held);
+        heldOnly.WouldCompleteErasure.Should().BeFalse();
+
+        var fkBlockedOnly = new RetentionPreviewResult(
+            _asOf,
+            [
+                new EntityPreviewCount(
+                    typeof(PlainParentRecord),
+                    "plain-parents",
+                    null,
+                    RetentionStrategy.Purge,
+                    WouldAffect: 0,
+                    HeldCount: 0,
+                    CurrentlyBlockedCount: 2,
+                    SkippedCount: 0,
+                    NullAnchorCount: 0,
+                    RetainedCount: 0
+                ),
+            ],
+            [],
+            []
+        );
+        fkBlockedOnly.ErasureBlockReasons.Should().Be(ErasureBlockReason.ForeignKeyBlocked);
+        fkBlockedOnly.WouldCompleteErasure.Should().BeFalse();
+
+        var legalMinOnly = new RetentionPreviewResult(
+            _asOf,
+            [
+                new EntityPreviewCount(
+                    typeof(PlainParentRecord),
+                    "plain-parents",
+                    null,
+                    RetentionStrategy.Purge,
+                    WouldAffect: 0,
+                    HeldCount: 0,
+                    CurrentlyBlockedCount: 0,
+                    SkippedCount: 0,
+                    NullAnchorCount: 0,
+                    RetainedCount: 1
+                ),
+            ],
+            [],
+            []
+        );
+        legalMinOnly.ErasureBlockReasons.Should().Be(ErasureBlockReason.LegalMinRetained);
+        legalMinOnly.WouldCompleteErasure.Should().BeFalse();
+
+        var entityFailureOnly = new RetentionPreviewResult(
+            _asOf,
+            [],
+            ["No retention rule resolved for category 'plain-parents'."],
+            []
+        );
+        entityFailureOnly.ErasureBlockReasons.Should().Be(ErasureBlockReason.EntityFailure);
+        entityFailureOnly.WouldCompleteErasure.Should().BeFalse();
+
+        var combined = new RetentionPreviewResult(
+            _asOf,
+            [
+                new EntityPreviewCount(
+                    typeof(PlainParentRecord),
+                    "plain-parents",
+                    null,
+                    RetentionStrategy.Purge,
+                    WouldAffect: 1,
+                    HeldCount: 1,
+                    CurrentlyBlockedCount: 1,
+                    SkippedCount: 0,
+                    NullAnchorCount: 0,
+                    RetainedCount: 0
+                ),
+                new EntityPreviewCount(
+                    typeof(AnonymisePreviewRecord),
+                    "anon-preview",
+                    null,
+                    RetentionStrategy.Anonymise,
+                    WouldAffect: 0,
+                    HeldCount: 0,
+                    CurrentlyBlockedCount: 0,
+                    SkippedCount: 2,
+                    NullAnchorCount: 0,
+                    RetainedCount: 3
+                ),
+            ],
+            ["Failure on another entity."],
+            []
+        );
+        combined
+            .ErasureBlockReasons.Should()
+            .Be(
+                ErasureBlockReason.Held
+                    | ErasureBlockReason.ForeignKeyBlocked
+                    | ErasureBlockReason.LegalMinRetained
+                    | ErasureBlockReason.EntityFailure
+            );
+        combined.WouldCompleteErasure.Should().BeFalse();
+    }
+
+    [Fact]
     public void FilterBlockingGraphsForTarget_validates_nulls_and_filters_by_schema_and_table()
     {
         var target = new PhysicalTableTarget(
@@ -1264,6 +1422,632 @@ public sealed class PostgresRetentionPreviewStoreTests(PostgresContainerFixture 
             new PurgeRetentionWorkItem(new PurgeEntityWorkItem(entity, _cutoff, _cutoffDate, []))
         );
         afterRollback.WouldAffect.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task FindFirstBlockerAsync_validates_arguments_unsupported_work_item_and_empty_subject_columns()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        var options = CreateOptions(
+            tenancyMode: TenancyMode.MultiTenant,
+            tenantPropertyName: nameof(PlainParentRecord.TenantId)
+        );
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var plainEntity = registry.Entities.Single(e => e.EntityType == typeof(PlainParentRecord));
+        var tptEntity = registry.Entities.Single(e => e.EntityType == typeof(TptPreviewBase));
+        var store = CreateStore(context);
+
+        var validWorkItem = new PurgeRetentionWorkItem(
+            new PurgeEntityWorkItem(plainEntity, _cutoff, _cutoffDate, [])
+        );
+
+        var nullSchemaAct = () => store.FindFirstBlockerAsync(null!, null, _asOf, validWorkItem);
+        await nullSchemaAct.Should().ThrowAsync<ArgumentException>();
+
+        var blankSchemaAct = () => store.FindFirstBlockerAsync("   ", null, _asOf, validWorkItem);
+        await blankSchemaAct.Should().ThrowAsync<ArgumentException>();
+
+        var nullItemAct = () => store.FindFirstBlockerAsync("public", null, _asOf, null!);
+        await nullItemAct.Should().ThrowAsync<ArgumentNullException>();
+
+        var unsupportedAct = () =>
+            store.FindFirstBlockerAsync(
+                "public",
+                null,
+                _asOf,
+                new UnsupportedPreviewWorkItem(plainEntity)
+            );
+        await unsupportedAct
+            .Should()
+            .ThrowAsync<InvalidOperationException>()
+            .WithMessage("*Unsupported retention work item*");
+
+        var emptySingleErasure = new PurgeRetentionWorkItem(
+            new PurgeEntityWorkItem(
+                plainEntity,
+                _cutoff,
+                _cutoffDate,
+                [],
+                new ErasureFilter([], Guid.NewGuid(), HasLegalMinCutoff: false)
+            )
+        );
+        var emptySingleAct = () =>
+            store.FindFirstBlockerAsync("public", null, _asOf, emptySingleErasure);
+        await emptySingleAct
+            .Should()
+            .ThrowAsync<ArgumentException>()
+            .WithMessage("*ErasureFilter.SubjectColumns*");
+
+        var emptyTptErasure = new PurgeRetentionWorkItem(
+            new PurgeEntityWorkItem(
+                tptEntity,
+                _cutoff,
+                _cutoffDate,
+                [],
+                new ErasureFilter([], Guid.NewGuid(), HasLegalMinCutoff: false)
+            )
+        );
+        var emptyTptAct = () => store.FindFirstBlockerAsync("public", null, _asOf, emptyTptErasure);
+        await emptyTptAct
+            .Should()
+            .ThrowAsync<ArgumentException>()
+            .WithMessage("*ErasureFilter.SubjectColumns*");
+    }
+
+    [Fact]
+    public async Task FindFirstBlockerAsync_detects_None_Held_ForeignKeyBlocked_LegalMinRetained_and_already_anonymised_with_LIMIT_1()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        var subjectClean = Guid.Parse("aa000000-0000-0000-0000-000000000001");
+        var subjectEmpty = Guid.Parse("aa000000-0000-0000-0000-000000000002");
+        var subjectHeldAndBlocked = Guid.Parse("aa000000-0000-0000-0000-000000000003");
+        var subjectFkBlocked = Guid.Parse("aa000000-0000-0000-0000-000000000004");
+        var subjectFutureLegalMin = Guid.Parse("aa000000-0000-0000-0000-000000000005");
+        var subjectNullAnchorLegalMin = Guid.Parse("aa000000-0000-0000-0000-000000000006");
+        var subjectExpiredHoldClean = Guid.Parse("aa000000-0000-0000-0000-000000000007");
+        var subjectAlreadyAnonymised = Guid.Parse("aa000000-0000-0000-0000-000000000008");
+
+        var heldAndBlockedId = Guid.Parse("bb000000-0000-0000-0000-000000000001");
+        var fkBlockedId = Guid.Parse("bb000000-0000-0000-0000-000000000002");
+        var expiredHoldId = Guid.Parse("bb000000-0000-0000-0000-000000000003");
+
+        context.PlainParents.AddRange(
+            new PlainParentRecord
+            {
+                Id = Guid.Parse("bb000000-0000-0000-0000-000000000010"),
+                UserId = subjectClean,
+                ClosedAt = _cutoff.AddDays(-5),
+            },
+            new PlainParentRecord
+            {
+                Id = heldAndBlockedId,
+                UserId = subjectHeldAndBlocked,
+                ClosedAt = _cutoff.AddDays(-5),
+            },
+            new PlainParentRecord
+            {
+                Id = fkBlockedId,
+                UserId = subjectFkBlocked,
+                ClosedAt = _cutoff.AddDays(-5),
+            },
+            new PlainParentRecord
+            {
+                Id = Guid.Parse("bb000000-0000-0000-0000-000000000011"),
+                UserId = subjectFutureLegalMin,
+                ClosedAt = _cutoff.AddDays(5),
+            },
+            new PlainParentRecord
+            {
+                Id = Guid.Parse("bb000000-0000-0000-0000-000000000012"),
+                UserId = subjectNullAnchorLegalMin,
+                ClosedAt = null,
+            },
+            new PlainParentRecord
+            {
+                Id = expiredHoldId,
+                UserId = subjectExpiredHoldClean,
+                ClosedAt = _cutoff.AddDays(-5),
+            }
+        );
+        context.PlainChildren.AddRange(
+            new PlainChildRecord { Id = Guid.NewGuid(), ParentId = heldAndBlockedId },
+            new PlainChildRecord { Id = Guid.NewGuid(), ParentId = fkBlockedId }
+        );
+
+        var alreadyAnonId = Guid.Parse("bb000000-0000-0000-0000-000000000020");
+        context.AnonymiseRecords.Add(
+            new AnonymisePreviewRecord
+            {
+                Id = alreadyAnonId,
+                UserId = subjectAlreadyAnonymised,
+                ClosedAt = _cutoff.AddDays(10),
+                Email = "redacted",
+                AnonymisedAt = _asOf.AddDays(-1),
+            }
+        );
+
+        var unblockedCascadeParentId = Guid.Parse("bb000000-0000-0000-0000-000000000030");
+        var blockedCascadeParentId = Guid.Parse("bb000000-0000-0000-0000-000000000031");
+        context.CascadeParents.AddRange(
+            new CascadeParentRecord
+            {
+                Id = unblockedCascadeParentId,
+                ClosedAt = _cutoff.AddDays(-5),
+            },
+            new CascadeParentRecord { Id = blockedCascadeParentId, ClosedAt = _cutoff.AddDays(-5) }
+        );
+        context.TphCascadeChildren.AddRange(
+            new TphCascadeChildBase { Id = 1, ParentId = unblockedCascadeParentId },
+            new TphCascadeRetainedChild
+            {
+                Id = 2,
+                ParentId = blockedCascadeParentId,
+                ClosedAt = _cutoff.AddDays(10),
+            }
+        );
+
+        await context.SaveChangesAsync();
+
+        var options = CreateOptions(tenancyMode: TenancyMode.SingleTenant);
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var parentEntity = registry.Entities.Single(e => e.EntityType == typeof(PlainParentRecord));
+        var anonEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(AnonymisePreviewRecord)
+        );
+        var cascadeEntity = registry.Entities.Single(e =>
+            e.EntityType == typeof(CascadeParentRecord)
+        );
+
+        await SeedHoldAsync(
+            db.MigratorConnectionString,
+            parentEntity.EntityId,
+            heldAndBlockedId.ToString("D"),
+            tenantId: null
+        );
+        await SeedHoldAsync(
+            db.MigratorConnectionString,
+            parentEntity.EntityId,
+            expiredHoldId.ToString("D"),
+            tenantId: null,
+            expiresAt: _asOf.AddMinutes(-1)
+        );
+        await SeedHoldAsync(
+            db.MigratorConnectionString,
+            anonEntity.EntityId,
+            alreadyAnonId.ToString("D"),
+            tenantId: null
+        );
+
+        var fkGraph = await new PostgresForeignKeyGraphReader(
+            new FixedDbContextAccessor(context)
+        ).ReadAsync(registry);
+        var parentBlocking = fkGraph.EntityPlans[parentEntity.EntityId].BlockingGraphs;
+        var cascadeBlocking = fkGraph.EntityPlans[cascadeEntity.EntityId].BlockingGraphs;
+
+        var capture = new StatementLogCapture(postgres);
+        var capturedConnStr = capture.BuildCapturedConnectionString(db.MigratorConnectionString);
+        await using var queryContext = CreateDbContext(capturedConnStr);
+        var store = CreateStore(queryContext);
+
+        PurgeRetentionWorkItem ParentWorkItem(Guid subject, bool hasLegalMin) =>
+            new(
+                new PurgeEntityWorkItem(
+                    parentEntity,
+                    _cutoff,
+                    _cutoffDate,
+                    parentBlocking,
+                    new ErasureFilter(parentEntity.ErasureSubjectColumns, subject, hasLegalMin),
+                    TimeZone: TimeZoneInfo.Utc
+                )
+            );
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectClean, hasLegalMin: true)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectEmpty, hasLegalMin: true)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectExpiredHoldClean, hasLegalMin: false)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        // Hold takes precedence over FK block on the same row.
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectHeldAndBlocked, hasLegalMin: false)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.Held);
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectFkBlocked, hasLegalMin: false)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.ForeignKeyBlocked);
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectFutureLegalMin, hasLegalMin: true)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.LegalMinRetained);
+
+        // NULL anchor under positive LegalMin blocks as LegalMinRetained; without LegalMin it is
+        // None.
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectNullAnchorLegalMin, hasLegalMin: true)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.LegalMinRetained);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                ParentWorkItem(subjectNullAnchorLegalMin, hasLegalMin: false)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        // Already-anonymised row is skipped even when within LegalMin and held.
+        var alreadyAnonReason = await store.FindFirstBlockerAsync(
+            registry.CohortSchema,
+            null,
+            _asOf,
+            new AnonymiseRetentionWorkItem(
+                new AnonymiseEntityWorkItem(
+                    anonEntity,
+                    _cutoff,
+                    _cutoffDate,
+                    nameof(AnonymisePreviewRecord.AnonymisedAt),
+                    [],
+                    TimeZoneInfo.Utc,
+                    new Dictionary<Type, IAnonymiseValueFactory>(),
+                    new ErasureFilter(
+                        anonEntity.ErasureSubjectColumns,
+                        subjectAlreadyAnonymised,
+                        HasLegalMinCutoff: true
+                    )
+                )
+            )
+        );
+        alreadyAnonReason.Should().Be(ErasureBlockReason.None);
+
+        // Protected cascade-reachable child blocks parent as ForeignKeyBlocked.
+        var cascadeBlockedReason = await store.FindFirstBlockerAsync(
+            registry.CohortSchema,
+            null,
+            _asOf,
+            new PurgeRetentionWorkItem(
+                new PurgeEntityWorkItem(cascadeEntity, _cutoff, _cutoffDate, cascadeBlocking)
+            )
+        );
+        cascadeBlockedReason.Should().Be(ErasureBlockReason.ForeignKeyBlocked);
+
+        var statements = await capture.ReadStatementsAsync();
+        statements.Should().NotBeEmpty();
+        AssertReadOnlyStatements(statements);
+
+        var blockerStatements = statements
+            .Where(sql => sql.Contains("CROSS JOIN LATERAL", StringComparison.Ordinal))
+            .ToList();
+        blockerStatements.Should().HaveCount(10);
+        blockerStatements
+            .Should()
+            .OnlyContain(sql => sql.Contains("LIMIT 1", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FindFirstBlockerAsync_handles_TPH_TPT_and_TPC_short_circuiting()
+    {
+        await using var db = await postgres.CreateDatabaseAsync();
+        await using var context = CreateDbContext(db.MigratorConnectionString);
+        await EnsureSchemaAsync(context, db.MigratorConnectionString);
+
+        // TPH: base row is due & unblocked, special row is retained -> base returns None, special
+        // returns LegalMinRetained.
+        context.TphRecords.AddRange(
+            new TphPreviewBase { Id = 1, ClosedAt = _cutoff.AddDays(-5) },
+            new TphPreviewSpecial { Id = 2, ClosedAt = _cutoff.AddDays(5) }
+        );
+        context.TphAllMarkedChildren.Add(
+            new TphAllMarkedChild { Id = 10, ClosedAt = _cutoff.AddDays(5) }
+        );
+
+        // TPT: owned-descendant subjects (clean, held, fk-blocked on owned leaf, fk-blocked on
+        // base).
+        var tptCleanSubject = Guid.Parse("cc000000-0000-0000-0000-000000000001");
+        var tptHeldSubject = Guid.Parse("cc000000-0000-0000-0000-000000000002");
+        var tptLeafFkSubject = Guid.Parse("cc000000-0000-0000-0000-000000000003");
+        var tptBaseFkSubject = Guid.Parse("cc000000-0000-0000-0000-000000000004");
+
+        context.TptOwnedLeaves.AddRange(
+            new TptOwnedLeaf
+            {
+                Id = 1,
+                ClosedAt = _cutoff.AddDays(-5),
+                LeafSubjectId = tptCleanSubject,
+            },
+            new TptOwnedLeaf
+            {
+                Id = 2,
+                ClosedAt = _cutoff.AddDays(-5),
+                LeafSubjectId = tptHeldSubject,
+            },
+            new TptOwnedLeaf
+            {
+                Id = 3,
+                ClosedAt = _cutoff.AddDays(-5),
+                LeafSubjectId = tptLeafFkSubject,
+            },
+            new TptOwnedLeaf
+            {
+                Id = 4,
+                ClosedAt = _cutoff.AddDays(-5),
+                LeafSubjectId = tptBaseFkSubject,
+            }
+        );
+        context.TptLeafChildren.Add(new TptLeafChild { Id = 100, LeafId = 3 });
+        context.TptBaseChildren.Add(new TptBaseChild { Id = 200, BaseId = 4 });
+
+        // TPC: two concrete tables (tpc_preview_alpha and tpc_preview_beta).
+        context.TpcAlphas.Add(new TpcPreviewAlpha { Id = 1, ClosedAt = _cutoff.AddDays(-5) });
+        context.TpcBetas.Add(new TpcPreviewBeta { Id = 10, ClosedAt = _cutoff.AddDays(5) });
+        await context.SaveChangesAsync();
+
+        var options = CreateOptions(tenancyMode: TenancyMode.SingleTenant);
+        var registry = EfRetentionRegistry.Build(context.Model, options);
+        var tphBase = registry.Entities.Single(e => e.EntityType == typeof(TphPreviewBase));
+        var tphSpecial = registry.Entities.Single(e => e.EntityType == typeof(TphPreviewSpecial));
+        var tphEmptyBase = registry.Entities.Single(e =>
+            e.EntityType == typeof(TphAllMarkedAbstractBase)
+        );
+        var tptBase = registry.Entities.Single(e => e.EntityType == typeof(TptPreviewBase));
+        var tpcBase = registry.Entities.Single(e => e.EntityType == typeof(TpcPreviewBase));
+        var tpcEmpty = registry.Entities.Single(e => e.EntityType == typeof(TpcEmptyAbstractBase));
+
+        await SeedHoldAsync(db.MigratorConnectionString, tptBase.EntityId, "2", tenantId: null);
+
+        var fkGraph = await new PostgresForeignKeyGraphReader(
+            new FixedDbContextAccessor(context)
+        ).ReadAsync(registry);
+        var tptBlocking = fkGraph.EntityPlans[tptBase.EntityId].BlockingGraphs;
+        var tpcBlocking = fkGraph.EntityPlans[tpcBase.EntityId].BlockingGraphs;
+
+        var store = CreateStore(context);
+
+        // TPH assertions
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tphBase, _cutoff, _cutoffDate, [])
+                )
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tphSpecial, _cutoff, _cutoffDate, [])
+                )
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.LegalMinRetained);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tphEmptyBase, _cutoff, _cutoffDate, [])
+                )
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        // TPT assertions
+        PurgeRetentionWorkItem TptWorkItem(Guid subject) =>
+            new(
+                new PurgeEntityWorkItem(
+                    tptBase,
+                    _cutoff,
+                    _cutoffDate,
+                    tptBlocking,
+                    new ErasureFilter(
+                        tptBase.ErasureSubjectColumns,
+                        subject,
+                        HasLegalMinCutoff: false
+                    ),
+                    TimeZone: TimeZoneInfo.Utc
+                )
+            );
+
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                TptWorkItem(tptCleanSubject)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                TptWorkItem(tptHeldSubject)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.Held);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                TptWorkItem(tptLeafFkSubject)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.ForeignKeyBlocked);
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                TptWorkItem(tptBaseFkSubject)
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.ForeignKeyBlocked);
+
+        // TPC empty physical tables returns None.
+        (
+            await store.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tpcEmpty, _cutoff, _cutoffDate, [])
+                )
+            )
+        )
+            .Should()
+            .Be(ErasureBlockReason.None);
+
+        // TPC advance: first table (tpc_preview_alpha) is clean, second table (tpc_preview_beta)
+        // blocks.
+        tpcBase.PhysicalTables.Should().HaveCount(2);
+        var firstTableName = tpcBase.PhysicalTables[0].TableName;
+        var secondTableName = tpcBase.PhysicalTables[1].TableName;
+
+        // Ensure first table is clean and second table has a retained row.
+        await ExecuteSqlAsync(
+            db.MigratorConnectionString,
+            $"""
+            UPDATE public.{firstTableName} SET closed_at = '2026-03-01 00:00:00+00';
+            UPDATE public.{secondTableName} SET closed_at = '2026-04-10 00:00:00+00';
+            """
+        );
+
+        var advanceCapture = new StatementLogCapture(postgres);
+        await using (
+            var advanceContext = CreateDbContext(
+                advanceCapture.BuildCapturedConnectionString(db.MigratorConnectionString)
+            )
+        )
+        {
+            var advanceStore = CreateStore(advanceContext);
+            var advanceReason = await advanceStore.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tpcBase, _cutoff, _cutoffDate, tpcBlocking)
+                )
+            );
+            advanceReason.Should().Be(ErasureBlockReason.LegalMinRetained);
+        }
+
+        var advanceStatements = await advanceCapture.ReadStatementsAsync();
+        advanceStatements
+            .Should()
+            .Contain(sql => sql.Contains(firstTableName, StringComparison.Ordinal));
+        advanceStatements
+            .Should()
+            .Contain(sql => sql.Contains(secondTableName, StringComparison.Ordinal));
+
+        // TPC short-circuit: first table blocks -> second table must NOT be queried.
+        await ExecuteSqlAsync(
+            db.MigratorConnectionString,
+            $"UPDATE public.{firstTableName} SET closed_at = '2026-04-10 00:00:00+00';"
+        );
+
+        var shortCircuitCapture = new StatementLogCapture(postgres);
+        await using (
+            var shortCircuitContext = CreateDbContext(
+                shortCircuitCapture.BuildCapturedConnectionString(db.MigratorConnectionString)
+            )
+        )
+        {
+            var shortCircuitStore = CreateStore(shortCircuitContext);
+            var shortCircuitReason = await shortCircuitStore.FindFirstBlockerAsync(
+                registry.CohortSchema,
+                null,
+                _asOf,
+                new PurgeRetentionWorkItem(
+                    new PurgeEntityWorkItem(tpcBase, _cutoff, _cutoffDate, tpcBlocking)
+                )
+            );
+            shortCircuitReason.Should().Be(ErasureBlockReason.LegalMinRetained);
+        }
+
+        var shortCircuitStatements = await shortCircuitCapture.ReadStatementsAsync();
+        shortCircuitStatements
+            .Should()
+            .ContainSingle(sql => sql.Contains(firstTableName, StringComparison.Ordinal));
+        shortCircuitStatements
+            .Should()
+            .NotContain(sql => sql.Contains(secondTableName, StringComparison.Ordinal));
     }
 
     private static void AssertReadOnlyStatements(IReadOnlyList<string> statements)
